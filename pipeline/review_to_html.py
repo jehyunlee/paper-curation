@@ -39,17 +39,20 @@ def _zotero_keys():
 THEMES = {
     "ai4s": {"accent": "#D63423", "accent_dark": "#A62018", "accent_bg": "#FEF0EF",
              "essence_border": "#8B1A1A", "essence_bg": "#FDF8F8",
-             "link_color": "#A62018", "back_href": "../../ai4s/index.html"},
+             "link_color": "#A62018"},
     "scisci": {"accent": "#2374D6", "accent_dark": "#1856A0", "accent_bg": "#EBF3FF",
                "essence_border": "#1856A0", "essence_bg": "#F8FAFD",
-               "link_color": "#1856A0", "back_href": "../../scisci/index.html"},
+               "link_color": "#1856A0"},
 }
 
 # 배포 도메인 — OG 태그의 절대 URL 용 (= prepare_deploy.CF_BASE_URL).
 _CF_BASE = "https://paper-curation.jehyunlee.dev"
 
-# Paper connections cache (loaded once per run)
+# Paper connections cache: topic → {slug: edges} (loaded once per run)
 _connections_cache = {}
+
+# The aggregate view built by build_cross_index (통합 Deep Research).
+CROSS_TOPIC = "_cross"
 
 _BSI = None
 
@@ -66,10 +69,11 @@ def _deploy_topics():
         docs = os.path.dirname(PAPERS)
         ai = set()
         try:
-            for raw in open(os.path.join(docs, ".assetsignore"), encoding="utf-8"):
-                s = raw.strip().rstrip("/")
-                if s and not s.startswith("#") and "/" not in s:
-                    ai.add(s)
+            with open(os.path.join(docs, ".assetsignore"), encoding="utf-8") as f:
+                for raw in f:
+                    s = raw.strip().rstrip("/")
+                    if s and not s.startswith("#") and "/" not in s:
+                        ai.add(s)
         except Exception:
             pass
         dep = set()
@@ -85,17 +89,39 @@ def _deploy_topics():
     return _DEPLOY_TOPICS
 
 _PIDX = None
-def _paper_topics(slug):
-    """The topic list for a slug (used to decide if its page is publicly featured)."""
+def _index_entries():
+    """slug → {topics, primary_topic} from _papers_index.json (loaded once)."""
     global _PIDX
     if _PIDX is None:
         _PIDX = {}
         try:
-            for e in json.load(open(os.path.join(PAPERS, "_papers_index.json"), encoding="utf-8")):
-                _PIDX[e["slug"]] = e.get("topics") or []
+            with open(os.path.join(PAPERS, "_papers_index.json"), encoding="utf-8") as f:
+                entries = json.load(f)
+            for e in entries:
+                _PIDX[e["slug"]] = {"topics": e.get("topics") or [],
+                                    "primary_topic": e.get("primary_topic") or ""}
         except Exception:
             pass
-    return _PIDX.get(slug, [])
+    return _PIDX
+
+
+def _paper_topics(slug):
+    """The topic list for a slug (used to decide if its page is publicly featured)."""
+    return _index_entries().get(slug, {}).get("topics", [])
+
+
+_MEMBERS = None
+def _topic_members(topic):
+    """Slugs that belong to ``topic``; the `_cross` view spans the whole corpus."""
+    global _MEMBERS
+    if _MEMBERS is None:
+        _MEMBERS = {}
+        for s, e in _index_entries().items():
+            for t in e["topics"]:
+                _MEMBERS.setdefault(t, set()).add(s)
+    if topic == CROSS_TOPIC:
+        return set(_index_entries())
+    return _MEMBERS.get(topic, set())
 
 
 def _portable_url(doi, title):
@@ -122,26 +148,19 @@ def _portable_url(doi, title):
     return ext or ("https://scholar.google.com/scholar?q=" + _urlquote(title or ""))
 
 
-def _load_connections():
-    """Load every docs/<topic>/_paper_connections.json, freshest file winning.
+def _load_topic_connections():
+    """topic → {slug: edges} for every docs/<topic>/_paper_connections.json.
 
     Topic dirs are DISCOVERED from the filesystem (any docs/ subdirectory
     holding a _paper_connections.json) — same rule as rebuild_connections.
     Topic names must not be hardcoded here: setup.py installs arbitrary topic
-    aliases, and a fixed list silently drops their connections (surfaced as
-    paper-curio comparisons missing 같이 보면 좋은 논문).
+    aliases, and a fixed list silently drops their connections.
 
-    A paper in two topics has a key in both files, and those two lists are only
-    identical while both files were synced from the same global store. They are
-    NOT after a single-topic sync: paper-curio's bridge syncs the primary topic
-    only, so the other topic file keeps the previous snapshot. Merging in
-    directory-name order then let the STALE file win by alphabet —
-    ``ai4s-icml2026`` sorts after ``ai4s+scisci`` ('-' > '+'), so a freshly
-    regenerated list was silently replaced by the older one and the new links
-    never reached the page (2026-08-31: slug 10911 rendered 28 stale links
-    instead of its 37 current ones). Merge oldest-first so the newest snapshot
-    wins. A union is wrong here — these files are already-pruned views, and
-    unioning them would resurrect edges that build_slug_resolver dropped.
+    Files are kept apart, never merged. A paper in several topics gets one
+    related-papers list per topic and the page shows the list of the topic the
+    reader came from (``_paper_topic_views``). Merging them used to make the
+    freshest file win, so a paper's list flipped with whichever topic ran last
+    and could point outside the topic being browsed.
     """
     global _connections_cache
     if _connections_cache:
@@ -151,22 +170,95 @@ def _load_connections():
         entries = sorted(os.listdir(docs_dir))
     except OSError:
         entries = []
-    paths = []
     for d in entries:
         conn_path = os.path.join(docs_dir, d, "_paper_connections.json")
         if not os.path.exists(conn_path):
             continue
         try:
-            paths.append((os.path.getmtime(conn_path), d, conn_path))
-        except OSError:
-            continue
-    for _mtime, d, conn_path in sorted(paths, key=lambda x: x[0]):
-        try:
             with open(conn_path, "r", encoding="utf-8") as f:
-                _connections_cache.update(json.load(f))
+                _connections_cache[d] = json.load(f)
         except Exception as e:
             print(f"  [warn] {d}/_paper_connections.json load failed: {e}")
     return _connections_cache
+
+
+def _neighbour_union():
+    """slug → edges across every topic file, for picking pages to re-render."""
+    union = {}
+    for conns in _load_topic_connections().values():
+        for s, edges in conns.items():
+            union.setdefault(s, []).extend(edges or [])
+    return union
+
+
+def _paper_topic_views(slug, *, public, fallback_topic=None):
+    """The topic contexts a paper page offers, default first.
+
+    Returns ``(views, back_hrefs)``. ``views`` is ``[(topic, edges), ...]``
+    with the default topic first: the primary topic when it qualifies, else
+    the paper's first qualifying topic. A topic qualifies when it has a list
+    page (docs/<topic>/index.html) to come from and go back to; locally the
+    `_cross` view is offered last. A public build offers deployable topics only,
+    so a non-public topic's titles and explanations never reach the upload.
+
+    Each topic's edges keep only targets inside that topic. The per-topic view
+    is a projection of the global store and carries reverse edges from other
+    topics, which would lead the reader out of the topic they are browsing.
+    ``back_hrefs`` maps every offered topic to its list page.
+    """
+    docs_dir = os.path.dirname(PAPERS)
+    entry = _index_entries().get(slug, {})
+    topics = list(dict.fromkeys(entry.get("topics", [])))
+    if not topics and fallback_topic:
+        topics = [fallback_topic]
+    if public:
+        deployable = _deploy_topics()
+        topics = [t for t in topics if t in deployable]
+    elif CROSS_TOPIC not in topics:
+        topics.append(CROSS_TOPIC)
+    topics = [t for t in topics
+              if os.path.isfile(os.path.join(docs_dir, t, "index.html"))]
+    primary = entry.get("primary_topic")
+    if primary in topics:
+        topics.remove(primary)
+        topics.insert(0, primary)
+    connections = _load_topic_connections()
+    views = []
+    for t in topics:
+        members = _topic_members(t)
+        edges = [e for e in connections.get(t, {}).get(slug, []) or []
+                 if e.get("slug") in members]
+        views.append((t, edges))
+    back_hrefs = {t: f"../../{_urlquote(t, safe='+')}/index.html" for t in topics}
+    return views, back_hrefs
+
+
+# Reads ?topic= (set by the topic list, network and search pages, and by the
+# related-paper links themselves). A topic the page offers retargets the back
+# link and shows only that topic's related papers, hiding the box when the paper
+# has none there. An unknown or missing topic leaves the default rendering.
+_TOPIC_VIEW_SCRIPT = """<script>
+(function () {
+  var t = new URLSearchParams(location.search).get('topic');
+  var back = document.querySelector('.back a[data-topic-hrefs]');
+  if (!t || !back) return;
+  var hrefs = JSON.parse(back.getAttribute('data-topic-hrefs'));
+  if (!Object.prototype.hasOwnProperty.call(hrefs, t)) return;
+  back.setAttribute('href', hrefs[t]);
+  document.querySelectorAll('.connections-box[data-topic]').forEach(function (box) {
+    box.hidden = box.getAttribute('data-topic') !== t;
+  });
+})();
+</script>"""
+
+
+def _back_link_html(default_href, topic_hrefs):
+    """사용자가 들어온 토픽의 목록으로 돌아가는 링크 (+ ?topic= 전환 스크립트)."""
+    if not topic_hrefs:
+        return f'<div class="back"><a href="{esc(default_href)}">&larr; 목록으로 돌아가기</a></div>'
+    data = esc(json.dumps(topic_hrefs, ensure_ascii=False))
+    return (f'<div class="back"><a href="{esc(default_href)}" data-topic-hrefs="{data}">'
+            '&larr; 목록으로 돌아가기</a></div>\n' + _TOPIC_VIEW_SCRIPT)
 
 def get_css(t):
     return f"""* {{ margin: 0; padding: 0; box-sizing: border-box; }}
@@ -922,10 +1014,16 @@ def convert_review(md_path, topic, slug_dir, *, keyless=False):
     # A→B edge implies B→A and a paper connected for several reasons appears once
     # with all reasons in its ``reasons`` array. So we render the paper's edge
     # list directly — no incoming scan, no per-relation duplication.
-    connections = {} if keyless else _load_connections()
     slug_dir_name = os.path.basename(slug_dir)
-    conns = list(connections.get(slug_dir_name, []))
-    if conns:
+    if keyless:
+        views, back_hrefs = [], {}
+    else:
+        views, back_hrefs = _paper_topic_views(
+            slug_dir_name,
+            public=os.environ.get("PC_PUBLIC_BUILD") == "1",
+            fallback_topic=topic)
+    conns = []  # the default topic's list, also fed to the Audio Overview
+    if any(edges for _t, edges in views):
         # Load paper titles and dates for link text and sorting
         index_path = os.path.join(PAPERS, "_papers_index.json")
         slug_titles = {}
@@ -952,32 +1050,6 @@ def convert_review(md_path, topic, slug_dir, *, keyless=False):
             "application": "응용 사례",
         }
 
-        # Defensive dedup by target slug: the data layer already collapses each
-        # paper to one entry, but a slug can arrive via two topic files. Keep the
-        # first entry and union its ``reasons`` so no reason is lost.
-        _by_slug = {}
-        for c in conns:
-            cs = c.get("slug", "")
-            if cs not in _by_slug:
-                _by_slug[cs] = dict(c)
-            else:
-                merged = _by_slug[cs]
-                seen = {(r.get("relation"), r.get("reason"))
-                        for r in merged.get("reasons", [])}
-                for r in c.get("reasons", []):
-                    if (r.get("relation"), r.get("reason")) not in seen:
-                        merged.setdefault("reasons", []).append(r)
-                        seen.add((r.get("relation"), r.get("reason")))
-        conns = list(_by_slug.values())
-
-        # 정렬: 1차 관계 유형, 2차 시간순
-        rel_order = {"foundation": 0, "alternative": 1, "extension": 2,
-                      "application": 3, "counterpoint": 4}
-        conns.sort(key=lambda c: (
-            rel_order.get(c.get("relation", ""), 9),
-            slug_dates.get(c.get("slug", ""), ""),
-        ))
-
         # num → slug map for turning paper-number references inside reason text
         # into links. LLM-written reasons reference papers two ways: bracketed
         # ("[1065]") and bare with a Korean particle ("835는", "1021의"). We link
@@ -1000,59 +1072,111 @@ def convert_review(md_path, topic, slug_dir, *, keyless=False):
                  r"|이라|라는|라고|및|과는|와는|이라는|이라고)")
         _REF_RE = re.compile(r"\[(\d+)\]|(?<![\d.])(\d{2,})(?=" + _JOSA + r")")
 
-        def _linkify_refs(reason_text):
-            """Escape reason text, then link every paper reference (bracketed or
-            bare-with-particle). References to papers absent from the corpus stay
-            plain; self-references link to the current page so none render dead."""
-            def _repl(m):
-                num = m.group(1) if m.group(1) is not None else m.group(2)
-                tslug = _resolve(num)
-                if not tslug:
-                    return m.group(0)  # not in corpus → leave plain
-                ttitle = esc(slug_titles.get(tslug, tslug))
-                cls = ("conn-ref conn-ref-self" if tslug == slug_dir_name
-                       else "conn-ref")
-                label = f"[{num}]" if m.group(1) is not None else num
-                return (f'<a class="{cls}" href="../{esc(tslug)}/index.html"'
-                        f'{_purl_attr(tslug)} '
-                        f'title="{ttitle}">{label}</a>')
-            return _REF_RE.sub(_repl, esc(reason_text))
+        rel_order = {"foundation": 0, "alternative": 1, "extension": 2,
+                     "application": 3, "counterpoint": 4}
 
-        conn_items = []
-        for c in conns:
-            cslug = c.get("slug", "")
-            rel = c.get("relation", "alternative")
-            ctitle = slug_titles.get(cslug, cslug)
-            # One card per paper. Every reason is listed equally, each carrying its
-            # own relation badge (기반 연구 / 유사 연구 / ...).
-            rlist = c.get("reasons") or [{"relation": rel, "reason": c.get("reason", "")}]
-            reason_html = []
-            for rr in rlist:
-                rreason = rr.get("reason", "")
-                if not rreason:
-                    continue
-                rrel = rr.get("relation", rel)
-                rlabel = type_labels.get(rrel, rrel)
-                reason_html.append(
-                    f'<div class="conn-reason">'
-                    f'<span class="conn-rel-badge {esc(rrel)}">{esc(rlabel)}</span>'
-                    f'{_linkify_refs(rreason)}</div>')
-            conn_items.append(
-                f'<div class="conn-item {esc(rel)}">'
-                f'<div class="conn-title"><a href="../{esc(cslug)}/index.html"'
-                f'{_purl_attr(cslug)}>{esc(ctitle)}</a></div>'
-                + "".join(reason_html)
+        def _topic_box(view_topic, edges, hidden):
+            """One related-papers box for ``view_topic``; links stay in it."""
+            members = _topic_members(view_topic)
+            topic_q = "?topic=" + _urlquote(view_topic, safe="")
+
+            def _paper_href(tslug):
+                return f"../{esc(tslug)}/index.html{topic_q}"
+
+            # Defensive dedup by target slug: the data layer already collapses
+            # each paper to one entry. Keep the first entry and union its
+            # ``reasons`` so no reason is lost.
+            by_slug = {}
+            for c in edges:
+                cs = c.get("slug", "")
+                if cs not in by_slug:
+                    by_slug[cs] = dict(c)
+                else:
+                    merged = by_slug[cs]
+                    seen = {(r.get("relation"), r.get("reason"))
+                            for r in merged.get("reasons", [])}
+                    for r in c.get("reasons", []):
+                        if (r.get("relation"), r.get("reason")) not in seen:
+                            merged.setdefault("reasons", []).append(r)
+                            seen.add((r.get("relation"), r.get("reason")))
+            items = list(by_slug.values())
+            # 정렬: 1차 관계 유형, 2차 시간순
+            items.sort(key=lambda c: (
+                rel_order.get(c.get("relation", ""), 9),
+                slug_dates.get(c.get("slug", ""), ""),
+            ))
+
+            def _linkify_refs(reason_text):
+                """Escape reason text, then link every paper reference (bracketed
+                or bare-with-particle). References outside this topic stay plain;
+                self-references link to the current page so none render dead."""
+                def _repl(m):
+                    num = m.group(1) if m.group(1) is not None else m.group(2)
+                    tslug = _resolve(num)
+                    if not tslug or (tslug != slug_dir_name and tslug not in members):
+                        return m.group(0)
+                    ttitle = esc(slug_titles.get(tslug, tslug))
+                    cls = ("conn-ref conn-ref-self" if tslug == slug_dir_name
+                           else "conn-ref")
+                    label = f"[{num}]" if m.group(1) is not None else num
+                    return (f'<a class="{cls}" href="{_paper_href(tslug)}"'
+                            f'{_purl_attr(tslug)} '
+                            f'title="{ttitle}">{label}</a>')
+                return _REF_RE.sub(_repl, esc(reason_text))
+
+            conn_items = []
+            for c in items:
+                cslug = c.get("slug", "")
+                rel = c.get("relation", "alternative")
+                ctitle = slug_titles.get(cslug, cslug)
+                # One card per paper. Every reason is listed equally, each
+                # carrying its own relation badge (기반 연구 / 유사 연구 / ...).
+                rlist = c.get("reasons") or [{"relation": rel, "reason": c.get("reason", "")}]
+                reason_html = []
+                for rr in rlist:
+                    rreason = rr.get("reason", "")
+                    if not rreason:
+                        continue
+                    rrel = rr.get("relation", rel)
+                    rlabel = type_labels.get(rrel, rrel)
+                    reason_html.append(
+                        f'<div class="conn-reason">'
+                        f'<span class="conn-rel-badge {esc(rrel)}">{esc(rlabel)}</span>'
+                        f'{_linkify_refs(rreason)}</div>')
+                conn_items.append(
+                    f'<div class="conn-item {esc(rel)}">'
+                    f'<div class="conn-title"><a href="{_paper_href(cslug)}"'
+                    f'{_purl_attr(cslug)}>{esc(ctitle)}</a></div>'
+                    + "".join(reason_html)
+                    + '</div>'
+                )
+            html_box = (
+                f'<div class="connections-box" data-topic="{esc(view_topic)}"'
+                + (' hidden' if hidden else '') + '>'
+                '<h2>같이 보면 좋은 논문</h2>'
+                + "\n".join(conn_items)
                 + '</div>'
             )
-        body_parts.append(
-            '<div class="connections-box">'
-            '<h2>같이 보면 좋은 논문</h2>'
-            + "\n".join(conn_items)
-            + '</div>'
-        )
+            return html_box, items
 
-    # Back link
-    body_parts.append(f'<div class="back"><a href="{theme["back_href"]}">&larr; 목록으로 돌아가기</a></div>')
+        for i, (view_topic, edges) in enumerate(views):
+            if not edges:
+                continue
+            box_html, items = _topic_box(view_topic, edges, hidden=i > 0)
+            body_parts.append(box_html)
+            if i == 0:
+                conns = items
+
+    # Back link: the default topic's list page; the script below retargets it
+    # (and swaps the related-papers box) to the topic named in ?topic=.
+    if views:
+        back_href = back_hrefs[views[0][0]]
+    elif topic:
+        back_href = f"../../{_urlquote(topic, safe='+')}/index.html"
+    else:
+        back_href = "../../index.html"
+    back_html = _back_link_html(back_href, back_hrefs)
+    body_parts.append(back_html)
 
     # Audio Overview context: title + cleaned review + related papers, embedded
     # for the browser-side script prompt. slug_titles/type_labels exist only
@@ -1121,7 +1245,7 @@ def convert_review(md_path, topic, slug_dir, *, keyless=False):
               '&#128274; 이 논문은 <strong>변경금지(NoDerivatives)</strong> 라이선스라 '
               '2차적 저작물(AI 리뷰&middot;요약)의 공개가 제한됩니다. 원문에서 확인하세요: '
               f'<a href="{esc(_src)}" target="_blank" rel="noopener" style="color:#8a2a20;font-weight:700;">원문 보기 &rarr;</a></div>'
-            + f'<div class="back"><a href="{theme["back_href"]}">&larr; 목록으로 돌아가기</a></div>'
+            + back_html
         )
     else:
         body_html = "\n".join(body_parts)
@@ -1272,7 +1396,7 @@ def _run_review_to_html(*, topic=None, slug=None, slugs=None, all_papers=False,
         all_slugs, slug=slug,
         slugs=(None if all_papers else slugs),
         with_connected=with_connected,
-        connections=_load_connections() if with_connected else None)
+        connections=_neighbour_union() if with_connected else None)
 
     converted = 0
     skipped = 0

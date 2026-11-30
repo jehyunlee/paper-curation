@@ -1049,7 +1049,7 @@ class LocalReviewContractTests(unittest.TestCase):
             ),
             patch.object(
                 renderer,
-                "_load_connections",
+                "_paper_topic_views",
                 side_effect=AssertionError("corpus connections"),
             ) as connections,
             patch.object(

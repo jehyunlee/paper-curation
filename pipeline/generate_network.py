@@ -17,6 +17,7 @@ from collections import defaultdict
 from datetime import datetime
 
 from config_loader import PAPERS_DIR as _PAPERS_DIR, get_topic_dir
+from lib.topic_links import paper_link_topic_script
 
 PAPERS_DIR = str(_PAPERS_DIR)
 
@@ -1393,6 +1394,7 @@ function hide3D(){{
 
 render();
 </script>
+{paper_link_topic_script(topic)}
 </body>
 </html>"""
 

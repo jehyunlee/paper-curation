@@ -26,6 +26,7 @@ from lib.audio_overview import (
 PAPERS_DIR = str(_PAPERS_DIR)
 
 from lib import license_util as _lic
+from lib.topic_links import paper_link_topic_script
 
 
 def _is_deploy_topic(topic):
@@ -4002,6 +4003,7 @@ def _run_topic_index(topic=None, cross=None):
         '게재 논문은 arXiv&middot;OpenReview 등 공개 프리프린트이며 저작권은 원저작자에게 귀속됩니다 &middot; 리뷰&middot;요약&middot;Deep Research 답변은 생성형 AI가 생성한 결과물입니다'
         '<br>Developed by Jehyun Lee, KIST AIX Strategy Department | jehyun.lee@gmail.com'
         '</footer>\n\n'
+        + paper_link_topic_script(TOPIC) + '\n'
         '</body>\n</html>'
     )
 

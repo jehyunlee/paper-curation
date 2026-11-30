@@ -852,7 +852,11 @@ def run_compare(slug_tokens):
         raise SystemExit(f"논문 2~{MAX_PAPERS}편을 지정하세요 (현재 {len(slugs)})")
     slug_titles = {p["slug"]: (p.get("title") or p["slug"]) for p in index}
     slug_dois = {p["slug"]: (p.get("doi") or "") for p in index}
-    all_conns = RH._load_connections()
+    # Each paper's related list in its default (primary) topic, as its page shows.
+    all_conns = {}
+    for s in slugs:
+        views, _back = RH._paper_topic_views(s, public=False)
+        all_conns[s] = views[0][1] if views else []
     papers = [load_paper(s, index, slug_titles, slug_dois, all_conns) for s in slugs]
     log(f"Comparing {len(papers)} papers via {COMPARE_MODEL}:")
     for p in papers:
