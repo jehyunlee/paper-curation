@@ -26,6 +26,11 @@ papers/**/metadata.local.json
 # Bibliography sidecars contain local PDF paths and original Zotero metadata
 papers/*/bibliography.json
 
+# Pipeline-only stores (no page fetches them; both exceed the 25 MiB asset
+# limit). The global store also carries local-only topics' connections.
+papers/_global_connections.json
+*/_embeddings_cache.json
+
 # Obsidian / Claude Code / OMC runtime files
 .obsidian/
 **/.obsidian/

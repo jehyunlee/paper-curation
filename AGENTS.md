@@ -217,7 +217,7 @@ credential이 추가로 필요하다. Timeline에 쓸 PaperBanana도 운영자�
 | 8 | `pipeline/build_topic_index.py` | Generate `{topic}/index.html` with cards, search, timelines, Deep Research UI |
 | 8.5 | `pipeline/build_search_index.py` | Build Deep Research RAG index — section-aware chunks + Google `gemini-embedding-001` (`output_dimensionality=768`, `task_type=RETRIEVAL_DOCUMENT`; non-3072 차원은 비정규화로 돌아오므로 **반드시 L2-normalize 후 int8 양자화**) + BM25 sparse terms → `{topic}/_search_index.json`. 쿼리 임베딩은 worker `/api/embed` / `serve_local.py` 가 `RETRIEVAL_QUERY` 로 처리 |
 | 9 | `pipeline/cleanup.py` | Remove stale files (old timelines, graphify temp, caches) + prune stale category entries from narrative JSONs |
-| 10 | `pipeline/prepare_deploy.py` | PNG→WebP, API-key strip/restore, `wrangler deploy` → Cloudflare, idempotent gh-pages stub sync, Cloudflare 200 OK polling, then master commit (code/config only — docs/* gitignored) |
+| 10 | `pipeline/prepare_deploy.py` | PNG→WebP, API-key strip/restore, `wrangler deploy` → Cloudflare, idempotent gh-pages stub sync, Cloudflare 200 OK polling. No master commit (docs/* is gitignored) |
 | Recover | `pipeline/audit_matching.py` | PDF↔review mismatch audit (duplicate text.md + 4-axis cross-check). Output `{topic}/_audit_report.json` |
 | Recover | `pipeline/fix_matching.py` | Recovery tool: delete review/figure artifacts for audit-flagged slugs + print re-review command. Default dry-run, `--execute` for real |
 | Recover | `pipeline/fix_review_headers.py` | **제목 헤더 복구** — review.md 본문의 `# 제목` + `> **저자**:` 헤더가 유실되면 `review_to_html` 이 제목을 slug 디렉터리 **절대경로**로 대체해 `<title>`·`<h1>`·`og:title` 에 로컬 경로가 노출된다. `review.md.broken.bak` 에 원본 헤더가 있으면 그대로 회수하고, 없으면 frontmatter(title/authors/date/doi)로 재구성한 뒤 `index.html` 을 재생성한다. 기본 dry-run, `--execute` 로 적용. `validate_papers.py` 의 `NO_TITLE_HEADER` 체크가 재발을 잡는다 |
@@ -389,7 +389,7 @@ PYTHONUTF8=1 python pipeline/run_full.py --topic ai4s --mode reclassify
 # 타임라인 narrative + 이미지 재생성
 PYTHONUTF8=1 python pipeline/run_full.py --topic ai4s --mode retime --images all
 
-# 배포만: wrangler deploy → Cloudflare + gh-pages 스텁 동기화 + master 코드 push
+# 배포만: wrangler deploy → Cloudflare + gh-pages 스텁 동기화 (master 커밋 없음)
 # (humanoid·physical-ai 만 Cloudflare; ai4s/scisci는 docs/.assetsignore 로 제외)
 # 요구 env: CF_API_TOKEN (or CLOUDFLARE_API_TOKEN) + CLOUDFLARE_ACCOUNT_ID
 # Worker secrets (1회): wrangler secret put GOOGLE_API_KEY (/api/embed) + RESEND_API_KEY (/api/audio-email)

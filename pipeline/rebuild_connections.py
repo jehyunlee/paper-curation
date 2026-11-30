@@ -319,7 +319,7 @@ def rebuild_data(topics, dry_run=False, *, index=None, global_connections=None,
     return source_keys
 
 
-def render_pages(source_keys, dry_run=False, *, connections=None):
+def render_pages(source_keys, dry_run=False):
     """Re-render every page that is a connection source (has a review.md)."""
     slugs = sorted(s for s in source_keys if (validate_paper_files(s) / "review.md").is_file())
     if dry_run:
@@ -328,10 +328,9 @@ def render_pages(source_keys, dry_run=False, *, connections=None):
     if not slugs:
         return {"converted": 0, "skipped": 0}
     import review_to_html
-    connections = authoritative_view() if connections is None else connections
-    # Removed sources must explicitly override any old topic/cache entry too.
-    review_to_html._connections_cache = {s: connections.get(s, [])
-                                         for s in set(connections) | set(source_keys)}
+    # Pages show one list per topic, read from the topic files rebuild_data has
+    # just written; drop any per-topic copy loaded before that write.
+    review_to_html._connections_cache = {}
     print(f"  re-rendering {len(slugs)} pages ...")
     rendered = review_to_html._run_review_to_html(slugs=slugs, with_connected=False)
     if not isinstance(rendered, dict) or rendered.get("converted") != len(slugs) or rendered.get("skipped"):
@@ -442,7 +441,7 @@ def _run_rebuild(topics, *, recompute, dry_run, no_render, no_inject, no_network
         print("[2/4] Page re-render: skipped (--no-render)")
     else:
         print("[2/4] Re-rendering paper pages (equal reason badges + linked [NNN] refs)...")
-        render_pages(source_keys, dry_run=dry_run, connections=view)
+        render_pages(source_keys, dry_run=dry_run)
 
     if no_inject:
         print("[3/4] ## Related Papers refresh: skipped (--no-inject)")

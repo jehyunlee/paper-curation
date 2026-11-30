@@ -334,7 +334,7 @@ explicit authorization.
 | `rebuild` | `zotero` | `all` | Regenerate everything (destructive — review.md/figures wiped) |
 | `reclassify` | (none) | `changed` | Re-run topic_modeling + classify only |
 | `retime` | (none) | `all` | Regenerate timeline narrative + images |
-| `deploy` | (none) | `skip` | wrangler deploy + gh-pages sync + master push |
+| `deploy` | (none) | `skip` | wrangler deploy + gh-pages sync |
 | `audit` | — | — | Standalone: PDF↔review mismatch audit |
 | `fix-matching` | — | — | Standalone: delete artifacts for audit-flagged slugs |
 | `dedup` | — | — | Standalone: Zotero collection dedup |

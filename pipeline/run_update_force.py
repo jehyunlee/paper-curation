@@ -2718,7 +2718,7 @@ def main():
                         help="extract_insights 에서 cross-category insights(Option)까지 재생성. "
                              "기본은 paper connections(Core, '같이 보면 좋은 논문')만 생성 (--only connections).")
     parser.add_argument("--no-deploy", action="store_true",
-                        help="end-of-run prepare_deploy(wrangler deploy + gh-pages + master push)를 건너뛴다. "
+                        help="end-of-run prepare_deploy(wrangler deploy + gh-pages)를 건너뛴다. "
                              "무인 자동복구(auto_recover --execute)처럼 배포를 원치 않는 경우용. "
                              "환경변수 PAPER_CURATION_NO_DEPLOY 로도 켤 수 있다.")
     # ── Phase 2: 3-axis mode (new, MECE). When --mode is set, it overrides the

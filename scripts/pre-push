@@ -17,8 +17,16 @@ set -e
 ROOT="$(git rev-parse --show-toplevel)"
 
 # ── 1. Raw git-object secret scan (HARD BLOCK, fail closed) ──────────────────
+# A linked worktree on a branch without the source tree (prepare_deploy's
+# gh-pages stub sync) uses the main worktree's scanner. If neither exists,
+# python3 fails and the push stays blocked.
+SCANNER="$ROOT/scripts/scan-secrets.py"
+if [ ! -f "$SCANNER" ]; then
+    COMMON="$(cd "$(git rev-parse --git-common-dir)" && pwd)"
+    SCANNER="$(dirname "$COMMON")/scripts/scan-secrets.py"
+fi
 echo "[pre-push] scanning raw pushed git objects for credential material…"
-python3 "$ROOT/scripts/scan-secrets.py"
+python3 "$SCANNER"
 
 # ── 2. validate_papers (ADVISORY — never blocks the push) ───────────────────
 TOPIC="${PAPER_CURATION_TOPIC:-ai4s}"

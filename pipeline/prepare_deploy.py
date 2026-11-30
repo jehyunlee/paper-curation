@@ -8,13 +8,13 @@
   - **GitHub gh-pages 브랜치**: 작은 리다이렉트 스텁만. github.io 에 접근한
     사용자를 Cloudflare 로 리다이렉트.
   - **GitHub master 브랜치**: 코드 + 설정만. docs/ 내 대용량 콘텐츠는
-    .gitignore 로 제외.
+    .gitignore 로 제외. 배포는 master 에 커밋하지 않는다.
 
 Usage:
   PYTHONUTF8=1 python prepare_deploy.py --topic ai4s
   PYTHONUTF8=1 python prepare_deploy.py --topic ai4s --quality 90    # WebP 품질 (기본 90)
   PYTHONUTF8=1 python prepare_deploy.py --topic ai4s --dry-run       # 변환 없이 크기 예상만
-  PYTHONUTF8=1 python prepare_deploy.py --topic ai4s --push          # WebP 변환 + wrangler deploy + gh-pages 스텁 + master push
+  PYTHONUTF8=1 python prepare_deploy.py --topic ai4s --push          # WebP 변환 + wrangler deploy + gh-pages 스텁
 
 환경변수 (--push 시 필수):
   CLOUDFLARE_API_TOKEN (or CF_API_TOKEN) : Cloudflare Pages:Edit 권한
@@ -29,8 +29,7 @@ Usage:
   6. (--push) `wrangler deploy` 로 Cloudflare 업로드
   7. (--push) gh-pages 브랜치에 리다이렉트 스텁 idempotent 동기화
   8. (--push) Cloudflare 엔드포인트 200 OK 검증
-  9. (--push) master 에 코드/설정 변경만 commit + push (대용량 콘텐츠는 gitignored)
-  10. 로컬 HTML 의 API key 복원
+  9. 로컬 HTML 의 API key 복원
 """
 
 import argparse
@@ -188,6 +187,8 @@ _TOPIC_TITLES = {
     "physical-ai": "Physical AI",
     "ai4s": "AI for Science",
     "scisci": "Science of Science",
+    "ai4s-icml2026": "AI4S · ICML 2026",
+    "ai4s-neurips2026": "AI4S · NeurIPS 2026",
 }
 
 
@@ -467,8 +468,11 @@ def _sync_gh_pages_stubs(topics, cf_url=CF_BASE_URL):
     subprocess.run(["git", "fetch", "origin", "gh-pages"], check=True, cwd=REPO)
     worktree = tempfile.mkdtemp(prefix="paper-curation-ghpages-")
     try:
+        # Compare against the remote, not the local branch: a commit left
+        # behind by a failed push would otherwise read as "up to date".
         subprocess.run(
-            ["git", "worktree", "add", "--force", worktree, "gh-pages"],
+            ["git", "worktree", "add", "--force", "-B", "gh-pages", worktree,
+             "origin/gh-pages"],
             check=True, cwd=REPO,
         )
         changed = []
@@ -555,11 +559,50 @@ def _restore_full_copies(snaps):
             print(f"  WARN: failed to restore full local copy {p}: {e}")
 
 
+def _public_connection_view(conns):
+    """Reduce a topic's _paper_connections.json to what the browser reads.
+
+    The topic page's Deeper Research expansion (build_topic_index) only uses
+    ``slug``, ``basis`` and ``evidence.cosine``. Reasons, reverse reasons and
+    source quotes are already rendered into the paper pages, and with them the
+    file exceeds the 25 MiB Workers asset limit.
+    """
+    out = {}
+    for src, edges in conns.items():
+        slim = []
+        for e in edges:
+            item = {k: e[k] for k in ("slug", "relation", "basis") if k in e}
+            cosine = (e.get("evidence") or {}).get("cosine")
+            if cosine is not None:
+                item["evidence"] = {"cosine": cosine}
+            slim.append(item)
+        out[src] = slim
+    return out
+
+
+def _swap_public_connection_views(topics, snaps):
+    """Replace each deploy topic's _paper_connections.json with its public view,
+    recording the full bytes in ``snaps`` before each write so the caller's
+    restore puts the local file back."""
+    for t in topics:
+        p = str(get_topic_dir(t) / "_paper_connections.json")
+        if not os.path.exists(p):
+            continue
+        with open(p, "rb") as f:
+            full = f.read()
+        public = json.dumps(_public_connection_view(json.loads(full)),
+                            ensure_ascii=False, separators=(",", ":"))
+        snaps[p] = full
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(public)
+
+
 def _render_public_copies(topics):
     """Snapshot full local HTML for the deploy topics, then re-render those pages
     in PUBLIC mode (PC_PUBLIC_BUILD=1) so the *uploaded* copy is license-gated
-    (figure/ND/audio). The full snapshot is restored in the finally, so the LOCAL
-    working tree stays fully unrestricted. Returns {path: full_bytes}."""
+    (figure/ND/audio), and swap in the public connection views. The full
+    snapshot is restored in the finally, so the LOCAL working tree stays fully
+    unrestricted. Returns {path: full_bytes}."""
     topics = topics or _discover_deployable_topics()
     slugs = _deploy_slugs(topics)
     paths = [str(get_topic_dir(t) / "index.html") for t in topics]
@@ -586,6 +629,8 @@ def _render_public_copies(topics):
         _rth._run_review_to_html(slugs=slugs)
         for t in topics:
             _bti._run_topic_index(t)
+        # After rendering: the paper pages above read the full reasons.
+        _swap_public_connection_views(topics, snaps)
     except Exception:
         _restore_full_copies(snaps)
         raise
@@ -792,7 +837,7 @@ def _run_deploy(topic="ai4s", *, quality=90, dry_run=False, push=False,
         # working tree was modified by API-key strip in Step 6 so we still
         # need to restore it in the finally block.
         if not push:
-            print("\n(--push 없이 실행됨. Cloudflare 업로드/gh-pages 동기화/master push 모두 스킵)")
+            print("\n(--push 없이 실행됨. Cloudflare 업로드/gh-pages 동기화 모두 스킵)")
         else:
             # Step 7: Upload full content to Cloudflare via wrangler
             print("\nStep 7: Deploying to Cloudflare (wrangler deploy)...")
@@ -810,56 +855,16 @@ def _run_deploy(topic="ai4s", *, quality=90, dry_run=False, push=False,
             else:
                 print("\nStep 8: No deployable topics found — skipping gh-pages sync")
 
-            # Step 9: Verify Cloudflare endpoints return 200.
-            # Bind the result — a failed/timed-out deploy must NOT be recorded
-            # as a clean "Deploy:" commit on master. cf_strict 면 hard abort,
-            # 기본은 warn-only (느린 CF propagation 이 300s 를 넘기는 경우를 위해
-            # master push 만 건너뛰고 로컬 복원은 finally 가 처리).
+            # Step 9: Verify Cloudflare endpoints return 200. cf_strict 면 hard
+            # abort, 기본은 warn-only (느린 CF propagation 이 300s 를 넘기는 경우).
+            # 배포는 master 에 커밋하지 않는다 — 배포 콘텐츠는 gitignored 이고,
+            # 작업 트리의 다른 변경(진행 중인 코드)은 각자의 커밋으로 남긴다.
             print("\nStep 9: Verifying Cloudflare endpoints...")
-            cf_ok = _verify_cloudflare(topic)
-            if not cf_ok:
+            if not _verify_cloudflare(topic):
                 if cf_strict:
-                    print("  ABORT: Cloudflare verification failed/timed out "
-                          "(--cf-strict) — refusing to commit master")
+                    print("  ABORT: Cloudflare verification failed/timed out (--cf-strict)")
                     sys.exit(1)
-                print("  WARN: Cloudflare verification failed/timed out — "
-                      "skipping master commit/push (deploy NOT recorded as clean)")
-
-            # Step 10: Commit + push master — only code/config changes.
-            # docs/* content is gitignored, so this only captures genuine
-            # source changes (pipeline scripts, wrangler.toml, etc.).
-            # Gated on cf_ok: a broken deploy is never committed as success.
-            if not cf_ok:
-                print("\nStep 10: Skipped (Cloudflare verification failed)")
-                return
-            print("\nStep 10: Committing code/config changes to master...")
-            os.chdir(REPO)
-            subprocess.run(["git", "add", "-A"], check=True)
-            staged = subprocess.run(
-                ["git", "diff", "--cached", "--quiet"], capture_output=True,
-            )
-            if staged.returncode == 0:
-                print("  No master-tracked changes to commit")
-            else:
-                name_status = subprocess.run(
-                    ["git", "diff", "--cached", "--name-status"],
-                    capture_output=True, text=True, encoding="utf-8", errors="replace",
-                )
-                ns_lines = [l for l in (name_status.stdout or "").splitlines() if l.strip()]
-                print(f"  Master-tracked diff: {len(ns_lines)} files")
-                for l in ns_lines[:15]:
-                    print(f"    {l}")
-                if len(ns_lines) > 15:
-                    print(f"    ... +{len(ns_lines) - 15} more")
-                subprocess.run(
-                    ["git", "commit", "-m",
-                     f"Deploy: {converted} figures WebP, "
-                     f"{total_orig // 1048576}→{total_webp // 1048576}MB\n\n"
-                     f"Co-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>"],
-                    check=True,
-                )
-                subprocess.run(["git", "push", "origin", "master"], check=True)
-                print("  Pushed code/config changes to master")
+                print("  WARN: Cloudflare verification failed/timed out")
     finally:
         # Restore local working tree so Deep Research UI keeps working without rebuild
         _restore_originals()
@@ -867,7 +872,7 @@ def _run_deploy(topic="ai4s", *, quality=90, dry_run=False, push=False,
             print(f"  Restored {len(_originals)} local HTML files (API keys preserved for local dev)")
         _restore_full_copies(_full_snaps)
         if _full_snaps:
-            print(f"  Restored {len(_full_snaps)} local HTML files to full (ungated) view")
+            print(f"  Restored {len(_full_snaps)} local files to full (ungated) view")
 
     print(f"\nDone! Total savings: {(total_orig - total_webp) / 1048576:.0f} MB")
 
@@ -881,7 +886,7 @@ def main():
     parser.add_argument("--topics", nargs="+", help="Only deploy these topics (exclude others from git add)")
     parser.add_argument("--workers", type=int, default=8, help="Parallel workers for conversion")
     parser.add_argument("--cf-strict", action="store_true",
-                        help="Abort (no master commit/push) if Cloudflare 200-OK verification fails/times out")
+                        help="Exit non-zero if Cloudflare 200-OK verification fails/times out")
     args = parser.parse_args()
     _run_deploy(topic=args.topic, quality=args.quality, dry_run=args.dry_run,
                 push=args.push, topics=args.topics, workers=args.workers,

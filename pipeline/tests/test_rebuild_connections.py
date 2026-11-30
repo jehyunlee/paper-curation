@@ -204,8 +204,13 @@ class RebuildConnectionsTests(unittest.TestCase):
         def render(*, slugs, with_connected):
             self.assertFalse(with_connected)
             self.assertEqual(set(slugs), {self.a, self.old})
+            # Pages read the topic files written just before, not a stale copy.
+            self.assertEqual(renderer._connections_cache, {})
+            for topic in ("solo", "_cross"):
+                view = json.loads((self.docs / topic / "_paper_connections.json").read_text())
+                for slug in slugs:
+                    self.assertEqual(view.get(slug, []), [])
             for slug in slugs:
-                self.assertEqual(renderer._connections_cache[slug], [])
                 (self.papers / slug / "index.html").write_text("no connections")
             return {"converted": len(slugs), "skipped": 0}
 
@@ -398,7 +403,7 @@ class RebuildConnectionsTests(unittest.TestCase):
         renderer = types.ModuleType("review_to_html")
         renderer._run_review_to_html = Mock()
         with patch.dict(sys.modules, {"review_to_html": renderer}):
-            rebuild.render_pages(set(), connections={})
+            rebuild.render_pages(set())
         renderer._run_review_to_html.assert_not_called()
 
     def test_network_failure_propagates_without_done_or_database_sync(self):

@@ -96,6 +96,22 @@ class SecretScannerIntegrationTests(unittest.TestCase):
         r.commit("secret.txt", ANTHROPIC, "secret")
         r.push(expect=1)
 
+    def test_linked_worktree_without_scripts_is_scanned(self):
+        # prepare_deploy pushes gh-pages from a linked worktree whose checkout
+        # has no scripts/; the hook must still find and run the scanner.
+        r = self.scenario()
+        wt = r.tmp / "pages"
+        run(["git", "worktree", "add", "-q", "-b", "pages", str(wt), "HEAD"], r.work)
+        self.assertFalse((wt / "scripts").exists())
+        (wt / "stub.html").write_text("<meta http-equiv=refresh>\n", encoding="utf-8")
+        run(["git", "add", "stub.html"], wt)
+        run(["git", "commit", "-qm", "stub"], wt)
+        PushRepo.assert_exit(run(["git", "push", "origin", "pages"], wt, check=False), 0)
+        (wt / "secret.txt").write_text(ANTHROPIC, encoding="utf-8")
+        run(["git", "add", "secret.txt"], wt)
+        run(["git", "commit", "-qm", "secret"], wt)
+        PushRepo.assert_exit(run(["git", "push", "origin", "pages"], wt, check=False), 1)
+
     def test_new_branch_first_push_is_blocked(self):
         r = self.scenario()
         run(["git", "checkout", "-qb", "feature"], r.work)

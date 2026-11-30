@@ -177,7 +177,7 @@ def fix_command(topic, slugs):
 def rereview_command(topic, slugs):
     """run_update_force.py 로 정리된 슬러그를 재리뷰 (--strict-pdf 로 fuzzy 차단).
 
-    --no-deploy 로 재리뷰 단계의 end-of-run 배포/ master push 를 차단한다 —
+    --no-deploy 로 재리뷰 단계의 end-of-run 배포를 차단한다 —
     무인 복구 루프가 사용자 모르게 Cloudflare 배포·git push 를 일으키지 않도록.
     복구 후 배포는 운영자가 명시적으로(run_full --mode deploy) 실행한다.
     """

@@ -616,7 +616,7 @@ Safety nets added through recent refactors:
 | `audit_matching.py` / `fix_matching.py` | Duplicate text.md detection + 4-axis cross-check; audit-driven artifact deletion + re-review command (dry-run by default). |
 | `dedup_zotero.py` | Zotero-collection dedup (title-60 + DOI + arXiv + shared-PDF). Auto-integrated as preflight. |
 | `validate_papers.py --strict` | Category ↔ timeline image consistency, duplicate text.md detection. Deploy gate. |
-| `prepare_deploy.py` | Split-host deploy: `wrangler deploy` → Cloudflare, idempotent gh-pages stub sync, 200-OK polling, master push (code/config only). API keys stripped in-memory and restored locally. |
+| `prepare_deploy.py` | Split-host deploy: `wrangler deploy` → Cloudflare, idempotent gh-pages stub sync, 200-OK polling (no master commit). API keys stripped in-memory and restored locally. |
 
 **Mismatch audit and recovery workflow**:
 ```bash
