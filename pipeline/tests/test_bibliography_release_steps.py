@@ -10,14 +10,15 @@ if str(PIPELINE) not in sys.path:
 import run_update_force as engine
 
 
+def _record(helper):
+    calls = []
+    helper(lambda name, command, timeout: calls.append((name, command, timeout)))
+    return calls
+
+
 class BibliographyReleaseStepsTests(unittest.TestCase):
-    def test_finalize_runs_between_incremental_build_and_strict_check(self):
-        calls = []
-
-        def record(name, command, timeout):
-            calls.append((name, command, timeout))
-
-        engine.run_bibliography_release_steps(record)
+    def test_build_steps_finalize_after_incremental_build(self):
+        calls = _record(engine.run_bibliography_build_steps)
 
         self.assertEqual(
             [name for name, _command, _timeout in calls],
@@ -25,14 +26,10 @@ class BibliographyReleaseStepsTests(unittest.TestCase):
                 "setup_affiliation_sources",
                 "build_bibliography_db",
                 "finalize_bibliography_db",
-                "sync_paper_connections",
-                "check_bibliography_db",
-                "sync_bibliography_db (push)",
             ],
         )
-        finalize = calls[2][1]
         self.assertEqual(
-            finalize,
+            calls[2][1],
             [
                 "python",
                 "pipeline/build_bibliography_db.py",
@@ -40,8 +37,33 @@ class BibliographyReleaseStepsTests(unittest.TestCase):
                 "--no-email",
             ],
         )
-        self.assertEqual(calls[3][1], ["python", "pipeline/sync_paper_connections.py", "--import"])
-        self.assertEqual(calls[4][1][-1], "--strict")
+
+    def test_publish_steps_import_then_strict_check_then_push(self):
+        calls = _record(engine.run_bibliography_publish_steps)
+
+        self.assertEqual(
+            [name for name, _command, _timeout in calls],
+            [
+                "sync_paper_connections",
+                "check_bibliography_db",
+                "sync_bibliography_db (push)",
+            ],
+        )
+        self.assertEqual(calls[0][1], ["python", "pipeline/sync_paper_connections.py", "--import"])
+        self.assertEqual(calls[1][1][-1], "--strict")
+
+    def test_connection_import_waits_for_cross_refresh(self):
+        # `_cross` only admits papers already in a topic search index, so the
+        # import must follow build_search_index and the `_cross` refresh.
+        source = Path(engine.__file__).read_text(encoding="utf-8")
+        main_body = source[source.index("def main("):]
+        order = [main_body.index(marker) for marker in (
+            "run_bibliography_build_steps(run_step)",
+            "_search_index_command(topic)",
+            "run_cross_view_refresh(run_step, topic)",
+            "run_bibliography_publish_steps(run_step)",
+        )]
+        self.assertEqual(order, sorted(order))
 
 
 if __name__ == "__main__":

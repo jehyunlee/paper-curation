@@ -297,6 +297,8 @@ def _paper_progress(slug, phase):
     return f"[review {done}/{total} {percent:.1f}% | {phase}] {slug}"
 
 CHECKPOINT_FILE = str(PIPELINE_DIR / "_update_force_checkpoint.json")
+# UMAP + connection building scales with the corpus; 1h timed out at ~6,400 papers.
+TOPIC_MODELING_TIMEOUT = 3 * 3600
 
 
 def log(msg):
@@ -337,8 +339,8 @@ def sync_bibliography_db(direction, *, required=True):
     return True
 
 
-def run_bibliography_release_steps(run_step):
-    """Build, validate, then publish; a failed gate prevents the push call."""
+def run_bibliography_build_steps(run_step):
+    """Build and finalize the bibliography DB from the refreshed frontmatter."""
     # Institution normalisation needs the ROR index and the curated group table.
     # Both live under gitignored `.cache/`, so without this step a wiped cache
     # degrades silently to raw PDF affiliation strings.
@@ -365,6 +367,16 @@ def run_bibliography_release_steps(run_step):
          "--no-email"],
         600,
     )
+
+
+def run_bibliography_publish_steps(run_step):
+    """Import connections, validate, then publish; a failed gate prevents the push.
+
+    Must run after the `_cross` refresh. `sync_paper_connections --import`
+    requires every corpus paper as a source key in `_cross`, and `_cross` only
+    admits papers already in a topic search index. Run before
+    `build_search_index`, every newly reviewed paper aborted the run here.
+    """
     # Related-paper claims live in the per-topic JSON views; nothing else
     # refreshed the DB's paper_connections table, so it drifted from them.
     run_step(
@@ -2076,7 +2088,12 @@ def make_slug(item, existing_slugs):
 
     Matching policy (Phase 4 collision fix):
       • Normalise title and slug-text by stripping non-alphanumerics and
-        lowercasing.
+        lowercasing, under two rules tried in turn. The Unicode rule matches
+        the ``isalnum()`` filter that builds new slugs; without it Korean
+        titles shrank to their few Latin letters ("…인공지능(AI)도구…" → "ai"),
+        never matched, and every run re-reviewed them under a new slug. The
+        ASCII rule keeps older slugs whose accents were stripped
+        ("10768_educacin_…" for "Educación …") matching their titles.
       • Require the FULL 40-character prefix to match — the original
         25-character cutoff conflated different papers that shared their
         first few words (e.g. "A hierarchical framework for measuring
@@ -2088,7 +2105,6 @@ def make_slug(item, existing_slugs):
         false match.
     """
     title = item.get("title", "Unknown")
-    norm_title = re.sub(r"[^a-z0-9]", "", title.lower())
 
     # Match against existing slugs. The compared prefix length is
     # ``min(40, min(len(a), len(b)))``: 40 chars when both sides are long
@@ -2098,12 +2114,15 @@ def make_slug(item, existing_slugs):
     # Survey" — 35 normalised chars — against its own existing slug).
     # Require a 10-char floor so single-word titles can't claim each
     # other.
-    if len(norm_title) >= 10:
+    for pattern in (r"[\W_]", r"[^a-z0-9]"):
+        norm_title = re.sub(pattern, "", title.lower())
+        if len(norm_title) < 10:
+            continue
         for s in existing_slugs:
             parts = s.split("_", 1)
             if len(parts) < 2:
                 continue
-            slug_text = re.sub(r"[^a-z0-9]", "", parts[1].lower())
+            slug_text = re.sub(pattern, "", parts[1].lower())
             if len(slug_text) < 10:
                 continue
             match_len = min(40, len(norm_title), len(slug_text))
@@ -3159,7 +3178,7 @@ def main():
             except Exception:
                 pass
             run_step("topic_modeling",
-                     [topic_modeling_python, "pipeline/topic_modeling.py", "--topic", topic], 3600)
+                     [topic_modeling_python, "pipeline/topic_modeling.py", "--topic", topic], TOPIC_MODELING_TIMEOUT)
         elif is_update:
             # Update mode normally runs --skip-classification (refresh coords +
             # connections only, reuse the existing HDBSCAN bundle). But
@@ -3173,13 +3192,13 @@ def main():
                 log("  [topic_modeling] HDBSCAN bundle missing — running full "
                     "topic_modeling to build it (first run for this topic)")
                 run_step("topic_modeling",
-                         [topic_modeling_python, "pipeline/topic_modeling.py", "--topic", topic], 3600)
+                         [topic_modeling_python, "pipeline/topic_modeling.py", "--topic", topic], TOPIC_MODELING_TIMEOUT)
             else:
                 run_step("topic_modeling (coords+connections)",
-                         [topic_modeling_python, "pipeline/topic_modeling.py", "--topic", topic, "--skip-classification"], 3600)
+                         [topic_modeling_python, "pipeline/topic_modeling.py", "--topic", topic, "--skip-classification"], TOPIC_MODELING_TIMEOUT)
         else:
             run_step("topic_modeling",
-                     [topic_modeling_python, "pipeline/topic_modeling.py", "--topic", topic], 3600)
+                     [topic_modeling_python, "pipeline/topic_modeling.py", "--topic", topic], TOPIC_MODELING_TIMEOUT)
 
         # Step 3: classify (always — new papers only in update mode without --category)
         run_step("classify_papers",
@@ -3333,9 +3352,10 @@ def main():
         run_step("inject_frontmatter",
                  ["python", "pipeline/inject_frontmatter.py", "--topic", topic], 600)
         # Keep the collection-independent bibliography DB synchronized with every
-        # review/frontmatter refresh. The ordered helper makes strict validation
-        # a hard publication gate and `--changed-only` keeps it incremental.
-        run_bibliography_release_steps(run_step)
+        # review/frontmatter refresh; `--changed-only` keeps it incremental.
+        # Connection import, strict validation and push wait for the `_cross`
+        # refresh below (run_bibliography_publish_steps).
+        run_bibliography_build_steps(run_step)
         run_step("generate_moc",
                  ["python", "pipeline/generate_moc.py", "--topic", topic], 600)
         # Refresh an existing visualization without opting into LLM insights;
@@ -3362,7 +3382,7 @@ def main():
             if missing:
                 log(f"\n  [verify_umap] {len(missing)} papers missing UMAP coordinates — re-running topic_modeling...")
                 run_step("topic_modeling (umap fix)",
-                         [topic_modeling_python, "pipeline/topic_modeling.py", "--topic", topic, "--skip-connections"], 3600)
+                         [topic_modeling_python, "pipeline/topic_modeling.py", "--topic", topic, "--skip-connections"], TOPIC_MODELING_TIMEOUT)
                 if args.insights or (get_topic_dir(topic) / "network.html").is_file():
                     run_step("generate_network (rebuild)",
                              ["python", "pipeline/generate_network.py", "--topic", topic], 600)
@@ -3407,6 +3427,7 @@ def main():
         # Merge without embeddings, retaining an existing aggregate's policy
         # and refreshing its page plus any already-enabled network.
         run_cross_view_refresh(run_step, topic)
+        run_bibliography_publish_steps(run_step)
 
         # Fixed query vectors make this a deterministic, network-free deploy
         # gate. A source collection and the merged agent collection must both
