@@ -110,6 +110,21 @@ def resolve_credential(
     raise CredentialNotConfigured("credential is not configured")
 
 
+def os_keyring_secret(service: str, account: str) -> str:
+    """Read another tool's item from the native OS keyring; "" when absent.
+
+    For local runtimes that own their key (e.g. oMLX stores ``omlx-local``),
+    so Paper Curation reuses it instead of keeping a second copy.
+    """
+    try:
+        value = _keyring().get_password(service, account)
+    except CredentialsError:
+        return ""
+    except Exception as exc:
+        raise CredentialsError("OS keyring lookup failed") from exc
+    return value if isinstance(value, str) else ""
+
+
 def optional_credential(provider: str) -> str:
     """`resolve_credential` for optional features: "" when not configured."""
     try:

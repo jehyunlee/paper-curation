@@ -445,13 +445,19 @@ def explain_pair(source: dict, target: dict) -> dict:
         cached = cache.exists()
         result = _read_cache(cache, identity) if cached else None
         request_prompt = prompt
+        output_tokens = MAX_OUTPUT_TOKENS
         for attempt in range(2):
             if not cached:
                 try:
                     result = text_providers.generate_structured(
                         PROVIDER, model, SYSTEM_PROMPT, request_prompt, EXPLANATION_SCHEMA,
-                        capability="comparison", max_output_tokens=MAX_OUTPUT_TOKENS,
+                        capability="comparison", max_output_tokens=output_tokens,
                         credential_ref=f"credential:{PROVIDER}")
+                except text_providers.ProviderTruncatedError:
+                    if attempt == 1:
+                        raise
+                    output_tokens *= 2
+                    continue
                 except text_providers.ProviderSchemaError as exc:
                     # A missing or malformed field (seen live) gets the same single
                     # repair attempt as a payload failing local validation.

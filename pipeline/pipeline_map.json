@@ -90,9 +90,9 @@
           "features": [
             "review"
           ],
-          "desc": "Claude Sonnet이 6섹션 한국어 리뷰를 씁니다.",
+          "desc": "Claude Sonnet 5.5가 6섹션 한국어 리뷰를 씁니다.",
           "cost": "paid",
-          "model": "claude-sonnet-5",
+          "model": "claude-sonnet-5-5",
           "inputs": [
             "text.md",
             "figures/"
@@ -207,12 +207,14 @@
             "timeline-text",
             "timeline-image"
           ],
-          "desc": "카테고리별 연구 흐름 내러티브와 PaperBanana 타임라인 그림을 만듭니다.",
+          "desc": "카테고리별 연구 흐름 내러티브와 PaperBanana 타임라인 그림을 만듭니다. 단일 학회 토픽은 메인 그림을 카테고리 상호작용 지도로, 카테고리별 그림을 하위 주제 상호작용 지도로 그립니다.",
           "cost": "paid",
           "model": "claude-opus-5",
           "outputs": [
             "research_timeline.png",
-            "category_timeline_*.png"
+            "category_interaction_map.png",
+            "category_timeline_*.png",
+            "subtheme_map_*.png"
           ]
         }
       ]

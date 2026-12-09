@@ -604,8 +604,15 @@ def _render_public_copies(topics):
     snapshot is restored in the finally, so the LOCAL working tree stays fully
     unrestricted. Returns {path: full_bytes}."""
     topics = topics or _discover_deployable_topics()
-    slugs = _deploy_slugs(topics)
+    # Wrangler ships the shared papers tree, not just papers linked from
+    # these topic indexes. An existing local-only review at a direct URL
+    # must not carry its local navigation into the upload either.
+    reviewed_assets = {p.parent.name for p in Path(PAPERS_DIR).glob("[0-9]*/index.html")
+                       if (p.parent / "review.md").is_file()}
+    slugs = sorted(reviewed_assets.union(_deploy_slugs(topics)))
     paths = [str(get_topic_dir(t) / "index.html") for t in topics]
+    if "ai4s-neurips2026" in topics:
+        paths.append(str(get_topic_dir("ai4s-neurips2026") / "network.html"))
     for s in slugs:
         paths.append(os.path.join(PAPERS_DIR, s, "index.html"))
     snaps = {}

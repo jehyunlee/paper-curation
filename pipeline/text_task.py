@@ -9,7 +9,7 @@ import json
 import math
 import sys
 
-from lib.text_providers import DEFAULT_MODELS, TextProviderError, generate_structured
+from lib.text_providers import DEFAULT_MODELS, TextProviderError, generate_structured, output_token_bound
 
 CLAIMS_SCHEMA = {"type": "object", "properties": {"status": {"type": "string", "enum": ["completed", "insufficient-data"]},
     "claims": {"type": "array",
@@ -31,12 +31,12 @@ def _validate(request):
     feature, provider = request.get("feature"), request.get("provider")
     if not isinstance(feature, str) or not isinstance(provider, str) or feature not in {"summary", "chat", "comparison"} or provider not in DEFAULT_MODELS:
         return None, _error("unsupported feature or provider")
-    if provider == "ollama" and feature == "comparison":
-        return None, _error("Ollama supports summary and chat only")
+    if provider == "local" and feature == "comparison":
+        return None, _error("the local model supports summary and chat only")
     model = request.get("model", DEFAULT_MODELS[provider])
     if model != DEFAULT_MODELS[provider]: return None, _error("unsupported model for provider")
     reference = request.get("credential_ref")
-    if reference is not None and (provider == "ollama" or reference != f"credential:{provider}"):
+    if reference is not None and (provider == "local" or reference != f"credential:{provider}"):
         return None, _error("invalid credential_ref")
     sources = request.get("sources")
     if not isinstance(sources, list) or not sources: return None, _error("sources are required")
@@ -61,7 +61,7 @@ def _validate(request):
 def _estimate(request):
     cap = request.get("max_cost_usd")
     rates = request.get("per_million_rates")
-    if request["provider"] == "ollama":
+    if request["provider"] == "local":
         if cap is not None and (isinstance(cap, bool) or not isinstance(cap, (int, float)) or not math.isfinite(cap) or cap < 0):
             return None, "max_cost_usd requires a finite nonnegative value"
         return 0.0, None
@@ -69,7 +69,8 @@ def _estimate(request):
     if isinstance(cap, bool) or not isinstance(cap, (int, float)) or not math.isfinite(cap) or cap < 0 or not isinstance(rates, dict) or set(rates) != {"input", "output"}: return None, "max_cost_usd requires supplied per_million_rates"
     inp, out = rates.get("input"), rates.get("output")
     if not all(not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(v) and v >= 0 for v in (inp, out)): return None, "max_cost_usd requires input and output per-million rates"
-    estimate = request["input_token_bound"] / 1_000_000 * inp + request["max_output_tokens"] / 1_000_000 * out
+    estimate = (request["input_token_bound"] / 1_000_000 * inp
+                + output_token_bound(request["provider"], request["max_output_tokens"]) / 1_000_000 * out)
     return estimate, "estimated cost exceeds max_cost_usd" if estimate > cap else None
 
 
@@ -106,7 +107,7 @@ def run(request, execute=False):
         "per_million_rates": request.get("per_million_rates"),
     })
     input_sha256 = hashlib.sha256((system + "\n" + prompt).encode()).hexdigest()
-    if validated["provider"] == "ollama":
+    if validated["provider"] == "local":
         credential = {"configured": True, "reference": None}
     else:
         from lib.credentials import credential_status

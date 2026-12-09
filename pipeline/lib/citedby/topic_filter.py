@@ -23,6 +23,8 @@ import json
 import logging
 import re
 
+from lib.text_providers import output_token_bound
+
 logger = logging.getLogger(__name__)
 
 # 배치 분류/요약은 저비용 tier 로 충분하다. paper-curation 의 다른 배치 단계
@@ -103,7 +105,7 @@ def _call_google(key: str, model: str, prompt: str, max_tokens: int,
         contents=(f"{system}\n\n{prompt}" if system else prompt),
         config=types.GenerateContentConfig(
             temperature=0,
-            max_output_tokens=max_tokens,
+            max_output_tokens=output_token_bound("google", max_tokens),
             response_mime_type=("application/json"
                                 if system == _JSON_SYSTEM else "text/plain"),
         ),
@@ -425,12 +427,12 @@ def generate_summaries(papers: list[dict], topic: str, *,
 # 근거 6만 자를 읽고 논문을 비교하는 작업이므로 최상위를 쓴다.
 ANSWER_MODELS = (
     ("anthropic", "claude-opus-5"),
-    ("google", "gemini-3.5-flash"),
+    ("google", "gemini-4-neon"),
     ("openai", "gpt-5.5"),
 )
 PLAN_MODELS = (
     ("anthropic", "claude-sonnet-5"),
-    ("google", "gemini-3.1-flash-lite"),
+    ("google", "gemini-4-neon"),
     ("openai", "gpt-4.1"),
 )
 
@@ -563,7 +565,7 @@ def _stream_google(key, model, prompt, max_tokens, on_delta, web_search,
     config = {
         "system_instruction": _STREAM_SYSTEM,
         "temperature": 0.4,
-        "max_output_tokens": max_tokens,
+        "max_output_tokens": output_token_bound("google", max_tokens),
     }
     if web_search:
         config["tools"] = [types.Tool(google_search=types.GoogleSearch())]

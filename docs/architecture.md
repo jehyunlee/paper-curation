@@ -18,7 +18,7 @@
 | | 설명 |
 |---|---|
 | **입력** | 추출된 텍스트 + Figure |
-| **처리** | <ul><li>기본 Anthropic Claude Sonnet 5가 한국어 리뷰 7개 섹션 작성 (Essence · Motivation · Achievement · How · Originality · Limitation & Further Study · Evaluation). Limitation 아래 <code>### Data Artifacts</code>는 <a href="https://app.jehyunlee.dev/dataartifact/">데이터 인위성 지도</a>의 효과 목록(<code>pipeline/lib/data_artifacts.json</code>)으로 논문이 범할 수 있는 오류를 단계·관련도·근거·설명으로 적음(리뷰 호출과 별도인 같은 제공자의 구조화 호출, 실패 시 리뷰도 실패. 새로 생성·재생성되는 리뷰에만 들어가며 기존 리뷰는 일괄 보강하지 않음); OpenAI와 Google은 명시적 provider 선택이며 자동 fallback이 아님</li><li>기술 용어는 원문 그대로 유지</li><li>동시 처리 (기본 16, Tier 4)</li></ul> |
+| **처리** | <ul><li>기본 Anthropic Claude Sonnet 5.5가 한국어 리뷰 7개 섹션 작성 (Essence · Motivation · Achievement · How · Originality · Limitation & Further Study · Evaluation). Limitation 아래 <code>### Data Artifacts</code>는 <a href="https://app.jehyunlee.dev/dataartifact/">데이터 인위성 지도</a>의 효과 목록(<code>pipeline/lib/data_artifacts.json</code>)으로 논문이 범할 수 있는 오류를 단계·관련도·근거·설명으로 적음(리뷰 호출과 별도인 같은 제공자의 구조화 호출, 실패 시 리뷰도 실패. 새로 생성·재생성되는 리뷰에만 들어가며 기존 리뷰는 일괄 보강하지 않음); OpenAI와 Google은 명시적 provider 선택이며 자동 fallback이 아님</li><li>기술 용어는 원문 그대로 유지</li><li>동시 처리 (기본 16, Tier 4)</li></ul> |
 | **출력** | <ul><li><code>papers/{slug}/review.md</code></li><li><code>papers/{slug}/index.html</code></li></ul> |
 | **활용** | 브라우저에서 리뷰 열람, Figure 인라인 표시, Related Papers 자동 연결 |
 
@@ -182,7 +182,7 @@ LLM 응답의 JSON 파싱 흔들림을 0 으로 만들기 위해 Anthropic tool-
 
 | 호출처 | tool 이름 | 모델 |
 |---|---|---|
-| `write_review` (논문 1편 리뷰 JSON) | `emit_review` | Sonnet 5 |
+| `write_review` (논문 1편 리뷰 JSON) | `emit_review` (Sonnet 5.5·Opus 5.5 는 강제 tool 호출을 거부하므로 같은 스키마를 structured outputs `output_config.format` 으로 받음) | Sonnet 5.5 |
 | `extract_insights.extract_cross_category_insights` | `emit_insights` | Sonnet (+ OpenAI/Gemini fallback) |
 
 ### 5. Figure pre-validator — `api/extract.pre_validate_figure`

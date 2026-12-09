@@ -148,21 +148,21 @@ The default `overwrite: false` preserves existing reviews. Change it to `true` o
 
 | Review provider | Default model | Selection |
 |---|---|---|
-| `anthropic` | `claude-sonnet-5` | Default |
+| `anthropic` | `claude-sonnet-5-5` | Default |
 | `openai` | `gpt-5` | Explicit |
-| `google` | `gemini-3.1-pro-preview` | Explicit |
+| `google` | `gemini-4-neon` | Explicit |
 
 When changing provider, change the top-level `credential_ref` to that provider too. Direct `local_review.py` uses a flat request with `provider`, `credential_ref`, and `budget` inside the local request, not the `params.request` wrapper. Do not mix the two CLI shapes.
 
 ### 3.2 Evidence-grounded summaries and chat
 
-`summary` summarizes when its question is omitted; `chat` requires `question`. Both support Anthropic, OpenAI, Google, or loopback Ollama. `comparison` needs at least two sources and does not support Ollama. Source text is in the request file, so never commit sensitive text to a shared repository.
+`summary` summarizes when its question is omitted; `chat` requires `question`. Both support Anthropic, OpenAI, Google, or the loopback `local` model (oMLX). `comparison` needs at least two sources and does not support `local`. Source text is in the request file, so never commit sensitive text to a shared repository.
 
 ```json
 {
   "schema_version": 1,
   "feature": "chat",
-  "provider": "ollama",
+  "provider": "local",
   "params": {
     "sources": [{"id": "paper-a", "title": "__TITLE__", "text": "__LOCAL_EXCERPT__"}],
     "question": "Explain the claims and limitations in this text with supporting quotations.",
@@ -172,9 +172,9 @@ When changing provider, change the top-level `credential_ref` to that provider t
 }
 ```
 
-Loopback Ollama needs no cloud API key. For a cloud provider, add top-level `credential_ref` and, when required, `budget`. `max_input_chars` ranges from 1 to 1,000,000 and `max_output_tokens` from 1 to 32,000. A text task does not report success when the model cannot provide source-grounded citations.
+The loopback `local` model needs no cloud API key; serve-side code reads the oMLX key from `OMLX_API_KEY` or the `omlx-local` keychain item. For a cloud provider, add top-level `credential_ref` and, when required, `budget`. `max_input_chars` ranges from 1 to 1,000,000 and `max_output_tokens` from 1 to 32,000. A text task does not report success when the model cannot provide source-grounded citations.
 
-Save it as `chat.request.json`, then plan and execute. For a summary, change `feature` to `summary` and adjust the question to a summary request. Ollama and local model `qwen3.8:27b-mlx` must be ready.
+Save it as `chat.request.json`, then plan and execute. For a summary, change `feature` to `summary` and adjust the question to a summary request. The oMLX server with `Qwen4-35B-A3B-oQ4e-mtp` must be running.
 
 ```bash
 python pipeline/run_feature.py --request chat.request.json

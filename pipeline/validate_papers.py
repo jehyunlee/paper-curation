@@ -22,6 +22,7 @@ from collections import defaultdict
 from pathlib import Path
 
 from config_loader import PAPERS_DIR as _PAPERS_DIR, DOCS_DIR, get_topic_dir
+from lib import interaction_map
 PAPERS_DIR = str(_PAPERS_DIR)
 
 try:
@@ -268,6 +269,8 @@ def check_python_list_literals(review_path, fix=False):
 def check_timeline_mismatch(topic):
     """{topic}/index.html/_new_classification.json의 카테고리 목록과 실제 존재하는
     category_timeline_*.png 파일명을 비교. 둘 중 한쪽에만 있으면 경고.
+    상호작용 지도 토픽은 카테고리 그림이 subtheme_map_*.png 다(하위 주제끼리
+    연결이 없어 spec 이 None 인 카테고리는 그림이 없다).
 
     - 분류에 있는데 이미지 없음 → timeline 재생성 필요
     - 이미지가 있는데 분류에 없음 → stale PNG (cleanup 대상)
@@ -301,11 +304,16 @@ def check_timeline_mismatch(topic):
     if primaries:
         categories = [c for c in categories if c in primaries]
 
+    prefix = "category_timeline_"
+    if interaction_map.uses_map(str(topic_dir)):
+        prefix = "subtheme_map_"
+        specs = interaction_map.load_subtheme_specs(str(topic_dir))
+        categories = [c for c in categories if not (c in specs and specs[c] is None)]
     expected_slugs = {category_slug(c) for c in categories}
     # Check both png and webp (deploy-stage webp)
     actual_slugs = set()
     for p in topic_dir.iterdir():
-        m = re.match(r"category_timeline_(.+)\.(png|webp)$", p.name)
+        m = re.match(rf"{prefix}(.+)\.(png|webp)$", p.name)
         if m:
             actual_slugs.add(m.group(1))
 

@@ -17,6 +17,8 @@ from collections import defaultdict
 from datetime import datetime
 
 from config_loader import PAPERS_DIR as _PAPERS_DIR, get_topic_dir
+from lib import license_util
+from lib.atomic_io import atomic_write_text
 from lib.topic_links import paper_link_topic_script
 
 PAPERS_DIR = str(_PAPERS_DIR)
@@ -175,8 +177,12 @@ def build_network_data(topic):
 
     nodes = []
     slug_set = set()
+    restricted = set()
+    suppress_nd = os.environ.get("PC_PUBLIC_BUILD") == "1" and os.environ.get("PC_ND_POLICY") != "show"
     for p in topic_papers:
         slug = p["slug"]
+        if suppress_nd and license_util.is_nd(license_util.normalize(p.get("license") or "")):
+            restricted.add(slug)
         cls = classifications[slug]
         cat = cls.get("primary_category", "Other")
         sub = cls.get("sub_category", "")
@@ -190,7 +196,7 @@ def build_network_data(topic):
             "id": slug, "num": num, "title": p.get("title", ""),
             "category": cat, "all_categories": all_cats,
             "sub_category": sub, "score": score,
-            "year": year, "essence": (p.get("essence", "") or "")[:200],
+            "year": year, "essence": "" if slug in restricted else (p.get("essence", "") or "")[:200],
             "color": cat_colors.get(cat, "#999999"),
             "shape": cat_shapes.get(cat, "circle"),
             "multi": is_multi,
@@ -214,19 +220,20 @@ def build_network_data(topic):
             if target not in slug_set or target == slug:
                 continue
             rel = c.get("relation", "alternative")
+            reason = "" if slug in restricted or target in restricted else c.get("reason", "")
             key = frozenset((slug, target))
             if key in _pair_idx:
                 existing = links[_pair_idx[key]]
                 if _REL_ORDER.get(rel, 9) < _REL_ORDER.get(existing["relation"], 9):
                     existing["relation"] = rel
-                    existing["reason"] = c.get("reason", "")
+                    existing["reason"] = reason
                     existing["color"] = RELATION_COLORS.get(rel, "#ccc")
                 continue
             _pair_idx[key] = len(links)
             links.append({
                 "source": slug, "target": target,
                 "relation": rel,
-                "reason": c.get("reason", ""),
+                "reason": reason,
                 "color": RELATION_COLORS.get(rel, "#ccc"),
             })
 
@@ -245,7 +252,7 @@ def build_network_data(topic):
                                             "reason": c.get("reason", "")}]
             lst.append({
                 "o": t,
-                "r": [[rr.get("relation", "alternative"), rr.get("reason", "")]
+                "r": [[rr.get("relation", "alternative"), "" if slug in restricted or t in restricted else rr.get("reason", "")]
                       for rr in reasons],
             })
         if lst:
@@ -1399,19 +1406,23 @@ render();
 </html>"""
 
 
-def _run_network(topic="ai4s"):
+def _run_network(topic="ai4s", *, expected_slugs=None):
     """Programmatic entrypoint for generate_network."""
     topic_dir = str(get_topic_dir(topic))
 
     log(f"Building network for {topic}...")
     nodes, links, cat_colors, cat_shapes, sub_colors, years, has3D, node_conns = build_network_data(topic)
+    if expected_slugs is not None:
+        actual = {n["id"] for n in nodes}
+        if len(nodes) != len(actual) or actual != expected_slugs:
+            raise ValueError(f"{topic}: network/list mismatch: {len(nodes)} nodes, "
+                             f"{len(expected_slugs - actual)} missing, {len(actual - expected_slugs)} extra")
     log(f"  {len(nodes)} nodes, {len(links)} links, has3D={has3D}")
 
     html = generate_html(nodes, links, cat_colors, cat_shapes, sub_colors, years, topic, has3D=has3D, node_conns=node_conns)
 
     out_path = os.path.join(topic_dir, "network.html")
-    with open(out_path, "w", encoding="utf-8") as f:
-        f.write(html)
+    atomic_write_text(out_path, html)
     log(f"  Written: {out_path} ({len(html):,} chars)")
     log("Done!")
     return out_path

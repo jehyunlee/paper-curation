@@ -2,7 +2,8 @@
 Paper-Curation --local --update-force 배치 실행 스크립트.
 
 사용법:
-  PYTHONUTF8=1 python run_update_force.py --topic ai4s
+  PYTHONUTF8=1 python pipeline/run_update_force.py --topic ai4s+scisci --mode curate
+  # --topic 생략 시 config.json의 zotero.intake_topic 사용 (기본 ai4s+scisci).
   # --concurrency 기본값 16 (Anthropic Tier 4). Tier 1~3 은 4~12 로 낮춤.
 
 기능:
@@ -37,29 +38,55 @@ from datetime import datetime
 from config_loader import (
     PAPERS_DIR as _PAPERS_DIR, PIPELINE_DIR, _ssl_ctx,
     get_zotero_api_key, get_zotero_user_id, get_collection_key, get_collections, get_zotero_dir,
-    get_topic_dir, get_google_key,
+    get_topic_dir, get_google_key, get_intake_topic, get_intake_collection_keys,
 )
 from lib.categories import category_slug
 from lib import data_artifacts
+from lib import interaction_map
 PAPERS_DIR = str(_PAPERS_DIR)
 PROJECT_ROOT = PIPELINE_DIR.parent
 
 
+def _category_figure_missing(topic_dir, cat, subtheme_specs):
+    """The category's missing figure file, or None when it is present (or not
+    needed). subtheme_specs: the map topic's sub-theme specs, None on a
+    timeline topic.
+
+    Map topic: docs/{topic}/subtheme_map_{slug}.png, unless its spec says the
+    sub-themes have no links to draw. Timeline topic:
+    docs/{topic}/category_timeline_{slug}.{png,webp}.
+    """
+    if subtheme_specs is not None:
+        name = interaction_map.subtheme_image(cat)
+        if cat in subtheme_specs and subtheme_specs[cat] is None:
+            return None
+        path = os.path.join(topic_dir, name)
+        return None if os.path.exists(path) and os.path.getsize(path) > 0 else name
+    slug = category_slug(cat)
+    for ext in ("png", "webp"):
+        path = os.path.join(topic_dir, f"category_timeline_{slug}.{ext}")
+        if os.path.exists(path) and os.path.getsize(path) > 0:
+            return None
+    return f"category_timeline_{slug}.png"
+
+
+def _subtheme_specs_if_map(topic_dir):
+    return (interaction_map.load_subtheme_specs(topic_dir)
+            if interaction_map.uses_map(topic_dir) else None)
+
+
 def _split_cats_by_image_presence(topic, cats):
-    """Split categories by whether their timeline image exists.
+    """Split categories by whether their figure (timeline, or sub-theme map on
+    a map topic) exists.
 
     Returns (cats_with_image, cats_missing_image).
-    Image path: docs/{topic}/category_timeline_{slug}.{png,webp}
     """
-    topic_dir = get_topic_dir(topic)
+    topic_dir = str(get_topic_dir(topic))
+    specs = _subtheme_specs_if_map(topic_dir)
     with_image = []
     missing = []
     for cat in cats:
-        slug = category_slug(cat)
-        has_image = any(
-            os.path.exists(os.path.join(str(topic_dir), f"category_timeline_{slug}.{ext}"))
-            for ext in ("png", "webp")
-        )
+        has_image = _category_figure_missing(topic_dir, cat, specs) is None
         (with_image if has_image else missing).append(cat)
     return with_image, missing
 
@@ -75,11 +102,16 @@ def _topic_default_artifacts_missing(topic):
     topic_dir = get_topic_dir(topic)
     topic_dir_str = str(topic_dir)
     missing = []
+    # A topic with an interaction-map spec gets the map as its main figure
+    # instead of the research timeline (generate_timelines --interaction-map).
+    main_figure = (interaction_map.IMAGE_FILE
+                   if os.path.exists(os.path.join(topic_dir_str, interaction_map.SPEC_FILE))
+                   else "research_timeline.png")
     required = [
         "_category_summaries.json",
         "_category_narratives.json",
         "_timeline_narrative.json",
-        "research_timeline.png",
+        main_figure,
     ]
     for name in required:
         path = os.path.join(topic_dir_str, name)
@@ -99,21 +131,18 @@ def _topic_default_artifacts_missing(topic):
         except Exception:
             expected_categories = []
 
+    subtheme_specs = _subtheme_specs_if_map(topic_dir_str)
+    prefix = "subtheme_map_" if subtheme_specs is not None else "category_timeline_"
     if expected_categories:
         for cat in expected_categories:
-            slug = category_slug(cat)
-            has_image = any(
-                os.path.exists(os.path.join(topic_dir_str, f"category_timeline_{slug}.{ext}"))
-                and os.path.getsize(os.path.join(topic_dir_str, f"category_timeline_{slug}.{ext}")) > 0
-                for ext in ("png", "webp")
-            )
-            if not has_image:
-                missing.append(f"category_timeline_{slug}.png")
+            name = _category_figure_missing(topic_dir_str, cat, subtheme_specs)
+            if name:
+                missing.append(name)
     elif not os.path.isdir(topic_dir_str) or not any(
-        name.startswith("category_timeline_") and name.endswith((".png", ".webp"))
+        name.startswith(prefix) and name.endswith((".png", ".webp"))
         for name in os.listdir(topic_dir_str)
     ):
-        missing.append("category_timeline_*.png")
+        missing.append(f"{prefix}*.png")
 
     return missing
 
@@ -429,6 +458,19 @@ def save_checkpoint(cp):
 # ── Phase 1: Fetch Zotero ──
 
 def fetch_zotero_items(collection_key):
+    if isinstance(collection_key, (list, tuple)):
+        # A paper present in both member collections is reviewed once. Prefer
+        # its freshest record if a user edits between the two GET requests.
+        by_key = {}
+        for key in dict.fromkeys(collection_key):
+            for item in fetch_zotero_items(key):
+                item_key = item.get('key')
+                if not item_key:
+                    raise ValueError('Zotero item is missing its key')
+                previous = by_key.get(item_key)
+                if previous is None or item.get('version', 0) > previous.get('version', 0):
+                    by_key[item_key] = item
+        return sorted(by_key.values(), key=lambda item: (item.get('title', '').casefold(), item['key']))
     items = []
     start = 0
     while True:
@@ -1556,9 +1598,6 @@ REVIEW_TOOL_SCHEMA = {
 }
 
 WRITE_REVIEW_SCHEMA_VERSION = "v1"
-# 기존 review.md 는 재생성하지 않으므로 모델 변경은 신규 리뷰부터 적용된다
-# (캐시 키에 model 포함 — 변경 시 기존 캐시는 자연 무효).
-WRITE_REVIEW_MODEL = "claude-sonnet-5"
 
 
 _REVIEW_STR_TAGS = ("essence", "known", "gap", "why", "approach", "achievement",
@@ -1690,8 +1729,8 @@ def write_review(
         return False
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     from lib.text_providers import generate_structured, validate_review_payload
-    from lib.text_providers import DEFAULT_MODELS
-    selected_model = model or DEFAULT_MODELS.get(provider)
+    from lib.text_providers import REVIEW_MODELS
+    selected_model = model or REVIEW_MODELS.get(provider)
     if not selected_model:
         return False
 
@@ -2035,7 +2074,7 @@ def fix_evaluation_format(slug_dir):
         eval_section = content.split("## Evaluation")[-1]
         scores = {}
         for label in ["Novelty", "Technical Soundness", "Significance", "Clarity", "Overall"]:
-            m = re.search(rf'{label}\D*(\d+(?:\.\d+)?)\s*/\s*5', eval_section)
+            m = re.search(rf'{label}[^\d\n]*(\d+(?:\.\d+)?)[ \t]*/[ \t]*5', eval_section)
             if m:
                 scores[label] = m.group(1)
         verdict_m = re.search(r'\*\*총평\*\*[:\s]*(.+?)(?:\n|$)', eval_section)
@@ -2043,9 +2082,9 @@ def fix_evaluation_format(slug_dir):
 
         new_eval = "\n## Evaluation\n\n"
         for label in ["Novelty", "Technical Soundness", "Significance", "Clarity", "Overall"]:
-            new_eval += f"- {label}: {scores.get(label, '3')}/5\n"
-        if verdict:
-            new_eval += f"\n**총평**: {verdict}\n"
+            value = f"{scores[label]}/5" if label in scores else "<해당 내용 없음>"
+            new_eval += f"- {label}: {value}\n"
+        new_eval += f"\n**총평**: {verdict or '<해당 내용 없음>'}\n"
 
         before_eval = content.split("## Evaluation")[0]
         content = before_eval + new_eval
@@ -2292,6 +2331,12 @@ SIDECAR_NAME = "bibliography.json"
 SIDECAR_SCHEMA = "bibliography-sidecar-1"
 
 
+def _review_models():
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from lib.text_providers import REVIEW_MODELS
+    return REVIEW_MODELS
+
+
 def write_bibliography_sidecar(
         item, slug_dir, pdf_path, *, include_affiliations=True,
         review_provider="anthropic", review_model=None):
@@ -2335,7 +2380,7 @@ def write_bibliography_sidecar(
             if c.get("creatorType") in (None, "author")],
         "review": {
             "provider": review_provider,
-            "model": review_model or WRITE_REVIEW_MODEL,
+            "model": review_model or _review_models()[review_provider],
             "schema_version": WRITE_REVIEW_SCHEMA_VERSION,
         },
     }
@@ -2355,10 +2400,26 @@ def write_bibliography_sidecar(
         payload["affiliations"] = []
         payload["affiliation_error"] = f"{type(exc).__name__}: {exc}"
 
-    tmp = os.path.join(slug_dir, SIDECAR_NAME + ".tmp")
+    # A source URL verified at intake belongs to these exact PDF bytes, not
+    # just to the title (or to a different revision of the same Zotero item).
+    sidecar_path = os.path.join(slug_dir, SIDECAR_NAME)
+    if pdf_path and zotero.get("key") and os.path.isfile(sidecar_path):
+        try:
+            with open(sidecar_path, encoding="utf-8") as fh:
+                previous = json.load(fh)
+            if isinstance(previous, dict) and previous.get("zotero", {}).get("key") == zotero["key"]:
+                verified = previous.get("verified_original_pdf")
+                if isinstance(verified, dict) and isinstance(verified.get("url"), str):
+                    with open(pdf_path, "rb") as fh:
+                        if hashlib.file_digest(fh, "sha256").hexdigest() == verified.get("sha256"):
+                            payload["verified_original_pdf"] = verified
+        except (OSError, ValueError, AttributeError):
+            pass  # No readable proof of identity; do not keep the old URL.
+
+    tmp = sidecar_path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(payload, fh, ensure_ascii=False, indent=1)
-    os.replace(tmp, os.path.join(slug_dir, SIDECAR_NAME))
+    os.replace(tmp, sidecar_path)
     return payload
 
 
@@ -2685,9 +2746,10 @@ def _run_curate(topic, *, mode=None, concurrency=16, resume=False,
         sys.argv = argv_backup
 
 
-def main():
+def _parse_args(argv=None):
     parser = argparse.ArgumentParser(description="Paper-curation --update-force batch")
-    parser.add_argument("--topic", default="ai4s", help="Topic: ai4s or scisci")
+    parser.add_argument("--topic", default=None,
+                        help="Configured topic alias; defaults to zotero.intake_topic (ai4s+scisci).")
     parser.add_argument("--concurrency", type=int, default=16, help="Parallel workers (Tier 4 default; lower for Tier 1~3 — see README)")
     parser.add_argument("--resume", action="store_true", help="Resume from checkpoint")
     parser.add_argument("--skip-existing", action="store_true",
@@ -2731,7 +2793,17 @@ def main():
                              "rebuild=regenerate all reviews; reclassify=re-run topic modeling on existing reviews; "
                              "retime=regenerate timeline narratives+images only. "
                              "When set, overrides --resume/--skip-existing/--timeline/--category combinations.")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.topic is None:
+        try:
+            args.topic = get_intake_topic()
+        except ValueError as exc:
+            parser.error(str(exc))
+    return args
+
+
+def main():
+    args = _parse_args()
 
     # Apply --mode → legacy flags mapping. Pure translation; no behavior change
     # when --mode is absent (args.mode is None → all legacy flags honored as-is).
@@ -2742,6 +2814,9 @@ def main():
     global _STRICT_PDF, ZOTERO_DIR, COLLECTIONS
     ZOTERO_DIR = get_zotero_dir()
     COLLECTIONS = get_collections()
+    collection_keys = get_intake_collection_keys(args.topic)
+    if len(collection_keys) > 1 and args.dedup_execute:
+        raise ValueError('union intake does not delete Zotero items; use an explicit collection dedup command')
 
     # Propagate strict-pdf flag to find_pdf()
     _STRICT_PDF = args.strict_pdf
@@ -2768,7 +2843,7 @@ def main():
     # pass --dedup-execute once trust is built and you want auto-deletion.
     # `--slugs` and `--dry-run` modes skip the preflight because they are
     # targeted operations that should not touch the collection as a whole.
-    if not args.skip_dedup and not args.slugs and not args.dry_run:
+    if not args.skip_dedup and not args.slugs and not args.dry_run and len(collection_keys) == 1:
         dedup_script = os.path.join(os.path.dirname(__file__), "dedup_zotero.py")
         if os.path.exists(dedup_script):
             print(f"\n[preflight] Zotero dedup ({'EXECUTE' if args.dedup_execute else 'dry-run'}) for topic={args.topic}")
@@ -2778,11 +2853,6 @@ def main():
             rc = subprocess.call(dedup_cmd)
             if rc != 0:
                 print(f"[preflight] dedup exited {rc} — continuing anyway")
-
-    collection_key = COLLECTIONS.get(args.topic, "")
-    if not collection_key:
-        print(f"Unknown topic: {args.topic}")
-        return
 
     # Load checkpoint
     if args.resume:
@@ -2798,8 +2868,8 @@ def main():
 
     sync_bibliography_db("--pull", required=False)
     # Fetch items
-    log(f"Fetching Zotero collection '{args.topic}' ({collection_key})...")
-    items = fetch_zotero_items(collection_key)
+    log(f"Fetching Zotero intake '{args.topic}' ({', '.join(collection_keys)})...")
+    items = fetch_zotero_items(collection_keys)
     log(f"Total papers: {len(items)}")
 
     # Get existing slugs

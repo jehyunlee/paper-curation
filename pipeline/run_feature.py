@@ -87,7 +87,7 @@ def _validate(feature: dict, request: Any) -> dict:
         raise FeatureBlocked("failed", "provider is not supported for this capability")
     selected = provider or next(iter(feature["supported_providers"]), None)
     reference = request.get("credential_ref")
-    if reference is not None and (selected is None or selected == "ollama" or reference != f"credential:{selected}"):
+    if reference is not None and (selected is None or selected == "local" or reference != f"credential:{selected}"):
         raise FeatureBlocked("failed", "invalid credential reference")
     budget = request.get("budget")
     if budget is not None:
@@ -416,7 +416,9 @@ def _execute(feature: dict, params: dict) -> dict:
             raise FeatureBlocked("insufficient-data", "timeline inputs or configured backend are unavailable")
         topic_dir = ROOT / "docs" / params["topic"]
         outputs = ([topic_dir / "_category_narratives.json"] if feature_id == "timeline-text"
-                   else [*topic_dir.glob("category_timeline_*.png"), topic_dir / "research_timeline.png"])
+                   else [*topic_dir.glob("category_timeline_*.png"), topic_dir / "research_timeline.png",
+                         topic_dir / "category_interaction_map.png",
+                         *topic_dir.glob("subtheme_map_*.png")])
         outputs = [str(path) for path in outputs if path.is_file()]
         if not outputs:
             raise FeatureBlocked("failed", "timeline produced no requested artifact")

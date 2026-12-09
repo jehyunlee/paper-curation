@@ -113,6 +113,19 @@ class RelationExplanationTests(unittest.TestCase):
         prompt = self.generate.call_args.args[3]
         self.assertLess(len(prompt), 3_000)
 
+    def test_truncation_retries_with_more_room_without_caching_partial_output(self):
+        cut = text_providers.ProviderTruncatedError("truncated")
+        self.generate.side_effect = [cut, cut]
+        with self.assertRaises(text_providers.ProviderTruncatedError):
+            self._explain()
+        calls = self.generate.call_args_list
+        self.assertEqual(len(calls), 2)
+        self.assertGreater(calls[1].kwargs["max_output_tokens"], calls[0].kwargs["max_output_tokens"])
+        self.assertFalse(self._cache_paths())
+        self.generate.side_effect = [cut, self._generate("anthropic", MODEL)]
+        self.assertEqual(self._explain()["reason"], FORWARD_REASON)
+        self.assertEqual(len(self._cache_paths()), 1)
+
     def test_result_is_cached_and_reverse_request_reuses_it(self):
         first = self._explain()
         again = explanations.explain_pair(self.target, self.source)

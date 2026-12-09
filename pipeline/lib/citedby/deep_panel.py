@@ -33,7 +33,7 @@ MAX_OUT = 16000    # 기본 답변 토큰; Deeper 는 서버 상한 24,000 사�
 _MODELS = {
     "anthropic": "claude-sonnet-5",
     "openai": "gpt-4.1",
-    "google": "gemini-3.1-flash",
+    "google": "gemini-4-neon",
 }
 
 _CSS = """

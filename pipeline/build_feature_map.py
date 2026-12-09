@@ -103,7 +103,7 @@ TRANSMISSION_KO = {
     "selected cloud provider": "선택한 클라우드 제공자",
     "selected cloud provider; registered hybrid view cache misses also use Google embeddings":
         "선택한 클라우드 제공자; 등록 논문의 hybrid 검색 캐시 미스는 Google 임베딩도 사용",
-    "selected provider; Ollama stays on loopback": "선택한 제공자 (Ollama는 이 컴퓨터 안에서만)",
+    "selected provider; the local model stays on loopback": "선택한 제공자 (local model은 이 컴퓨터 안에서만)",
     "none": "없음",
     "Google embedding API": "Google 임베딩 API",
     "Anthropic; summaries (title, classification, review essence, originality summary) of both selected papers for relationship explanations; changed hybrid view cache misses also use Google embeddings":
@@ -140,7 +140,7 @@ EN_PIPELINE = {
     "classify": ("Topic modeling and classification", "Create and assign categories with SPECTER2, UMAP, and HDBSCAN. Zero LLM calls; at most three categories per paper."),
     "related": ("Related papers", "Select up to five neighbours per paper per topic using SPECTER2 cosine and title/author BM25 fused through RRF. Send paired paper summaries to Anthropic claude-sonnet-5 for short paid explanations. Cross-topic unions and reverse links can exceed five displayed neighbours."),
     "summaries": ("Category summaries", "Create a summary and subthemes for each category."),
-    "timelines": ("Timelines", "Create category research-trend narratives and PaperBanana timeline images."),
+    "timelines": ("Timelines", "Create category research-trend narratives and PaperBanana timeline images. Single-conference topics get a category interaction map as the main figure and a sub-theme interaction map per category."),
     "publish": ("Publish", "Create readable artifacts, search indexes, and the bibliography database."),
     "frontmatter": ("Inject metadata", "Add metadata and related-paper lists to review.md."),
     "validate": ("Validate", "Check sections, links, figures, and timelines with --strict."),
@@ -187,7 +187,7 @@ def feature_tags(f, english=False):
              if english else COST_TAG)
     tags = [{"t": costs.get(cost, cost), "level": "warn" if cost == "paid" else "plain"}]
     if cost == "provider-dependent":
-        tags[0]["t"] = "Provider-dependent · Ollama available" if english else "제공자별 · Ollama 가능"
+        tags[0]["t"] = "Provider-dependent · local model available" if english else "제공자별 · local model 가능"
     if cred.get("transmission", "none").split(";")[0].strip() not in ("none", "none offline"):
         tags.append({"t": "External transmission" if english else "외부 전송", "level": "plain"})
     if f["id"] in CONFIRM_REQUIRED:

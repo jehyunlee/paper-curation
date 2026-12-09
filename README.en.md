@@ -13,7 +13,7 @@ Turn hundreds of papers into structured Korean reviews, auto-classify them with 
 | Path | What | Needs | Where |
 |------|------|-------|-------|
 | **Read** | Browse generated reviews, search and timelines; export the public institution table and reports | no key | website · Zotero context menu **Open paper-curation Review HTML** · module panel |
-| **AI** | PDF review, grounded summary/chat/comparison, AI Chat | selected provider (Anthropic default / OpenAI / Google; summary and chat also run on local Ollama) | Zotero context menu **Review generation** · **Paper Curation modules** · CLI |
+| **AI** | PDF review, grounded summary/chat/comparison, AI Chat | selected provider (Anthropic default / OpenAI / Google; summary and chat also run on the local oMLX model) | Zotero context menu **Review generation** · **Paper Curation modules** · CLI |
 | **Collection** | Search indexes, metrics, bibliography DB, audio, timelines, Zotero sync, publication, email, full collection processing | per-capability requirements and explicit confirmation | module panel **Collection / Optional features** tabs · `run_feature.py` · `run_full.py` |
 
 Standalone module and CLI tasks follow **plan (requirements, destination, cost) → confirm → execute**.
@@ -121,7 +121,7 @@ Rule format and procedure: [Attribution — institution naming](docs/attribution
 |------|-----------------|-------------|
 | Read | browsing · `institution-export` · `extract` | Read generated reviews/search/timelines without a key, export the public institution table, extract text and figures from a local PDF |
 | AI | **Structured review** `review` | `local_review.py`: text/figure extraction → the selected provider writes a 7-section Korean review (Essence·Motivation·Achievement·How·Originality·Limitation & Further Study·Evaluation; Data Artifacts under Limitation flags errors the paper may commit, per the [Data Artifact Atlas](https://app.jehyunlee.dev/dataartifact/); only newly generated or regenerated reviews include it, existing reviews are not backfilled) → HTML + bibliography sidecar. Curio Review generation additionally registers it and creates related-paper links |
-| AI | `summary` · `chat` · `comparison` | **Claims with verbatim quotations** grounded only in the selected PDF texts; answers whose quotations cannot be found are rejected. Summary and chat also run on local Ollama |
+| AI | `summary` · `chat` · `comparison` | **Claims with verbatim quotations** grounded only in the selected PDF texts; answers whose quotations cannot be found are rejected. Summary and chat also run on the local oMLX model |
 | AI | **AI Chat / Citedby** | Multi-turn PDF conversation and citation genealogy — existing Zotero plugin features |
 | Collection | `keyword-search` · `semantic-search` | BM25 index/query without a key · Gemini-embedding hybrid index/query (Google key) |
 | Collection | `metrics` · `bibliography-update` | Citation/reference accumulation · bibliography DB and institution attribution (offline by default) |
@@ -150,7 +150,7 @@ a direction consistent with publication chronology; similarity alone is insuffic
 A paper with neither review essence nor originality summary cannot be explained (the pair is skipped),
 and a provider failure is an explicit error, not a reason to substitute a generic similarity sentence.
 
-The explanation default is the same Anthropic Sonnet 5 (`claude-sonnet-5`) as reviews.
+The explanation default is Anthropic Sonnet 5 (`claude-sonnet-5`); reviews use Sonnet 5.5.
 Explanation cache misses incur paid calls; valid cached pair explanations avoid repeat
 LLM calls. The [existing review-model rates table](README.md#-비용-가이드) applies, but
 explanation cost depends on both text contexts, output tokens, pair count, and cache
@@ -232,9 +232,9 @@ null, and failed keyring backends are rejected; there is no plaintext config/fil
 fallback. Never put a key in argv, request JSON, or logs. See the Setup Guide for
 safe credential input.
 
-For AI work, Anthropic Sonnet 5 is the default review provider with no automatic
-fallback; OpenAI and Google are explicit provider choices. Ollama
-`qwen3.8:27b-mlx` is for summary and chat only, not reviews. A request may include
+For AI work, Anthropic Sonnet 5.5 is the default review provider with no automatic
+fallback; OpenAI and Google are explicit provider choices. The `local`
+provider (oMLX `Qwen4-35B-A3B-oQ4e-mtp`) is for summary and chat only, not reviews. A request may include
 `provider`, `credential_ref`, and `budget`; unknown rates or a cap breach block
 execution.
 
@@ -265,16 +265,16 @@ It performs no network checks or full-pipeline run unless an explicit
 
 1. From the [latest Paper Curio release](https://github.com/jehyunlee/paper-curio/releases/latest), install the **XPI that matches your Zotero major version** via Zotero **Tools → Plugins** — `paper-curio-zotero10.xpi` for Zotero 10, `paper-curio-zotero9.xpi` for Zotero 9 (also 7 / 8). Every release ships both files with identical features.
 2. In Zotero **Settings → Paper Curio → Output Location**, enter this checkout's path (leave the Python path empty for `py312`).
-3. In **Settings → Paper Curio → API Keys**, save the selected review provider's key to the OS keyring. Related-paper explanations use the same Anthropic Sonnet 5 (`claude-sonnet-5`) default as reviews, so Anthropic credentials are required even when OpenAI/Google is selected for the review (`ANTHROPIC_API_KEY` or `credential:anthropic`).
+3. In **Settings → Paper Curio → API Keys**, save the selected review provider's key to the OS keyring. Related-paper explanations use Anthropic Sonnet 5 (`claude-sonnet-5`), so Anthropic credentials are required even when OpenAI/Google is selected for the review (`ANTHROPIC_API_KEY` or `credential:anthropic`).
 4. Right-click a paper item → **paper-curation Review generation** to start immediately after internal readiness and credential checks. The nonmodal progress window remains open until a terminal status, so Zotero reading and importing can continue. A repeat click during generation shows that it is active and offers **Wait** (the default) or **Start over**. After Start over is chosen, the progress window displays restarting while it waits. It cooperatively cancels only after the current Python stage safely finishes atomic publication, completes the old work's reservation cleanup, then regenerates the current paper and unprocessed selected items with overwrite and without the saved review cache. It never starts duplicate concurrent generations, and charges already made are not refunded. Summary, chat, comparison and collection tasks use plan confirmation from **Paper Curation modules**.
 
 Per-screen settings and status messages are explained in the **[User Guide](docs/user-guide.en.md)**.
 
 ### Start from the command line
 
-Anthropic Sonnet 5 is the default review provider with no automatic fallback.
+Anthropic Sonnet 5.5 is the default review provider with no automatic fallback.
 OpenAI and Google are explicit review-provider choices under the reviewed
-schema. Ollama `qwen3.8:27b-mlx` supports summary and chat only, not review.
+schema. The `local` provider (oMLX `Qwen4-35B-A3B-oQ4e-mtp`) supports summary and chat only, not review.
 Curio's module panel sends the same registry request as the CLI; use
 credential references, never a secret in the request or config.
 
@@ -383,7 +383,7 @@ The cat diagram at the top is the bird's-eye view. `run_full.py` runs the Core s
 | | Description |
 |---|---|
 | **Input** | Extracted text + figures |
-| **Processing** | <ul><li>Claude Sonnet 5 writes 7-section Korean reviews (Essence · Motivation · Achievement · How · Originality · Limitation & Further Study + Data Artifacts · Evaluation)</li><li>Technical jargon kept verbatim</li><li>Concurrent workers (default 16)</li></ul> |
+| **Processing** | <ul><li>Claude Sonnet 5.5 writes 7-section Korean reviews (Essence · Motivation · Achievement · How · Originality · Limitation & Further Study + Data Artifacts · Evaluation)</li><li>Technical jargon kept verbatim</li><li>Concurrent workers (default 16)</li></ul> |
 | **Output** | <ul><li><code>papers/{slug}/review.md</code></li><li><code>papers/{slug}/index.html</code></li></ul> |
 | **Usage** | Browse reviews in browser with inline figures and auto-linked related papers |
 
@@ -435,6 +435,30 @@ The following table describes the default **hybrid** path:
 | **Output** | <code>_search_index.json</code> + <code>_search_index_emb.bin</code> |
 | **Usage** | Natural-language query on topic page → the query embedding is computed for the reader by the worker <code>/api/embed</code> route (deployed) or <code>pipeline/serve_local.py</code> (local) with <code>gemini-embedding-001</code> (<code>task_type=RETRIEVAL_QUERY</code>) → **hybrid retrieval** (BM25 + dense, fused with RRF) → an LLM re-ranks the top candidates → user-key prefix auto-detected, and **Anthropic / OpenAI / Google** streams a grounded answer. Retrieval needs no reader key; a key (BYOK) is only for answer generation. Output is natural prose + clickable `[N]` citation chips + auto-inlined figures |
 | **CLI / agent query** | Read-only retrieval without rebuilding: `python pipeline/query_search_index.py --query "automated scientific discovery" --mode bm25` (defaults to `_cross`, no key), or use `--mode hybrid --json` for Gemini query embeddings + BM25 RRF. Python callers use `pipeline.api.query_search_index()`. |
+
+**Offline Deep Research (local-only)** — retrieval and answers run on this computer with no
+internet, e.g. on a plane. The deployed site keeps the Gemini index.
+
+```bash
+ollama pull qwen3-embedding:4b-q8_0              # document/query embedding model (once)
+python pipeline/build_offline_index.py --all      # before leaving: _cross first, then topics hit the cache
+python pipeline/serve_local.py --topic ai4s       # http://127.0.0.1:8000/ai4s/
+```
+
+- **Retrieval** — `_search_index.offline.json` + `_search_index_offline_emb.bin` (Ollama
+  `qwen3-embedding:4b-q8_0`, 768d). A topic page opened on `127.0.0.1`/`localhost` loads this index
+  first and `serve_local` embeds the query with the same model; without it the page uses the
+  published (Gemini) index.
+- **Answers** — only while the Deep panel's **💻 local model** box is checked does oMLX
+  `Qwen4-35B-A3B-oQ4e-mtp` (`127.0.0.1:8001`, 512K context) write Deep and Deeper Research answers.
+  It needs no API key, and web search and rerank are off. Unchecked, the cloud model of the entered
+  API key answers as usual. The box appears only on loopback pages while oMLX is running and never
+  in the deployed build. `serve_local` reads the oMLX key from `OMLX_API_KEY` or the keychain item
+  `omlx-local` and relays requests through `/api/local-llm`.
+- The first embedding of all of `_cross` (about 70k chunks) takes hours, so run it in `tmux`.
+  Vectors are committed per batch to `.cache/offline_embeddings.sqlite`, so an interrupted build
+  resumes and later builds embed only new chunks. `docs/.assetsignore` keeps the offline files out
+  of deployment. Operations details → [docs/operations.md](docs/operations.md)
 
 ### 6. Index + Network
 
@@ -637,7 +661,7 @@ For calling parts of the pipeline from other code or tuning performance.
 
 **Category-level ThreadPool parallelism** — LLM I/O stages parallelize by category (~4× wall-clock). Worker counts via env vars: `CAT_SUMMARY_PARALLEL` (8, Haiku), `TIMELINE_NARRATIVE_PARALLEL` (8, Opus), `TIMELINE_IMAGE_PARALLEL` (4, Gemini image), `EXTRACT_INSIGHTS_PARALLEL` (4, Sonnet). Lower these under Tier 1–3.
 
-**Tool-use schema enforcement** — LLM responses go through Anthropic tool-use schemas (`emit_review` Sonnet 5, `emit_insights` Sonnet) so JSON parse jitter is zero and post-hoc fixers were deleted. Sonnet 5 does sometimes invoke `emit_review` and put the whole XML-tagged review into one field instead of filling the schema; `_review_response_is_complete` keeps such a reply out of the cache and `_salvage_review_data` reparses it (`salvage_reviews.py` repairs files written before that guard existed).
+**Tool-use schema enforcement** — LLM responses go through Anthropic tool-use schemas (`emit_review`, `emit_insights` Sonnet) so JSON parse jitter is zero and post-hoc fixers were deleted; Sonnet 5.5 and Opus 5.5 reject a forced tool choice and get the same schema through structured outputs (`output_config.format`). Sonnet 5 did sometimes invoke `emit_review` and put the whole XML-tagged review into one field instead of filling the schema; `_review_response_is_complete` keeps such a reply out of the cache and `_salvage_review_data` reparses it (`salvage_reviews.py` repairs files written before that guard existed).
 
 **Figure pre-validator — `api/extract.pre_validate_figure`** — cheap heuristics (file < 4 KB, dimension < 100 px, grayscale variance < 30) skip ~30% of Gemini figure-validation calls, returning Gemini's response shape so callers don't branch.
 
@@ -672,11 +696,11 @@ Deep Research query -> Obsidian note -> re-index -> your notes cited in next que
 | Category | Items |
 |----------|-------|
 | **Default setup** | Python 3.12 (macOS conda env `py312`); no API key, Zotero collection, or PaperBanana |
-| **Single-PDF review execution** | One review provider credential (Anthropic `claude-sonnet-5` default; OpenAI or Google by explicit choice) in the environment or the OS keyring; macOS/Linux for local reviews |
+| **Single-PDF review execution** | One review provider credential (Anthropic `claude-sonnet-5-5` default; OpenAI or Google by explicit choice) in the environment or the OS keyring; macOS/Linux for local reviews |
 | **Explicit full curate workflow** | Zotero collection + PDFs and its Zotero/Anthropic/Google credentials |
 | **Option-specific APIs** | Resend is needed only for explicit email/deploy work; OpenAI and Google are explicit choices for supported registry features |
 | **Python** | `pip install -r requirements.txt` — anthropic, openai (>=3.35, Decision API), google-genai, pymupdf, Pillow, requests, pyzotero, opendataloader-pdf, numpy, scikit-learn, joblib, umap-learn, hdbscan, sentence-transformers |
-| **Optional** | Obsidian (notes/Graph View), PaperBanana (timeline images), Zotero Desktop (one-click PDF) |
+| **Optional** | Obsidian (notes/Graph View), PaperBanana (timeline images), Zotero Desktop (one-click PDF), Ollama `qwen3-embedding:4b-q8_0` + oMLX Qwen4 (offline Deep Research) |
 
 ---
 

@@ -20,6 +20,7 @@ papers/*/audio_script.txt
 papers/*/audio_script.meta.json
 papers/**/.local-review*
 papers/**/.cache/
+papers/*/.llm_cache/
 papers/**/.tmp/
 papers/**/metadata.json
 papers/**/metadata.local.json
@@ -29,6 +30,8 @@ papers/*/bibliography.json
 # Pipeline-only stores (no page fetches them; both exceed the 25 MiB asset
 # limit). The global store also carries local-only topics' connections.
 papers/_global_connections.json
+# Full local corpus contains non-public summaries and topic memberships.
+papers/_papers_index.json
 */_embeddings_cache.json
 
 # Obsidian / Claude Code / OMC runtime files
@@ -66,6 +69,11 @@ papers/*/citedby/
 
 # Cross-topic 통합 Deep Research (로컬 전용)
 _cross/
+
+# 오프라인 Deep Research 인덱스 (build_offline_index — 로컬 Ollama 임베딩, 로컬 전용).
+# 배포 Worker 는 Gemini 로만 질의를 임베딩하므로 이 벡터를 쓸 수 없다.
+*/_search_index.offline.json
+*/_search_index_offline_emb.bin
 
 # Cloudflare Workers 25 MiB asset 한도 초과 — GitHub 로만 제공
 public/260715_AIX_clinic_paper_curation.pdf

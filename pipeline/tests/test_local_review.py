@@ -478,7 +478,9 @@ class LocalReviewContractTests(unittest.TestCase):
         self.assertEqual(result["status"], "needs-key")
         self.assertEqual(result["required_keys"], ["ANTHROPIC_API_KEY"])
         self.assertEqual(result["provider"], "anthropic")
-        self.assertEqual(result["model"], "claude-sonnet-5")
+        self.assertEqual(result["model"], "claude-sonnet-5-5")
+        from lib.text_providers import REVIEW_MODELS
+        self.assertEqual(local.MODEL, REVIEW_MODELS["anthropic"])
         self.assertEqual(result["transmission"], ["anthropic"])
         self.assertEqual(result["estimate"]["cost"], "unknown")
         self.assertIsNone(result["estimate"]["source_chars"])
@@ -588,7 +590,7 @@ class LocalReviewContractTests(unittest.TestCase):
         invalid = [
             {"schema_version": 2},
             {"feature": "compare"},
-            {"provider": "ollama"},
+            {"provider": "local"},
             {"model": "claude-haiku-4-5"},
             {"pdf_path": "relative.pdf"},
             {"output_dir": "relative-output"},
@@ -1123,7 +1125,6 @@ class RealPrimitiveIntegrationTests(unittest.TestCase):
                 patch.dict(sys.modules, {"opendataloader_pdf": None}),
                 patch("socket.socket.connect", side_effect=AssertionError("network forbidden")) as network,
                 patch.object(engine, "get_google_key", side_effect=AssertionError("Google forbidden")) as google,
-                patch.object(engine, "WRITE_REVIEW_MODEL", "unapproved-model"),
                 patch("anthropic.Anthropic") as client_factory,
             ):
                 create = client_factory.return_value.messages.create
@@ -1131,14 +1132,15 @@ class RealPrimitiveIntegrationTests(unittest.TestCase):
                     "id": "selection", "rel": 2, "evidence": "단일 실험실 데이터만 썼다.",
                     "note": "다른 환경에서도 같은지 확인한다."}]}
 
-                def tool_reply(**kwargs):
-                    name = kwargs["tool_choice"]["name"]
-                    return SimpleNamespace(content=[SimpleNamespace(
-                        type="tool_use", name=name,
-                        input=payload if name == "emit_review" else artifacts,
-                    )])
+                def json_reply(**kwargs):
+                    # Sonnet 5.5 rejects forced tool_choice; the schema arrives as JSON outputs.
+                    self.assertNotIn("tool_choice", kwargs)
+                    props = kwargs["output_config"]["format"]["schema"]["properties"]
+                    body = artifacts if "data_artifacts" in props else payload
+                    return SimpleNamespace(stop_reason="end_turn", content=[SimpleNamespace(
+                        type="text", text=json.dumps(body, ensure_ascii=False))])
 
-                create.side_effect = tool_reply
+                create.side_effect = json_reply
                 first = local.run_request(request, execute=True)
                 self.assertEqual(first["status"], "completed", first)
                 os.environ["GOOGLE_API_KEY"] = "GOOGLE-INTEGRATION-SENTINEL"
@@ -1146,9 +1148,10 @@ class RealPrimitiveIntegrationTests(unittest.TestCase):
                 second = local.run_request(request, execute=True)
                 self.assertEqual(second["status"], "completed", second)
                 self.assertEqual(create.call_count, 2, "identical retry must use the real caches")
-                self.assertEqual([c.kwargs["tool_choice"]["name"] for c in create.call_args_list],
-                                 ["emit_review", "emit_json"])
-                self.assertEqual(create.call_args.kwargs["model"], "claude-sonnet-5")
+                self.assertEqual(
+                    ["data_artifacts" in c.kwargs["output_config"]["format"]["schema"]["properties"]
+                     for c in create.call_args_list], [False, True])
+                self.assertEqual(create.call_args.kwargs["model"], "claude-sonnet-5-5")
                 network.assert_not_called()
                 google.assert_not_called()
             html = (output / "index.html").read_text(encoding="utf-8")
@@ -1158,7 +1161,7 @@ class RealPrimitiveIntegrationTests(unittest.TestCase):
             self.assertIn("Research Consortium", review)
             self.assertIn("### Data Artifacts\n\n- **선택 편향** (Selection bias) · 2 포착·표본 · ●●○", review)
             self.assertEqual(sidecar["creators"], creators)
-            self.assertEqual(sidecar["review"]["model"], "claude-sonnet-5")
+            self.assertEqual(sidecar["review"]["model"], "claude-sonnet-5-5")
             self.assertNotIn("INTEGRATION-SENTINEL", html)
             self.assertFalse((root / "_papers_index.json").exists())
             # Recover a published-but-unindexed bundle with the real sidecar,

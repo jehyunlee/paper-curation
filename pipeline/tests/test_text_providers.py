@@ -53,25 +53,37 @@ class TextProviderTests(unittest.TestCase):
         self.assertEqual(openai_client.call_args.kwargs["max_retries"], 0)
         self.assertEqual(anthropic_client.return_value.messages.create.call_args.kwargs["max_tokens"], 7)
         self.assertEqual(openai_client.return_value.chat.completions.create.call_args.kwargs["max_completion_tokens"], 7)
-        self.assertEqual(generate_config.call_args.kwargs["max_output_tokens"], 7)
+        # Gemini bills thinking inside max_output_tokens; the visible cap rides on top.
+        from lib.text_providers import GOOGLE_THINKING_ALLOWANCE, output_token_bound
+        self.assertEqual(generate_config.call_args.kwargs["max_output_tokens"], 7 + GOOGLE_THINKING_ALLOWANCE)
+        self.assertEqual(output_token_bound("anthropic", 7), 7)
+        self.assertEqual(output_token_bound("google", 7), 7 + GOOGLE_THINKING_ALLOWANCE)
         self.assertEqual(retry_options.call_args.kwargs["attempts"], 1)
 
-    def test_ollama_only_permits_loopback(self):
-        with patch.dict(os.environ, {"OLLAMA_URL": "http://example.test:11434"}):
+    def _local_response(self, open_chat, body):
+        response = open_chat.return_value.__enter__.return_value
+        response.read.return_value = json.dumps(body).encode()
+
+    def test_local_only_permits_loopback(self):
+        with patch.dict(os.environ, {"OMLX_URL": "http://example.test:8001"}):
             with self.assertRaises(ProviderSelectionError):
-                generate_structured("ollama", None, "s", "p", {"type": "object"},
+                generate_structured("local", None, "s", "p", {"type": "object"},
                                     capability="summary", max_output_tokens=4)
 
-    def test_mlx_prompt_enforces_json_even_without_decoding_grammar(self):
-        with patch("lib.text_providers.urlopen") as open_call:
-            response = open_call.return_value.__enter__.return_value
-            response.read.return_value = b'{"done": true, "done_reason": "stop", "response": "{\\"ok\\": true}"}'
-            result = self._generate("ollama")
-        request = json.loads(open_call.call_args.args[0].data)
-        self.assertFalse(request["think"])
-        self.assertIn("Return ONLY a JSON object", request["system"])
-        self.assertIn(json.dumps(request["format"]), request["system"])
+    def test_local_requests_strict_json_schema_from_omlx(self):
+        with patch("lib.local_llm.open_chat") as open_chat:
+            self._local_response(open_chat, {"choices": [{"finish_reason": "stop", "message": {"content": '{"ok": true}'}}],
+                                             "usage": {"prompt_tokens": 3, "completion_tokens": 2}})
+            result = self._generate("local")
+        args, kwargs = open_chat.call_args
+        self.assertEqual(args[1:3], ("prompt", 7))
+        # The grammar alone left Qwen4 guessing field meanings; the prompt states the schema too.
+        self.assertTrue(args[0].startswith("system\nReturn ONLY a JSON object"))
+        self.assertIn(json.dumps(kwargs["json_schema"]), args[0])
+        self.assertIs(kwargs["stream"], False)
+        self.assertEqual(kwargs["json_schema"], {"type": "object", "additionalProperties": False})
         self.assertEqual(result["data"], {"ok": True})
+        self.assertEqual(result["usage"], {"input_tokens": 3, "output_tokens": 2})
 
     def test_google_client_remains_alive_through_request(self):
         class Models:
@@ -91,34 +103,32 @@ class TextProviderTests(unittest.TestCase):
         with patch("lib.text_providers._credential", return_value="test"), patch("google.genai.Client", Client):
             self.assertEqual(self._generate("google")["data"], {"ok": True})
 
-    def test_ollama_server_down_does_not_fallback(self):
-        with patch.dict(os.environ, {"OLLAMA_URL": "http://127.0.0.1:1"}):
+    def test_local_server_down_does_not_fallback(self):
+        with patch.dict(os.environ, {"OMLX_URL": "http://127.0.0.1:1", "OMLX_API_KEY": "test"}):
             with self.assertRaises(Exception) as raised:
-                generate_structured("ollama", None, "s", "p", {"type": "object"},
+                generate_structured("local", None, "s", "p", {"type": "object"},
                                     capability="summary", max_output_tokens=4)
-        self.assertNotIn("key", str(raised.exception).lower())
+        self.assertNotIn("test", str(raised.exception).lower())
 
-    def test_review_rejects_ollama_before_network(self):
-        with self.assertRaises(UnsupportedCapabilityError):
-            generate_structured("ollama", None, "s", "p", {"type": "object"},
+    def test_review_rejects_local_before_network(self):
+        with patch("lib.local_llm.open_chat") as open_chat, self.assertRaises(UnsupportedCapabilityError):
+            generate_structured("local", None, "s", "p", {"type": "object"},
                                 capability="review", max_output_tokens=4)
+        open_chat.assert_not_called()
 
-    def test_truncated_ollama_response_fails(self):
-        with patch("lib.text_providers.urlopen") as open_call:
-            response = open_call.return_value.__enter__.return_value
-            response.read.return_value = b'{"done": false, "response": "{}"}'
+    def test_truncated_local_response_fails(self):
+        with patch("lib.local_llm.open_chat") as open_chat:
+            self._local_response(open_chat, {"choices": [{"finish_reason": "length", "message": {"content": "{"}}]})
             with self.assertRaises(ProviderTruncatedError):
-                generate_structured("ollama", None, "s", "p", {"type": "object"},
+                generate_structured("local", None, "s", "p", {"type": "object"},
                                     capability="summary", max_output_tokens=4)
 
     def test_schema_rejects_wrong_field_type(self):
-        with patch("lib.text_providers.urlopen") as open_call:
-            response = open_call.return_value.__enter__.return_value
-            response.read.return_value = b'{"done": true, "response": "{\\"score\\": \\"five\\"}"}'
+        with patch("lib.local_llm.open_chat") as open_chat:
+            self._local_response(open_chat, {"choices": [{"finish_reason": "stop", "message": {"content": '{"score": "five"}'}}]})
             with self.assertRaises(ProviderResponseError):
-                generate_structured("ollama", None, "s", "p",
+                generate_structured("local", None, "s", "p",
                                     {"type": "object", "properties": {"score": {"type": "integer"}}, "required": ["score"]},
                                     capability="summary", max_output_tokens=4)
-
 
 if __name__ == "__main__": unittest.main()

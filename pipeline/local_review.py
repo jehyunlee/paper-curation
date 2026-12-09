@@ -27,7 +27,9 @@ from typing import Any
 SCHEMA_VERSION = 1
 FEATURE = "review"
 PROVIDER = "anthropic"
-MODEL = "claude-sonnet-5"
+# Mirrors lib.text_providers.REVIEW_MODELS["anthropic"] (checked by tests);
+# this module plans without importing the provider layer.
+MODEL = "claude-sonnet-5-5"
 REVIEW_TEXT_CHARACTER_LIMIT = 12_000
 # Seven sections plus the Data Artifacts list run past 4,000 Korean output
 # tokens on long papers (LabOS 10973 was truncated at 4,000).
@@ -178,13 +180,13 @@ def _required_key(provider: str) -> str:
 
 
 def _selection(provider: Any, model: Any) -> tuple[str, str]:
-    from lib.text_providers import CLOUD_PROVIDERS, DEFAULT_MODELS
+    from lib.text_providers import CLOUD_PROVIDERS, REVIEW_MODELS
     if not isinstance(provider, str) or provider not in CLOUD_PROVIDERS:
         raise LocalReviewError("failed", "unsupported provider")
     if model is not None and not isinstance(model, str):
         raise LocalReviewError("failed", "model must be a string")
-    selected = model or DEFAULT_MODELS[provider]
-    if selected != DEFAULT_MODELS[provider]:
+    selected = model or REVIEW_MODELS[provider]
+    if selected != REVIEW_MODELS[provider]:
         raise LocalReviewError("failed", "unsupported model")
     return provider, selected
 

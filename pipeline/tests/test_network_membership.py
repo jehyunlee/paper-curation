@@ -168,6 +168,30 @@ class NetworkMembershipTests(unittest.TestCase):
         self.assertEqual(self.index_path.read_bytes(), before_papers)
         self.assertEqual(self.cross_index.read_bytes(), before_search)
 
+    def test_network_rejects_equal_size_but_different_list_before_replacing(self):
+        out = self.docs / "beta" / "network.html"
+        out.write_text("previous graph", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "1 missing, 1 extra"):
+            builder._run_network("beta", expected_slugs={"001_alpha", "003_excluded"})
+        self.assertEqual(out.read_text(), "previous graph")
+        builder._run_network("beta", expected_slugs={"001_alpha", "002_beta"})
+        self.assertEqual(len(self._html_data(out.read_text(), "nodesRaw")), 2)
+
+    def test_public_network_keeps_nd_node_without_derived_prose(self):
+        self.alpha.update(license="CC BY-NC-ND 4.0", essence="restricted summary")
+        self._write_json(self.index_path, [self.alpha, self.beta])
+        self._write_json(self.docs / "beta" / "_paper_connections.json", {
+            "001_alpha": [{"slug": "002_beta", "reason": "restricted forward"}],
+            "002_beta": [{"slug": "001_alpha", "reason": "restricted reverse",
+                          "reasons": [{"reason": "restricted detail"}]}],
+        })
+        with patch.dict("os.environ", {"PC_PUBLIC_BUILD":"1", "PC_ND_POLICY":"suppress"}):
+            path = Path(builder._run_network("beta"))
+        public = path.read_text()
+        self.assertNotIn("restricted ", public)
+        self.assertEqual(len(self._html_data(public, "nodesRaw")), 2)
+        self.assertEqual(len(self._html_data(public, "linksRaw")), 1)
+
     def test_cross_filters_existing_edges_to_search_members_and_preserves_reasons(self):
         self._write_json(self.docs / "_cross" / "_paper_connections.json", {
             "001_alpha": [

@@ -8,7 +8,7 @@ This file provides guidance to Codex (Codex.ai/code) when working with code in t
 `build_search_index.py --mode bm25`는 API 키·NumPy·벡터 없이 내용 인덱스를 만든다.
 BM25 인덱스의 브라우저 답변은 Google 질의 임베딩 없이 선택한 LLM만 사용한다.
 
-Academic paper curation pipeline. The P1 shared single-PDF review endpoint defaults to Anthropic `claude-sonnet-5`; OpenAI and Google are explicit review-provider choices, not automatic fallbacks. The existing Chat/Deep Research surfaces remain independently multi-provider (Anthropic/OpenAI/Google). The explicit full workflow can fetch papers from Zotero, review and classify them, and publish a searchable HTML index with per-paper review pages. Topic pages expose a **Deep Research UI** that performs client-side RAG against a pre-built embedding index (Google `gemini-embedding-001`, 768d int8, task-typed) and streams provider-selected answers with `[ref:N]` citations and inline figures. Retrieval is hybrid BM25+dense fused with RRF and LLM re-ranked; query embeddings are computed for the reader by the worker `/api/embed` route (deployed) or `pipeline/serve_local.py` (local), so readers need no API key for retrieval — keys (BYOK) are only for answer generation.
+Academic paper curation pipeline. The P1 shared single-PDF review endpoint defaults to Anthropic `claude-sonnet-5-5`; OpenAI and Google are explicit review-provider choices, not automatic fallbacks. The existing Chat/Deep Research surfaces remain independently multi-provider (Anthropic/OpenAI/Google). The explicit full workflow can fetch papers from Zotero, review and classify them, and publish a searchable HTML index with per-paper review pages. Topic pages expose a **Deep Research UI** that performs client-side RAG against a pre-built embedding index (Google `gemini-embedding-001`, 768d int8, task-typed) and streams provider-selected answers with `[ref:N]` citations and inline figures. Retrieval is hybrid BM25+dense fused with RRF and LLM re-ranked; query embeddings are computed for the reader by the worker `/api/embed` route (deployed) or `pipeline/serve_local.py` (local), so readers need no API key for retrieval — keys (BYOK) are only for answer generation.
 
 - **Topics**: Configured per-user in `config.json` (e.g., `ai4s`, `scisci`, `bioml`). Per-topic Core-1 search keywords are configurable via the `search_keywords` block (`{topic: {primary: [...], secondary: [...]}}`); `ai4s`/`scisci` ship built-in defaults, so new topics add their own there.
 - **Deploy architecture** (split hosting):
@@ -107,9 +107,9 @@ execution. Curio's module panel uses this registry; features remain independentl
 requested, so a review does not automatically start the full collection workflow,
 deployment, publication, or email.
 
-Review defaults to Anthropic Sonnet 5 without automatic fallback. OpenAI and Google
-are explicit review-provider choices using the reviewed schema. Ollama
-`qwen3.8:27b-mlx` supports summary and chat only, never reviews.
+Review defaults to Anthropic Sonnet 5.5 (`REVIEW_MODELS`) without automatic fallback. OpenAI and Google
+are explicit review-provider choices using the reviewed schema. The `local`
+provider (oMLX `Qwen4-35B-A3B-oQ4e-mtp` on loopback) supports summary and chat only, never reviews.
 
 Credentials are environment overrides first, then OS keyring service
 `paper-curation` via `credential:<provider>` references. Plaintext, null, failed,
@@ -183,6 +183,7 @@ credential이 추가로 필요하다. Timeline에 쓸 PaperBanana도 운영자�
 - `_category_narratives.json` — per-category narrative cache for timeline generation
 - `_method_text_*.txt` — methodology narrative per category
 - `category_timeline_*.png` — per-category timeline images (PaperBanana)
+- `_category_interactions.json` + `category_interaction_map.png`, `_subtheme_interactions.json` + `subtheme_map_*.png` — single-venue topics: category / per-category sub-theme interaction maps (replace the timelines)
 
 ### Shared Modules
 
@@ -208,7 +209,7 @@ credential이 추가로 필요하다. Timeline에 쓸 PaperBanana도 운영자�
 | 3 | `pipeline/classify_papers.py` | **HDBSCAN approximate_predict (원 설계)** — `topic_modeling` 이 저장한 `_hdbscan_model.joblib` 번들(hdbscan_model + UMAP transformer + centroids + tid→cat) 로드 → UMAP 5D 투영 → `hdbscan.approximate_predict` 로 primary sub-cluster 결정. Outlier(-1)는 768D centroid 코사인 최단점으로 강제 배정. `all_categories` 는 centroid 거리 오름차순 top-N parent. SPECTER2 임베딩은 proximity adapter + CLS pooling (업그레이드 후 새 임베딩을 반영하려면 `topic_modeling.py` 를 한 번 재실행해 `_hdbscan_model.joblib` 번들을 재생성해야 함). LLM 호출 없음. **UMAP/hdbscan/sentence-transformers env 필수** (py312 단독 — py314 금지, `_env_guard` 가 py312 로 자동 재실행) |
 | 4 | `pipeline/build_category_summaries.py` | Per-category 한글 description + sub-themes via Haiku |
 | 4.5 | `pipeline/topic_modeling.py` + `pipeline/extract_insights.py` + `pipeline/lib/related.py` | Required core paper-connection policy: SPECTER2 cosine and title/author BM25 ranks remain RRF-fused into up to `RELATED_LINKS` candidates per paper per topic (default 5); cross-topic unions and reverse links can increase the displayed count. LLM neighbor selection MUST NOT replace retrieval. Each related-paper reason MUST be a substantive Korean LLM explanation grounded in both papers' summaries (title, date, authors, classification, review essence, originality summary; no original-text excerpts or exact quotes required): a shared research question, a specific methodological extension/difference, or a summary-supported follow-up/counterexample. Directional claims require summary support and consistency with publication chronology; similarity scores alone are neither explanations nor evidence of follow-up/refutation. This policy applies to the `extract_insights.py` connection pass, single-paper `refresh_paper_connections.py` (Curio), and `rebuild_connections.py --recompute`; it does not assert that the explanation path is already implemented or choose its API/model. Full recomputation includes all indexed memberships and synchronizes the existing bibliography DB. Cross-category Research Insights remains opt-in with `run_full --insights`; its backend fallback is Anthropic → OpenAI → Gemini. |
-| 5 | `pipeline/generate_timelines.py` | Bottom-up timeline narrative (Opus) + PaperBanana images. Gemini retry schedule 3×60s → 2×1800s |
+| 5 | `pipeline/generate_timelines.py` | Bottom-up timeline narrative (Opus) + PaperBanana images. Gemini retry schedule 3×60s → 2×1800s. 단일 학회 토픽은 `--interaction-map` 으로 메인 그림을 **카테고리 상호작용 지도**로 그린다. 카테고리 위치=논문 UMAP 중심, 화살표=카테고리 간 연결 상위 쌍(`lib/interaction_map.py`), 방향·문구만 Opus, 그림은 matplotlib 로 결정적으로 그린다(`lib/interaction_map_figure.py` — PaperBanana는 화살표를 빼먹거나 지어내서 쓰지 않는다). 카테고리별 그림도 같은 방식의 **하위 주제 상호작용 지도**다(노드=카테고리 안의 상위 10개 sub_category, `_subtheme_interactions.json` + `subtheme_map_<slug>.png`). 지도는 결정적이라 spec 을 만드는 Step 1(`--narrative-only` 포함)에서 바로 그린다. `docs/<topic>/_category_interactions.json` 이 있으면 이후 실행도 지도를 유지하고 페이지는 그림마다 화살표 목록을 함께 보여준다. 카테고리·화살표가 바뀔 때만 Opus를 다시 부르고 위치만 바뀌면 문구를 재사용한다 |
 | 5.5 | `pipeline/generate_network.py` | D3.js force-directed network visualization |
 | 5.5 | `pipeline/generate_workflow.py` | Pipeline workflow diagram (PaperBanana, `--style cat/fairy/academic`) |
 | 6 | `pipeline/validate_papers.py` | Strict validation gate: figure refs, classification schema, category whitelist, DOI cross-validation, duplicate text.md, timeline↔category match. `--strict` exits 1 |
@@ -486,7 +487,7 @@ PYTHONUTF8=1 python pipeline/cleanup.py --execute
 ## External Dependencies
 
 - **Zotero Web API**: Collection names are configured for the full workflow. Resolve `ZOTERO_API_KEY` or `credential:zotero` through the OS keyring; never store/read the key in `config.json`.
-- **Anthropic API**: Shared reviews default to `claude-sonnet-5` from the provider contract. Narrative/vision modules declare their own models and prerequisites. Credentials use environment/OS keyring, never generated HTML. Browser answers use explicit reader BYOK; classification itself remains non-LLM.
+- **Anthropic API**: Shared reviews default to `claude-sonnet-5-5` from the provider contract (`lib.text_providers.REVIEW_MODELS`, mirrored by `local_review.MODEL` and Paper Curio's `pybridge.ts`); other Anthropic text capabilities keep `DEFAULT_MODELS` (`claude-sonnet-5`). Narrative/vision modules declare their own models and prerequisites. Credentials use environment/OS keyring, never generated HTML. Browser answers use explicit reader BYOK; classification itself remains non-LLM.
 - **Google Gemini API**: Figure validation in `pipeline/run_update_force.py`, TTS for Audio Overview, and **Deep Research embeddings** — `gemini-embedding-001` (`output_dimensionality=768`, `task_type=RETRIEVAL_DOCUMENT` for the index in `pipeline/build_search_index.py`, `RETRIEVAL_QUERY` for queries). Query embeddings are served to readers by the worker `/api/embed` route (deployed) or `pipeline/serve_local.py` (local), so readers need no key for retrieval. CLI credentials come from the `GOOGLE_API_KEY` process environment. **Gotcha**: non-3072 dims come back non-normalized — L2-normalize before int8 quantization.
 - **OpenAI API (optional)**: reader BYOK answer generation + `extract_insights` cross-category fallback + Citedby topic filter via the Decision API (`client.decisions.create`, `gpt-6-luna`, `pipeline/lib/citedby/decisions.py`; needs `openai>=3.35`). Decision returns probabilities only, no text — use it for yes/no or pick-one judgments, never for steps that must show a reason sentence. No longer required for the search index. CLI credentials come from the `OPENAI_API_KEY` process environment.
 - **PyMuPDF (fitz)**: PDF text extraction and figure rendering
@@ -755,8 +756,8 @@ DOI 보유 논문에 대해 저자별 기관(ROR)·교신저자 플래그·OpenA
 
 소스: `/Users/jehyunlee/Documents/내노트북/01_Work/01_Devs/AX/paper-curio` (TypeScript, Zotero 플러그인).
 Curio의 모듈 패널은 공통 feature registry 요청을 만들고, CLI와 같은 계획 → 비용/전송
-확인 → 명시적 실행 순서를 사용한다. 리뷰 기본값은 Anthropic Sonnet 5이며 OpenAI/Google은
-명시 선택이다. Ollama `qwen3.8:27b-mlx`는 요약·대화 전용이다. 공유 코퍼스 writer는
+확인 → 명시적 실행 순서를 사용한다. 리뷰 기본값은 Anthropic Sonnet 5.5이며 OpenAI/Google은
+명시 선택이다. `local` 제공자(oMLX `Qwen4-35B-A3B-oQ4e-mtp`)는 요약·대화 전용이다. 공유 코퍼스 writer는
 reserve/register/cancel 트랜잭션과 공통 잠금으로 조정하고 Curio 목록을 갱신한다.
 분류·연결·검색·타임라인·게시·이메일은 이 작업의 자동 후속 단계가 아니다.
 게시와 이메일은 명시 요청 및 별도 cloud authorization, recipient, export-rights 확인이 필요하다.

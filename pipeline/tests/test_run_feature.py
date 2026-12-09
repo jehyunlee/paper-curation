@@ -32,7 +32,7 @@ class FeatureRunnerTests(unittest.TestCase):
             "status": "ready", "topics": ["demo"], "outputs": [],
             "steps": ["refresh_paper_connections"],
             "explanation": {"provider": "anthropic", "model": "claude-sonnet-5",
-                            "transmission": "source excerpts from both selected papers",
+                            "transmission": "paper summaries for selected pairs and existing retrieval-backed incoming pairs",
                             "credential_ref": "credential:anthropic", "cost_class": "paid"},
         }
         (self.papers / "_papers_index.json").write_text(json.dumps(self.entries))
@@ -66,7 +66,9 @@ class FeatureRunnerTests(unittest.TestCase):
         self.assertEqual(result["model"], "claude-sonnet-5")
         self.assertEqual(result["cost"], {"status": "unknown", "cost_class": "paid"})
         self.assertIn("Anthropic", result["transmission"])
-        self.assertIn("source excerpts from both selected papers", result["transmission"])
+        # Explanations compare the two papers' summaries, never their original text.
+        self.assertIn("summaries (title, classification, review essence, originality summary) of both selected papers",
+                      result["transmission"])
         self.assertEqual(result["steps"], ["refresh_paper_connections", "explain_related_papers"])
         self.assertEqual(result["explanation"], self.related_plan["explanation"])
         self.assertNotIn("sentinel-secret", json.dumps(result))
@@ -83,7 +85,7 @@ class FeatureRunnerTests(unittest.TestCase):
             for fields in (
                 {"provider": "google"},
                 {"provider": "openai"},
-                {"provider": "ollama"},
+                {"provider": "local"},
                 {"provider": "google", "credential_ref": "credential:anthropic"},
                 {"provider": "anthropic", "credential_ref": "credential:openai"},
                 {"credential_ref": "credential:google"},
@@ -231,7 +233,8 @@ class FeatureRunnerTests(unittest.TestCase):
         self.assertEqual(by_id["related-papers"]["credential"]["role"], "personal")
         self.assertEqual(by_id["related-papers"]["credential"]["cost_class"], "paid")
         self.assertIn("Anthropic", by_id["related-papers"]["credential"]["transmission"])
-        self.assertIn("source excerpts from both selected papers", by_id["related-papers"]["credential"]["transmission"])
+        self.assertIn("summaries (title, classification, review essence, originality summary) of both selected papers",
+                      by_id["related-papers"]["credential"]["transmission"])
         self.assertEqual(by_id["extract"]["group"], "M0")
         self.assertNotEqual(by_id["timeline-text"]["credential"]["cost_class"], "local")
 

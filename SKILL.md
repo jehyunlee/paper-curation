@@ -33,8 +33,8 @@ description: "논문 읽기·리뷰·근거 기반 요약/대화·검색·서지
 
 ## Providers and credentials
 
-- 리뷰 기본 모델은 Anthropic `claude-sonnet-5`. OpenAI/Google은 명시적 대안이며 동일한 리뷰 스키마 검증을 통과해야 한다.
-- 로컬 모델은 Ollama `qwen3.8:27b-mlx` 하나다. 요약·근거 기반 대화용이며 리뷰/비전/임베딩/TTS의 자동 대체 수단이 아니다.
+- 리뷰 기본 모델은 Anthropic `claude-sonnet-5-5`(Sonnet 5.5). OpenAI/Google은 명시적 대안이며 동일한 리뷰 스키마 검증을 통과해야 한다.
+- 로컬 텍스트 모델은 `local` 제공자(oMLX `Qwen4-35B-A3B-oQ4e-mtp`, loopback) 하나다. 요약·근거 기반 대화용이며 리뷰/비전/임베딩/TTS의 자동 대체 수단이 아니다.
 - 자격증명은 환경변수 우선, 다음은 OS keyring 서비스 `paper-curation`이다. 요청/설정에는 `credential:<provider>` 참조만 둔다. 평문 config/file fallback은 없다.
 - 키를 argv·요청 JSON·로그·공유 HTML에 쓰지 않는다. `credentials.py --operation read`는 private subprocess pipe 전용이며 터미널에 출력하지 않는다.
 - 키 저장은 Curio 설정의 OS 저장 버튼 또는 getpass → stdin 경로를 사용한다:

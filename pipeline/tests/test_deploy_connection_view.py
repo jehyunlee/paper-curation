@@ -30,6 +30,37 @@ FULL = {
 
 
 class PublicConnectionViewTest(unittest.TestCase):
+    def test_direct_paper_assets_receive_public_render_and_restore(self):
+        import os
+        import review_to_html
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            papers = root / "papers"
+            (root / "pub").mkdir()
+            (root / "pub" / "index.html").write_text("list")
+            for slug in ("001_Public", "002_Local"):
+                (papers / slug).mkdir(parents=True)
+                (papers / slug / "review.md").write_text("# review")
+                (papers / slug / "index.html").write_text("local buttons")
+
+            def render(*, slugs):
+                self.assertEqual(os.environ["PC_PUBLIC_BUILD"], "1")
+                self.assertEqual(set(slugs), {"001_Public", "002_Local"})
+                for slug in slugs:
+                    (papers / slug / "index.html").write_text("public buttons")
+
+            with patch.object(deploy, "PAPERS_DIR", papers), \
+                 patch.object(deploy, "_deploy_slugs", return_value=["001_Public"]), \
+                 patch.object(deploy, "get_topic_dir", side_effect=lambda t: root / t), \
+                 patch.object(review_to_html, "_run_review_to_html", side_effect=render), \
+                 patch("build_topic_index._run_topic_index", autospec=True):
+                snaps = deploy._render_public_copies(["pub"])
+                direct = papers / "002_Local" / "index.html"
+                self.assertEqual(direct.read_text(), "public buttons")
+                deploy._restore_full_copies(snaps)
+                self.assertEqual(direct.read_text(), "local buttons")
+
     def test_keeps_only_fields_the_browser_reads(self):
         view = deploy._public_connection_view(FULL)
         self.assertEqual(view, {

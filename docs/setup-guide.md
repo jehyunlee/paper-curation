@@ -73,9 +73,9 @@ python pipeline/run_feature.py --request feature-request.json --execute
 | 모듈 | 기능 ID | 기능 / Feature | 제공자 | 전송 대상 | 비용 유형 |
 |---|---|---|---|---|---|
 | M1 | `review` | 논문 리뷰 / Paper review | anthropic, openai, google | selected cloud provider; registered hybrid view cache misses also use Google embeddings | paid |
-| M1 | `related-papers` | 토픽 분류·관련 논문 연결 / Topic classification and related papers | anthropic | Anthropic; title, year, first three authors, classification, review essence, and truncated originality summary (no original text) of both papers of each selected pair for the relationship explanation (~2k input tokens per pair); changed hybrid view cache misses also use Google embeddings | paid |
-| M1 | `summary` | 근거 기반 요약 / Grounded summary | anthropic, openai, google, ollama | selected provider; Ollama stays on loopback | provider-dependent |
-| M1 | `chat` | 근거 기반 질의 / Grounded chat | anthropic, openai, google, ollama | selected provider; Ollama stays on loopback | provider-dependent |
+| M1 | `related-papers` | 토픽 분류·관련 논문 연결 / Topic classification and related papers | anthropic | Anthropic; summaries (title, classification, review essence, originality summary) of both selected papers for relationship explanations; changed hybrid view cache misses also use Google embeddings | paid |
+| M1 | `summary` | 근거 기반 요약 / Grounded summary | anthropic, openai, google, local | selected provider; the local model stays on loopback | provider-dependent |
+| M1 | `chat` | 근거 기반 질의 / Grounded chat | anthropic, openai, google, local | selected provider; the local model stays on loopback | provider-dependent |
 | M1 | `comparison` | 근거 기반 비교 / Grounded comparison | anthropic, openai, google | selected cloud provider | paid |
 | M0 | `extract` | 로컬 PDF 추출 / Local PDF extraction | none / configured sources | none | local |
 | M2 | `keyword-search` | 키워드 검색·색인 / Keyword search and indexing | none / configured sources | none | local |
@@ -175,9 +175,9 @@ env의 키를 config로 복사하지 않습니다. setup이 config를 저장할 
 
 ## 단일 PDF 로컬 리뷰
 
-리뷰 기본 제공자는 Anthropic Sonnet 5이고 자동 fallback은 없습니다. OpenAI와
-Google은 명시적으로 선택하는 제공자이며 같은 검토 스키마를 사용합니다. Ollama
-`qwen3.8:27b-mlx`는 요약·대화 전용이고 리뷰를 대신하지 않습니다. Curio 모듈
+리뷰 기본 제공자는 Anthropic Sonnet 5.5이고 자동 fallback은 없습니다. OpenAI와
+Google은 명시적으로 선택하는 제공자이며 같은 검토 스키마를 사용합니다. `local`
+제공자(oMLX `Qwen4-35B-A3B-oQ4e-mtp`)는 요약·대화 전용이고 리뷰를 대신하지 않습니다. Curio 모듈
 패널은 이 요청을 만들며, CLI와 동일한 credential reference와 예산 규칙을 적용합니다.
 
 `request.json` 경로는 상대/절대 경로 모두 허용됩니다. 요청 스키마는 정확히

@@ -7,18 +7,49 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 from copy import deepcopy
-from urllib.parse import urlparse
-from urllib.request import Request, urlopen
+
+from lib.local_llm import LOCAL_LLM_MODEL
 
 DEFAULT_MODELS = {
     "anthropic": "claude-sonnet-5",
     "openai": "gpt-5",
-    "google": "gemini-3.1-pro-preview",
-    "ollama": "qwen3.8:27b-mlx",
+    "google": "gemini-4-neon",
+    # Qwen4 on this machine's oMLX (lib.local_llm); summary and chat only.
+    "local": LOCAL_LLM_MODEL,
 }
 CLOUD_PROVIDERS = frozenset(("anthropic", "openai", "google"))
+
+# Paper reviews (the review call and its Data Artifacts call) use their own
+# model per provider. Anthropic reviews moved to Sonnet 5.5 on 2026-12-10 after
+# reports/review-model-eval/20261210-101834: higher quality than Sonnet 5
+# (4.47 vs 4.29), 8/8 complete, lower cost and latency. Other Anthropic
+# capabilities (related-paper explanations, summary/chat) keep DEFAULT_MODELS.
+# Existing review.md files are not regenerated: a change applies to new reviews
+# (the review cache key includes the model, so old cache entries simply miss).
+REVIEW_CAPABILITIES = frozenset(("review", "data_artifacts"))
+REVIEW_MODELS = {
+    "anthropic": "claude-sonnet-5-5",
+    "openai": DEFAULT_MODELS["openai"],
+    "google": DEFAULT_MODELS["google"],
+}
+
+# Gemini counts thinking tokens against max_output_tokens. Callers size
+# max_output_tokens for the visible answer; gemini-4-neon's default thinking
+# spent 4,668 tokens before a 1,402-token review, so a 6,000 cap truncated it.
+# Google calls get this allowance on top, and it is billed as output.
+GOOGLE_THINKING_ALLOWANCE = 16_384
+
+
+# These models answer a forced tool_choice with HTTP 400 ("tool_choice: type
+# 'tool' and 'any' are not supported for this model"); they get the schema
+# through structured outputs (output_config.format) instead of emit_* tools.
+ANTHROPIC_JSON_OUTPUT_MODELS = frozenset(("claude-sonnet-5-5", "claude-opus-5-5"))
+
+
+def output_token_bound(provider: str, max_output_tokens: int) -> int:
+    """Billed output-token cap of one call, as sent to the provider."""
+    return max_output_tokens + (GOOGLE_THINKING_ALLOWANCE if provider == "google" else 0)
 
 
 class TextProviderError(RuntimeError):
@@ -46,18 +77,19 @@ def _validate_selection(provider: str, model: str | None, capability: str) -> st
         raise UnsupportedCapabilityError("unsupported text capability")
     if not isinstance(provider, str) or provider not in DEFAULT_MODELS:
         raise ProviderSelectionError("unsupported text provider")
-    chosen = model or DEFAULT_MODELS[provider]
-    if chosen != DEFAULT_MODELS[provider]:
-        raise ProviderSelectionError("unsupported model for provider")
-    if capability in {"review", "data_artifacts"} and provider not in CLOUD_PROVIDERS:
+    if capability in REVIEW_CAPABILITIES and provider not in CLOUD_PROVIDERS:
         raise UnsupportedCapabilityError(f"{capability} requires a cloud provider")
-    if provider == "ollama" and capability not in {"summary", "chat"}:
-        raise UnsupportedCapabilityError("unsupported Ollama capability")
+    if provider == "local" and capability not in {"summary", "chat"}:
+        raise UnsupportedCapabilityError("unsupported local model capability")
+    expected = (REVIEW_MODELS if capability in REVIEW_CAPABILITIES else DEFAULT_MODELS)[provider]
+    chosen = model or expected
+    if chosen != expected:
+        raise ProviderSelectionError("unsupported model for provider")
     return chosen
 
 
 def _credential(provider: str, credential_ref: str | None) -> str:
-    if provider == "ollama":
+    if provider == "local":
         return ""
     from lib.credentials import CredentialsError, resolve_credential
     try:
@@ -154,31 +186,26 @@ def _validate_schema_shape(data: dict, schema: dict) -> None:
         raise ProviderSchemaError("provider returned invalid structured payload") from exc
 
 
-def _ollama_url() -> str:
-    url = os.environ.get("OLLAMA_URL", "http://127.0.0.1:11434")
-    host = urlparse(url).hostname
-    if host not in {"127.0.0.1", "::1", "localhost"}:
-        raise ProviderSelectionError("Ollama endpoint must be loopback")
-    return url.rstrip("/")
-
-
-def _call_ollama(model, system, prompt, schema, max_output_tokens):
-    # MLX runners may not enforce Ollama's format field as a decoding grammar.
-    # State the same contract in the prompt and still validate the raw result.
-    instruction = system + "\nReturn ONLY a JSON object, without Markdown or commentary, matching this JSON Schema:\n" + json.dumps(schema, ensure_ascii=False)
-    body = json.dumps({"model": model, "system": instruction, "prompt": prompt,
-                       "format": schema, "stream": False, "think": False,
-                       "options": {"num_predict": max_output_tokens}}).encode()
-    request = Request(_ollama_url() + "/api/generate", data=body,
-                      headers={"Content-Type": "application/json"}, method="POST")
+def _call_local(system, prompt, schema, max_output_tokens):
+    """Structured output from oMLX on loopback; its key never leaves lib.local_llm."""
+    from lib import local_llm
+    # The grammar alone does not tell the model what the fields mean: with only
+    # the constraint, Qwen4 answered status=insufficient-data above supported
+    # claims. State the same contract in the prompt as well.
+    system = (system + "\nReturn ONLY a JSON object matching this JSON Schema:\n"
+              + json.dumps(schema, ensure_ascii=False))
     try:
-        with urlopen(request, timeout=120) as response:
+        with local_llm.open_chat(system, prompt, max_output_tokens, stream=False,
+                                 timeout=600, json_schema=schema) as response:
             result = json.loads(response.read().decode("utf-8"))
+    except local_llm.LocalLLMError as exc:
+        raise ProviderSelectionError(str(exc)) from exc
     except Exception as exc:
         raise _safe_error(exc) from exc
-    if result.get("done") is not True or result.get("done_reason") == "length":
+    choice = (result.get("choices") or [None])[0]
+    if not choice or choice.get("finish_reason") == "length":
         raise ProviderTruncatedError("provider response was truncated")
-    return _parse_json(result.get("response")), {"input_tokens": result.get("prompt_eval_count", 0), "output_tokens": result.get("eval_count", 0)}
+    return _parse_json((choice.get("message") or {}).get("content")), _usage(result.get("usage"))
 
 
 def generate_structured(provider, model, system, prompt, schema, *, capability, max_output_tokens, credential_ref=None) -> dict:
@@ -199,8 +226,19 @@ def generate_structured(provider, model, system, prompt, schema, *, capability, 
         from run_update_force import REVIEW_TOOL_SCHEMA
         tool["description"] = REVIEW_TOOL_SCHEMA["description"]
     try:
-        if provider == "ollama":
-            data, usage = _call_ollama(chosen, system, prompt, schema, max_output_tokens)
+        if provider == "local":
+            data, usage = _call_local(system, prompt, provider_schema, max_output_tokens)
+        elif provider == "anthropic" and chosen in ANTHROPIC_JSON_OUTPUT_MODELS:
+            from anthropic import Anthropic, transform_schema
+            # transform_schema moves keywords the grammar rejects (integer
+            # minimum/maximum, maxItems) into descriptions; the original schema
+            # is still enforced by _validate_schema_shape below.
+            response = Anthropic(api_key=key, max_retries=0).messages.create(model=chosen, max_tokens=max_output_tokens,
+                system=(system + "\n" + tool.get("description", "")).strip(), messages=[{"role": "user", "content": prompt}],
+                output_config={"format": {"type": "json_schema", "schema": transform_schema(provider_schema)}})
+            if getattr(response, "stop_reason", None) == "max_tokens": raise ProviderTruncatedError("provider response was truncated")
+            text = next((b.text for b in getattr(response, "content", []) if getattr(b, "type", "") == "text"), None)
+            data, usage = _parse_json(text), _usage(getattr(response, "usage", None))
         elif provider == "anthropic":
             from anthropic import Anthropic
             response = Anthropic(api_key=key, max_retries=0).messages.create(model=chosen, max_tokens=max_output_tokens,
@@ -225,7 +263,7 @@ def generate_structured(provider, model, system, prompt, schema, *, capability, 
             client = genai.Client(api_key=key, http_options=types.HttpOptions(
                 retryOptions=types.HttpRetryOptions(attempts=1)))
             response = client.models.generate_content(model=chosen, contents=prompt,
-                config=types.GenerateContentConfig(system_instruction=system, response_mime_type="application/json", response_json_schema=provider_schema, max_output_tokens=max_output_tokens))
+                config=types.GenerateContentConfig(system_instruction=system, response_mime_type="application/json", response_json_schema=provider_schema, max_output_tokens=output_token_bound(provider, max_output_tokens)))
             candidates = getattr(response, "candidates", []) or []
             finish_reason = getattr(response, "finish_reason", None)
             if candidates:

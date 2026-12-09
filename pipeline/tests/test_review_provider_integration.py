@@ -147,7 +147,7 @@ class ReviewProviderIntegrationTests(unittest.TestCase):
 
     def test_each_selected_provider_writes_same_canonical_review(self):
         import lib.text_providers as providers
-        for provider, model in (("anthropic", "claude-sonnet-5"), ("openai", "gpt-5"), ("google", "gemini-3.1-pro-preview")):
+        for provider, model in (("anthropic", "claude-sonnet-5-5"), ("openai", "gpt-5"), ("google", "gemini-4-neon")):
             with self.subTest(provider=provider), patch.object(providers, "generate_structured", side_effect=_by_capability) as call:
                 self.assertTrue(engine.write_review(self.item, str(self.dir), [], provider=provider, model=model, cache_dir=str(self.dir / (provider + "-cache"))))
             review_call, artifact_call = call.call_args_list
@@ -189,23 +189,24 @@ class ReviewProviderIntegrationTests(unittest.TestCase):
     def test_data_artifacts_requires_a_cloud_provider(self):
         import lib.text_providers as providers
         with self.assertRaises(providers.UnsupportedCapabilityError):
-            providers._validate_selection("ollama", None, "data_artifacts")
+            providers._validate_selection("local", None, "data_artifacts")
 
     def test_adapter_uses_selected_sdk_with_retries_disabled(self):
         import lib.text_providers as providers
         schema = {"required": list(VALID)}
-        tool = types.SimpleNamespace(type="tool_use", name="emit_review", input=dict(VALID))
-        created = []
+        text = types.SimpleNamespace(type="text", text=json.dumps(VALID))
+        created, sent = [], []
 
         class Anthropic:
             def __init__(self, **kwargs):
                 created.append(kwargs)
                 self.messages = types.SimpleNamespace(
-                    create=lambda **_: types.SimpleNamespace(content=[tool], usage={})
+                    create=lambda **kw: sent.append(kw) or types.SimpleNamespace(content=[text], usage={})
                 )
 
+        sdk = types.SimpleNamespace(Anthropic=Anthropic, transform_schema=lambda value: value)
         with (
-            patch.dict(sys.modules, {"anthropic": types.SimpleNamespace(Anthropic=Anthropic)}),
+            patch.dict(sys.modules, {"anthropic": sdk}),
             patch.object(providers, "_credential", return_value="secret"),
         ):
             result = providers.generate_structured(
@@ -213,7 +214,51 @@ class ReviewProviderIntegrationTests(unittest.TestCase):
                 capability="review", max_output_tokens=4000,
             )
         self.assertEqual(result["data"], VALID)
+        self.assertEqual(result["model"], "claude-sonnet-5-5")
         self.assertEqual(created, [{"api_key": "secret", "max_retries": 0}])
+        self.assertEqual(sent[0]["model"], "claude-sonnet-5-5")
+        # The review tool's Korean/jargon instruction travels in the system prompt.
+        self.assertIn("Korean review", sent[0]["system"])
+
+    def test_review_and_other_capabilities_have_separate_anthropic_defaults(self):
+        import lib.text_providers as providers
+        self.assertEqual(providers._validate_selection("anthropic", None, "review"), "claude-sonnet-5-5")
+        self.assertEqual(providers._validate_selection("anthropic", None, "data_artifacts"), "claude-sonnet-5-5")
+        self.assertEqual(providers._validate_selection("anthropic", None, "comparison"), "claude-sonnet-5")
+        with self.assertRaises(providers.ProviderSelectionError):
+            providers._validate_selection("anthropic", "claude-sonnet-5", "review")
+        with self.assertRaises(providers.ProviderSelectionError):
+            providers._validate_selection("anthropic", "claude-sonnet-5-5", "comparison")
+
+    def test_models_without_forced_tool_choice_use_json_outputs(self):
+        import lib.text_providers as providers
+        schema = {"type": "object", "properties": {"novelty": {"type": "integer", "minimum": 1, "maximum": 5}},
+                  "required": ["novelty"]}
+        sent = []
+
+        class Anthropic:
+            def __init__(self, **kwargs):
+                self.messages = types.SimpleNamespace(create=lambda **kw: sent.append(kw) or types.SimpleNamespace(
+                    stop_reason="end_turn", usage={},
+                    content=[types.SimpleNamespace(type="text", text='{"novelty": 9}')]))
+
+        def transform_schema(value):
+            return {"transformed": value}
+
+        sdk = types.SimpleNamespace(Anthropic=Anthropic, transform_schema=transform_schema)
+        with (
+            patch.dict(sys.modules, {"anthropic": sdk}),
+            patch.object(providers, "_credential", return_value="secret"),
+            patch.object(providers, "_validate_selection", return_value="claude-sonnet-5-5"),
+            self.assertRaises(providers.ProviderResponseError),
+        ):
+            providers.generate_structured("anthropic", "claude-sonnet-5-5", "system", "prompt", schema,
+                                          capability="summary", max_output_tokens=10)
+        self.assertNotIn("tools", sent[0])
+        self.assertNotIn("tool_choice", sent[0])
+        self.assertEqual(sent[0]["output_config"]["format"]["type"], "json_schema")
+        self.assertIn("transformed", sent[0]["output_config"]["format"]["schema"])
+        # The grammar dropped maximum; the original schema still rejects 9.
 
     def test_openai_sdk_is_selected_without_anthropic_import(self):
         import lib.text_providers as providers

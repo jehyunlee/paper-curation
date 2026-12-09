@@ -1,5 +1,8 @@
 {
   "zotero": {
+    "intake_topic": "my_topic",
+    "_comment_intake_topic": "run_update_force에서 --topic 생략 시 사용할 alias. ai4s+scisci는 기본적으로 collections의 ai4s와 scisci를 각각 읽어 합칩니다. 두 단일 alias를 설정해야 하며 같은 이름의 저장된 합집합 컬렉션에 의존하지 않습니다. 명시 --topic은 기본값보다 우선합니다.",
+    "_comment_collection_unions": "선택 사항: collection_unions를 {\"my_union\": [\"topic_a\", \"topic_b\"]} 형태로 지정하면 현재 두 컬렉션의 동적 합집합을 수집합니다. 기존 로컬 리뷰와 Zotero 소속은 삭제하지 않습니다.",
     "_comment_api_key": "Zotero API key 는 여기에 쓰지 않습니다. 환경변수 ZOTERO_API_KEY 만 읽습니다.",
     "email": "your.email@example.com",
     "collections": {

@@ -167,6 +167,49 @@ def get_collection_key(topic):
     return get_collections().get(topic, "")
 
 
+def get_intake_members(topic):
+    """Intake reads the current member collections, not a saved union's members.
+
+    Keep get_collection_key() unchanged for explicit single-collection tools.
+    This helper reads configuration only; it does not contact Zotero.
+    """
+    unions = {"ai4s+scisci": ["ai4s", "scisci"]}
+    configured = load_config().get("zotero", {}).get("collection_unions", {})
+    if not isinstance(configured, dict):
+        raise ValueError("zotero.collection_unions must be an object")
+    unions.update(configured)
+    members = unions.get(topic, [topic])
+    if (not isinstance(members, list) or not members
+            or any(not isinstance(m, str) or not m.strip() for m in members)):
+        raise ValueError(f"invalid intake member aliases for {topic}")
+    return list(dict.fromkeys(m.strip() for m in members))
+
+
+def get_intake_collection_keys(topic):
+    collections = get_collections()
+    keys = []
+    for member in get_intake_members(topic):
+        key = collections.get(member, "")
+        if (not isinstance(key, str) or len(key) != 8
+                or not key.isascii() or not key.isalnum() or key.upper() != key):
+            raise ValueError(f"intake collection alias is missing or unresolved: {member}")
+        if key not in keys:
+            keys.append(key)
+    return keys
+
+
+def get_intake_topic():
+    """Default Zotero intake alias; explicit --topic keeps its own meaning.
+
+    This reads local configuration only, without resolving credentials or
+    collection names. The combined alias denotes the AI4S/SciSci union.
+    """
+    topic = load_config().get("zotero", {}).get("intake_topic", "ai4s+scisci")
+    if not isinstance(topic, str) or not topic.strip():
+        raise ValueError("zotero.intake_topic must be a non-empty topic alias")
+    return topic.strip()
+
+
 def get_unpaywall_email():
     cfg = load_config()
     return cfg.get("unpaywall_email", "") or cfg.get("zotero", {}).get("email", "")

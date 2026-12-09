@@ -9,7 +9,7 @@ from text_task import run
 
 class TextTaskTests(unittest.TestCase):
     def setUp(self):
-        self.request = {"schema_version": 1, "feature": "summary", "provider": "ollama",
+        self.request = {"schema_version": 1, "feature": "summary", "provider": "local",
                         "sources": [{"id": "one", "title": "One", "text": "Supported fact."}]}
 
     def test_plan_is_network_free_and_has_stable_input_hash(self):
@@ -18,7 +18,7 @@ class TextTaskTests(unittest.TestCase):
             second = run(self.request)
         call.assert_not_called()
         self.assertEqual(first["input_sha256"], second["input_sha256"])
-        self.assertEqual(first["data_destinations"], ["ollama"])
+        self.assertEqual(first["data_destinations"], ["local"])
 
     def test_budget_without_rates_blocks_before_model_call(self):
         request = self.request | {"provider": "anthropic", "max_cost_usd": 1}

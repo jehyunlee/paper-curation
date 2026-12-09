@@ -5,6 +5,8 @@ Reads reviews from papers/ central repo, generates {topic}/index.html.
 Usage: PYTHONUTF8=1 python build_topic_index.py <topic>
   e.g. PYTHONUTF8=1 python build_topic_index.py ai4s
        PYTHONUTF8=1 python build_topic_index.py scisci
+  Refresh the shared local PDF cache without rendering a topic:
+       python build_topic_index.py --refresh-zotero-keys [--prior-keys PATH]
 """
 import json, os, re, sys
 from html import escape
@@ -18,6 +20,7 @@ TODAY = datetime.now(KST).strftime("%Y-%m-%d")
 from collections import OrderedDict
 from config_loader import PAPERS_DIR as _PAPERS_DIR, DOCS_DIR, get_topic_dir, get_zotero_api_key, get_zotero_user_id
 from lib.categories import category_slug
+from lib.atomic_io import atomic_write_text
 from lib.audio_overview import (
     get_audio_css as _audio_css,
     audio_modal_html as _audio_modal,
@@ -25,8 +28,207 @@ from lib.audio_overview import (
 )
 PAPERS_DIR = str(_PAPERS_DIR)
 
+from lib import interaction_map
 from lib import license_util as _lic
 from lib.topic_links import paper_link_topic_script
+from lib.doi import clean_doi
+from lib.zotero_identity import comparable, title_similarity, TITLE_AGREEMENT_FLOOR
+
+
+def _local_model_toggle_html():
+    """Deep panel 'local model' checkbox; never part of the deployed copy.
+
+    prepare_deploy re-renders uploaded pages with PC_PUBLIC_BUILD=1, so the
+    public page carries no local-model UI at all. Locally the label stays
+    hidden until serve_local reports a reachable oMLX model, and the box is
+    unchecked on every load: cloud keys answer unless it is ticked.
+    """
+    if os.environ.get("PC_PUBLIC_BUILD") == "1":
+        return ""
+    return (
+        '        <label class="deep-deeper-lbl" id="deep-local-lbl" style="display:none" title="체크한 동안만 답변·계획을 이 컴퓨터의 local model(oMLX)이 만듭니다. API 키와 인터넷이 필요 없고 웹 검색은 꺼집니다. 체크하지 않으면 입력한 API 키의 클라우드 모델이 답합니다.">\n'
+        '          <input type="checkbox" id="deep-local"> &#x1F4BB; local model\n'
+        '        </label>\n'
+    )
+
+
+def _pdf_identity(data):
+    title = " ".join((data.get("title") or "").casefold().split())
+    doi = clean_doi(data.get("DOI") or data.get("doi") or "").casefold()
+    arxiv = ""
+    for field in ("arxiv_id", "arxiv", "archiveID", "url", "extra", "DOI", "doi"):
+        text = (data.get(field) or "").strip()
+        prefix = r"(?:arxiv:\s*|arxiv\.org/(?:abs|pdf)/|10\.48550/arxiv\.)"
+        if field in ("arxiv_id", "arxiv", "archiveID"):
+            prefix = "(?:^|" + prefix + ")"
+        match = re.search(prefix + r"(\d{4}\.\d{4,5})(?:v\d+)?\b", text, re.I)
+        if match:
+            arxiv = match[1]
+            break
+    return title, doi, arxiv
+
+
+def _first_author_agrees(authors, creator):
+    """Compare the complete personal name, allowing corresponding given initials."""
+    if not isinstance(authors, list) or not authors or not isinstance(authors[0], str):
+        return False
+    name = " ".join(authors[0].casefold().split())
+    family = " ".join((creator.get("lastName") or "").casefold().split())
+    given = (creator.get("firstName") or "").casefold().split()
+    if not family or not given:
+        return False
+    if name.endswith(" " + family):
+        supplied = name[:-len(family)].split()
+    elif name.startswith(family + ","):
+        supplied = name[len(family) + 1:].split()
+    else:
+        return False
+    if len(supplied) != len(given):
+        return False
+    for left, right in zip(supplied, given):
+        left, right = left.rstrip("."), right.rstrip(".")
+        if not left or not right or not (left == right or
+                (min(len(left), len(right)) == 1 and left[0] == right[0])):
+            return False
+    return True
+
+
+def _zotero_maps(papers, canonical_keys, items, attachments, previous_keys=None):
+    parents, metadata, ambiguous_titles = {}, {}, set()
+    authors = {}
+    previous_keys = previous_keys or {}
+    titles, dois, arxivs = (defaultdict(set) for _ in range(3))
+    for item in items:
+        data, key = item["data"], item["key"]
+        if data.get("itemType") in ("attachment", "note", "annotation"):
+            continue
+        title, doi, arxiv = parents[key] = _pdf_identity(data)
+        authors[key] = next((c for c in data.get("creators", [])
+                             if c.get("creatorType") == "author"), {})
+        for index, value in ((titles, title), (dois, doi), (arxivs, arxiv)):
+            if value:
+                index[value].add(key)
+        meta_title = re.sub(r"[^a-z0-9]", "", title)
+        if meta_title in metadata:
+            ambiguous_titles.add(meta_title)
+        elif meta_title:
+            metadata[meta_title] = {"url": (data.get("url") or "").strip(),
+                                    "doi": (data.get("DOI") or "").strip()}
+    for meta_title in ambiguous_titles:
+        del metadata[meta_title]
+
+    pdfs, attachment_parents = {}, {}
+    for item in attachments:
+        data = item["data"]
+        parent = data.get("parentItem")
+        if (parent in parents and data.get("itemType") == "attachment"
+                and (data.get("contentType") or "").strip().lower() == "application/pdf"
+                and data.get("linkMode") != "linked_url"
+                and item["key"] != parent):
+            pdfs.setdefault(parent, item["key"])
+            attachment_parents[item["key"]] = parent
+
+    keys = {}
+    for paper in papers:
+        slug = paper["slug"]
+        title, doi, arxiv = _pdf_identity(paper)
+        recorded = {k for k in (paper.get("zotero_item_key"), paper.get("key"),
+                                canonical_keys.get(slug)) if k}
+        if len(recorded) > 1 or not recorded.issubset(parents):
+            continue
+        prior = previous_keys.get(slug)
+        prior_parent = attachment_parents.get(prior)
+        verified_prior = (prior_parent is not None and title and title == parents[prior_parent][0]
+                          and (not recorded or prior_parent in recorded)
+                          and _first_author_agrees(paper.get("authors"), authors[prior_parent]))
+        candidates = recorded or ({prior_parent} if verified_prior else set())
+        if not candidates:
+            matches = [index[value] for index, value in ((dois, doi), (arxivs, arxiv))
+                       if value in index]
+            candidates = set.intersection(*matches) if matches else titles.get(title, set())
+        if len(candidates) != 1:
+            continue
+        parent, = candidates
+        ztitle, zdoi, zarxiv = parents[parent]
+        if doi and zdoi and doi != zdoi:
+            # Strong local identity may establish a PDF, never an external DOI/URL.
+            metadata.pop(re.sub(r"[^a-z0-9]", "", title), None)
+            if not (title and title == ztitle and (recorded or verified_prior)):
+                continue
+        if ((arxiv and zarxiv and arxiv != zarxiv)
+                or (comparable(title, ztitle)
+                    and title_similarity(title, ztitle) < TITLE_AGREEMENT_FLOOR)):
+            continue
+        if parent in pdfs:
+            keys[slug] = prior if verified_prior else pdfs[parent]
+    return keys, metadata
+
+
+def _zotero_pages(endpoint, api_key):
+    import urllib.request
+
+    items = []
+    while True:
+        sep = "&" if "?" in endpoint else "?"
+        req = urllib.request.Request(f"{endpoint}{sep}format=json&limit=100&start={len(items)}",
+                                     headers={"Zotero-API-Key": api_key, "User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=30) as response:
+            batch = json.load(response)
+            total = response.headers.get("Total-Results")
+        if not isinstance(batch, list):
+            raise ValueError("Invalid Zotero page")
+        items.extend(batch)
+        if len(batch) < 100:
+            if total is not None and len(items) != int(total):
+                raise ValueError("Incomplete Zotero pagination")
+            if len({item["key"] for item in items}) != len(items):
+                raise ValueError("Zotero pagination returned duplicate items")
+            return items
+
+
+def _refresh_zotero_keys(force=False, prior_keys_path=None):
+    import time
+    import sqlite3
+    from contextlib import closing
+
+    if os.environ.get("SKIP_ZOTERO_KEYS"):
+        print("Zotero keys: skipped (SKIP_ZOTERO_KEYS)")
+        return
+    docs = Path(DOCS_DIR)
+    keys_path, meta_path = docs / "_zotero_keys.json", docs / "_zotero_meta.json"
+    index = Path(_PAPERS_DIR) / "_papers_index.json"
+    index_stamp = index.stat().st_mtime_ns
+    if not force and all(p.is_file() and p.stat().st_mtime_ns >= index_stamp
+                         and time.time() - p.stat().st_mtime < 86400
+                         for p in (keys_path, meta_path)):
+        print("Zotero keys: reusing recent cache")
+        return
+    api_key, user_id = get_zotero_api_key(), get_zotero_user_id()
+    if not (api_key and user_id):
+        if force:
+            raise RuntimeError("Zotero credentials unavailable")
+        return
+
+    from build_bibliography_db import DEFAULT_DB
+    canonical = {}
+    if DEFAULT_DB.is_file():
+        with closing(sqlite3.connect(DEFAULT_DB.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+            canonical = dict(conn.execute("SELECT slug, zotero_item_key FROM papers "
+                                          "WHERE zotero_item_key <> ''"))
+    papers = json.loads(index.read_text(encoding="utf-8"))
+    previous = json.loads(prior_keys_path.read_text(encoding="utf-8")) if prior_keys_path else {}
+    if keys_path.exists():
+        previous.update(json.loads(keys_path.read_text(encoding="utf-8")))
+    base = f"https://api.zotero.org/users/{user_id}/items"
+    keys, metadata = _zotero_maps(papers, canonical,
+                                  _zotero_pages(base + "/top", api_key),
+                                  _zotero_pages(base + "?itemType=attachment", api_key), previous)
+    if index_stamp != index.stat().st_mtime_ns:
+        raise RuntimeError("Corpus changed during Zotero refresh; retry")
+    atomic_write_text(meta_path, json.dumps(metadata, ensure_ascii=False))
+    atomic_write_text(keys_path, json.dumps(keys))
+    print(f"Zotero keys: {keys_path} ({len(keys)}/{len(papers)} papers with PDF attachments)")
+    print(f"Zotero meta: {meta_path} ({len(metadata)} titles)")
 
 
 def _is_deploy_topic(topic):
@@ -45,6 +247,19 @@ def get_topic():
     if len(sys.argv) > 1:
         return sys.argv[1]
     return "ai4s"
+
+
+def _update_neurips_home_stats(home, reviews, categories):
+    html = home.read_text(encoding="utf-8")
+    updated, matches = re.subn(
+        r'<span data-neurips-stats>[^<]*</span>',
+        f'<span data-neurips-stats>{reviews:,}건을 {categories}개 연구 주제</span>',
+        html,
+    )
+    if matches != 1:
+        raise ValueError(f"Expected one NeurIPS stats marker in {home}, found {matches}")
+    if updated != html:
+        atomic_write_text(home, updated)
 
 
 def _run_topic_index(topic=None, cross=None):
@@ -332,6 +547,10 @@ def _run_topic_index(topic=None, cross=None):
     unique_papers = len(topic_papers)
     if cross:
         unique_papers = cross.get("paper_count", unique_papers)
+    elif TOPIC == "ai4s-neurips2026":
+        from generate_network import _run_network
+        card_dirs = {card["dir"] for cards in cat_papers.values() for card in cards}
+        _run_network(TOPIC, expected_slugs=card_dirs)
     print(f"Total papers for {TOPIC}: {unique_papers} unique ({total_cards} cards with multi-class)")
     for cn in cat_order:
         print(f"  {cn}: {len(cat_papers.get(cn, []))}")
@@ -368,7 +587,7 @@ def _run_topic_index(topic=None, cross=None):
         return ""
 
     # 게이팅은 배포 사본(PC_PUBLIC_BUILD=1)에서만 — 로컬 렌더는 항상 full
-    _is_deploy = _is_deploy_topic(topic) and os.environ.get("PC_PUBLIC_BUILD") == "1"
+    _is_deploy = _is_deploy_topic(TOPIC) and os.environ.get("PC_PUBLIC_BUILD") == "1"
     _fig_strict = os.environ.get("PC_FIGURE_POLICY", "") == "strict"
     _nd_suppress = os.environ.get("PC_ND_POLICY", "suppress") != "show"
     def render_paper_card(paper, num, cat_slug):
@@ -624,6 +843,12 @@ def _run_topic_index(topic=None, cross=None):
     .timeline-section {{ background: white; border-radius: 12px; padding: 1.5rem; margin-bottom: 1.5rem; box-shadow: 0 2px 8px rgba(0,0,0,0.06); }}
     .timeline-section h2 {{ color: {accent_dark}; font-size: 1.1rem; margin-bottom: 1rem; }}
     .timeline-summary {{ font-size: 0.9rem; color: #444; line-height: 1.6; }}
+    .interaction-list {{ margin: 0.5rem 0 1rem; padding-left: 1.4rem; font-size: 0.88rem; color: #333; line-height: 1.55; }}
+    .interaction-list li {{ margin: 0.35rem 0; }}
+    .interaction-list .ix-pair {{ font-weight: 700; color: {accent_dark}; }}
+    .interaction-list .ix-label {{ display: inline-block; margin: 0 0.4rem; padding: 0 0.45rem; border-radius: 999px; background: #eef2ff; color: #334; font-size: 0.8rem; }}
+    .interaction-list .ix-desc {{ display: block; color: #555; }}
+    .interaction-list .ix-links {{ display: block; color: #888; font-size: 0.78rem; }}
     .timeline-summary p {{ margin: 0.5rem 0; }}
     .topic-group {{ margin-bottom: 1rem; }}
     .topic-header {{ background: #f5f5f5; border-radius: 12px; padding: 0.8rem 1.2rem; cursor: pointer; display: flex; align-items: center; gap: 0.8rem; border-left: 4px solid #999; user-select: none; transition: background 0.15s; }}
@@ -1078,6 +1303,13 @@ def _run_topic_index(topic=None, cross=None):
       return DEEP.index === index && DEEP.retrievalMode === 'bm25';
     }
 
+    // Opened from this machine (serve_local). Offline index and the local
+    // local model (oMLX) answer backend exist only there; the deployed site never tries them.
+    function deepIsLoopback() {
+      try { return /^(localhost|127\\.0\\.0\\.1|\\[::1\\])$/.test(location.hostname); }
+      catch (e) { return false; }
+    }
+
     async function deepLoadIndex() {
       if (DEEP.index) return DEEP.index;
       if (DEEP.loading) {
@@ -1088,7 +1320,14 @@ def _run_topic_index(topic=None, cross=None):
       DEEP.loading = true;
       deepSetStatus('\U0001F4E6 Loading search index...');
       try {
-        const resp = await fetch('_search_index.json');
+        // build_offline_index 가 만든 로컬 임베딩 인덱스가 있으면 그것을 쓴다 —
+        // 질의 임베딩도 serve_local 이 로컬 Ollama 로 처리해 인터넷이 필요 없다.
+        let resp = null;
+        if (deepIsLoopback()) {
+          const offline = await fetch('_search_index.offline.json');
+          if (offline.ok) resp = offline;
+        }
+        if (!resp) resp = await fetch('_search_index.json');
         if (!resp.ok) throw new Error('Index fetch failed: ' + resp.status);
         const index = await resp.json();
         const retrievalMode = validateDeepIndex(index);
@@ -1185,7 +1424,8 @@ def _run_topic_index(topic=None, cross=None):
         resp = await deepFetch('/api/embed', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ text: text }),
+          // model 은 serve_local 이 오프라인(로컬) 인덱스의 질의 모델을 고르는 데 쓴다.
+          body: JSON.stringify({ text: text, model: DEEP.index ? DEEP.index.model : null }),
         });
       } catch (e) {
         if (e && e.name === 'AbortError') throw e;  // user 중단 — bubble as-is
@@ -1604,7 +1844,8 @@ def _run_topic_index(topic=None, cross=None):
           body: JSON.stringify({
             systemInstruction: { parts: [{ text: sys }] },
             contents: [{ role: 'user', parts: [{ text: user }] }],
-            generationConfig: { maxOutputTokens: 512, temperature: 0 },
+            // Low thinking keeps the rerank inside its 6 s budget.
+            generationConfig: googleGenConfig(512, { temperature: 0, thinkingConfig: { thinkingLevel: 'low' } }),
           }),
         });
         if (!resp.ok) throw new Error('Google rerank ' + resp.status);
@@ -1621,9 +1862,11 @@ def _run_topic_index(topic=None, cross=None):
     async function rerankCandidates(query, candidates, topK) {
       const fallback = candidates.slice(0, topK);
       if (candidates.length <= topK) return fallback;
-      const apiKey = _LLM_KEY || _ANTHROPIC_KEY || _OPENAI_KEY || (window._GEMINI_KEY || '');
+      const apiKey = deepActiveKey();
       const backend = detectBackend(apiKey);
-      if (!backend) return fallback;
+      // A local rerank pass (thousands of prompt tokens plus decode on the
+      // same GPU) does not fit its 6 s budget; keep the RRF order instead.
+      if (!backend || backend === 'local') return fallback;
       const model = resolveModel(backend, 'fast');
       if (!model) return fallback;
       // 후보 번호 목록: slug/section + 앞 ~200자
@@ -1868,9 +2111,14 @@ def _run_topic_index(topic=None, cross=None):
     // Web visitors give us ONE key. We sniff the prefix to pick the
     // backend, then map the selected tier (fast / smart) to that
     // provider's equivalent model.
+    // deepActiveKey() returns the pseudo-key 'local' when the local Qwen
+    // toggle is on; it resolves only when the page is opened from loopback.
     function detectBackend(key) {
       if (!key) return '';
       const k = String(key).trim();
+      if (k.toLowerCase() === 'local') {
+        return (deepIsLoopback() && DEEP.localLLM) ? 'local' : '';
+      }
       if (k.startsWith('sk-ant-')) return 'anthropic';
       if (k.startsWith('sk-')) return 'openai';
       if (k.startsWith('AIza')) return 'google';
@@ -1880,10 +2128,19 @@ def _run_topic_index(topic=None, cross=None):
     const MODEL_MAP = {
       anthropic: { fast: 'claude-sonnet-5', smart: 'claude-opus-5', top: 'claude-opus-5' },
       openai:    { fast: 'gpt-4.1',          smart: 'gpt-5.5',           top: 'gpt-5.5' },
-      google:    { fast: 'gemini-3.1-flash-lite', smart: 'gemini-3.5-flash', top: 'gemini-3.5-flash' },
+      google:    { fast: 'gemini-4-neon', smart: 'gemini-4-neon', top: 'gemini-4-neon' },
     };
 
+    // Gemini counts thinking tokens against maxOutputTokens, so the visible
+    // budget rides on top of a fixed thinking allowance (mirrors
+    // lib.text_providers.GOOGLE_THINKING_ALLOWANCE).
+    const GOOGLE_THINKING_ALLOWANCE = 16384;
+    function googleGenConfig(maxTokens, extra) {
+      return Object.assign({ maxOutputTokens: maxTokens + GOOGLE_THINKING_ALLOWANCE }, extra || {});
+    }
+
     function resolveModel(backend, tier) {
+      if (backend === 'local') return DEEP.localLLM ? DEEP.localLLM.model : '';
       const m = MODEL_MAP[backend];
       if (!m) return '';
       if (tier === 'top') return m.top || m.smart;
@@ -1896,8 +2153,21 @@ def _run_topic_index(topic=None, cross=None):
     const MODEL_LABEL = {
       anthropic: { fast: 'Sonnet 5', smart: 'Opus 5', top: 'Opus 5' },
       openai:    { fast: 'GPT-4.1',   smart: 'GPT-5.5',    top: 'GPT-5.5' },
-      google:    { fast: 'Gemini 3.1 Flash-Lite', smart: 'Gemini 3.5 Flash', top: 'Gemini 3.5 Flash' },
+      google:    { fast: 'Gemini 4 Neon', smart: 'Gemini 4 Neon', top: 'Gemini 4 Neon' },
+      local:     { fast: 'local model', smart: 'local model', top: 'local model' },
     };
+
+    // 'local model' checkbox (loopback only, absent from the deployed page).
+    // Only while it is ticked do answer/planning calls go to oMLX; otherwise
+    // the reader's cloud key answers as usual.
+    function deepUsesLocal() {
+      const el = document.getElementById('deep-local');
+      return !!(el && el.checked) && deepIsLoopback() && !!DEEP.localLLM;
+    }
+    function deepActiveKey() {
+      if (deepUsesLocal()) return 'local';
+      return _LLM_KEY || _ANTHROPIC_KEY || _OPENAI_KEY || (window._GEMINI_KEY || '');
+    }
 
     function updateDeepModelLabels() {
       // Refresh the Fast/Smart dropdown labels based on whatever key is
@@ -1905,9 +2175,7 @@ def _run_topic_index(topic=None, cross=None):
       // so the user sees concrete model names like "Fast (cost: Sonnet 5)".
       const sel = document.getElementById('deep-model');
       if (!sel) return;
-      const key = _LLM_KEY || _ANTHROPIC_KEY || _OPENAI_KEY ||
-        (window._GEMINI_KEY || '');
-      const backend = detectBackend(key);
+      const backend = detectBackend(deepActiveKey());
       const labels = MODEL_LABEL[backend];
       const fastOpt = sel.querySelector('option[value="fast"]');
       const smartOpt = sel.querySelector('option[value="smart"]');
@@ -2064,7 +2332,7 @@ def _run_topic_index(topic=None, cross=None):
       const body = {
         systemInstruction: { parts: [{ text: prompt.system }] },
         contents: [{ role: 'user', parts: [{ text: prompt.user }] }],
-        generationConfig: { maxOutputTokens: spec.max_tokens, temperature: 0.7 },
+        generationConfig: googleGenConfig(spec.max_tokens, { temperature: 0.7 }),
       };
       if (deepWebSearchOn()) {
         // Gemini 는 Google Search grounding 툴로 동일 기능 제공.
@@ -2131,8 +2399,147 @@ def _run_topic_index(topic=None, cross=None):
       if (buffer.trim()) parseBlock(buffer);
     }
 
+    // ── Local Qwen via oMLX (offline) ──────────────────────────────────────
+    // serve_local proxies /api/local-llm to oMLX on loopback and attaches the
+    // oMLX key server-side, so the page never holds it; thinking is disabled
+    // there. GET reports the model and its context window. oMLX rejects a
+    // prompt longer than the window, so each local prompt is fitted first:
+    // trailing evidence blocks are dropped, never the task or the question.
+    // No web search tool exists offline.
+    const LOCAL_LLM_URL = '/api/local-llm';
+    const LOCAL_CHARS_PER_TOKEN = 2.0;  // conservative; review chunks measure ~2.5
+    const LOCAL_MARGIN_TOKENS = 512;
+
+    // One probe per page; runDeepResearch waits for it so an early Enter
+    // does not fall through to the API-key prompt while it is in flight.
+    function deepLoadLocalLLM() {
+      if (!DEEP.localLLMReady) {
+        DEEP.localLLMPending = true;
+        DEEP.localLLMReady = (async function() {
+          if (!deepIsLoopback()) return null;
+          try {
+            const r = await fetch(LOCAL_LLM_URL);
+            if (!r.ok) return null;
+            const info = await r.json();
+            if (info && typeof info.model === 'string' && info.model
+                && Number.isInteger(info.context_window) && info.context_window > 0) {
+              DEEP.localLLM = info;
+              return info;
+            }
+          } catch (e) { /* serve_local or oMLX not running: no local option */ }
+          return null;
+        })().finally(function() { DEEP.localLLMPending = false; });
+      }
+      return DEEP.localLLMReady;
+    }
+
+    // Output tokens for one local call: never more than half the window.
+    function localOutputTokens(maxTokens) {
+      return Math.max(256, Math.min(maxTokens || 2048, Math.floor(DEEP.localLLM.context_window / 2)));
+    }
+
+    // User-prompt characters that fit beside the system prompt and the output.
+    function localUserBudgetChars(system, outTokens, charsPerToken) {
+      const tokens = DEEP.localLLM.context_window - outTokens - LOCAL_MARGIN_TOKENS;
+      return Math.floor(tokens * charsPerToken) - String(system || '').length;
+    }
+
+    // Evidence prompts read '<intro>[1]…\\n\\n---\\n\\n[2]…\\n\\n---\\n<task/question>'.
+    // Whole evidence blocks are dropped from the end until the prompt fits;
+    // [ref:N] numbers live inside each block, so citations stay aligned.
+    // Returns null when the prompt cannot fit.
+    function fitLocalUser(user, budget) {
+      if (user.length <= budget) return user;
+      const SEP = '\\n\\n---\\n\\n';
+      const tailAt = user.lastIndexOf('\\n\\n---\\n');
+      if (tailAt <= 0) return null;
+      const tail = user.slice(tailAt);
+      const blocks = user.slice(0, tailAt).split(SEP);
+      while (blocks.length > 1 && blocks.join(SEP).length + tail.length > budget) blocks.pop();
+      const fitted = blocks.join(SEP) + tail;
+      return fitted.length <= budget ? fitted : null;
+    }
+
+    async function localChat(system, user, maxTokens, stream) {
+      if (!DEEP.localLLM) throw new Error('local model(oMLX)을 찾지 못했습니다 — oMLX 서버와 serve_local 을 확인하세요.');
+      const out = localOutputTokens(maxTokens);
+      let charsPerToken = LOCAL_CHARS_PER_TOKEN;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const fitted = fitLocalUser(user, localUserBudgetChars(system, out, charsPerToken));
+        if (fitted === null) {
+          throw new Error('local-context-exceeded: 근거가 로컬 모델 컨텍스트(' + DEEP.localLLM.context_window + ' 토큰)에 들어가지 않습니다.');
+        }
+        if (fitted.length < user.length) console.warn('[local] evidence trimmed to fit the context window:', fitted.length, '/', user.length, 'chars');
+        let resp;
+        try {
+          resp = await deepFetch(LOCAL_LLM_URL, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ system: system, user: fitted, max_tokens: out, stream: stream }),
+          });
+        } catch (e) {
+          if (deepIsAbort(e)) throw e;
+          throw new Error('local model 서버(serve_local → oMLX)에 연결할 수 없습니다.');
+        }
+        // The estimate was too optimistic: oMLX reports the real token count,
+        // so derive the actual characters-per-token and refit once.
+        if (resp.status === 400 && attempt === 0) {
+          const body = await resp.text();
+          const m = body.match(/(\\d+) tokens > \\d+/);
+          if (!m) throw new Error('Local 400: ' + body.slice(0, 300));
+          charsPerToken = (system.length + fitted.length) / parseInt(m[1]) * 0.95;
+          continue;
+        }
+        return resp;
+      }
+      throw new Error('local-context-exceeded');
+    }
+
+    async function callLocal(prompt, spec, onDelta) {
+      deepSetStatus('\u270D\uFE0F local model 이 근거를 읽는 중...');
+      const resp = await localChat(prompt.system, prompt.user, spec.max_tokens, true);
+      if (!resp.ok) {
+        const err = await resp.text();
+        throw new Error('Local ' + resp.status + ': ' + err.slice(0, 300));
+      }
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let writing = false;
+      const parseBlock = (block) => {
+        for (const line of block.split('\\n')) {
+          if (!line.startsWith('data:')) continue;
+          const payload = line.slice(5).trim();
+          if (!payload || payload === '[DONE]') continue;
+          let ev;
+          try { ev = JSON.parse(payload); } catch { continue; }
+          if (ev.error) throw new Error('Local stream error: ' + (ev.error.message || JSON.stringify(ev.error)));
+          const ch = ev.choices && ev.choices[0];
+          if (!ch) continue;
+          const txt = ch.delta && ch.delta.content;
+          if (txt) {
+            if (!writing) { writing = true; deepSetStatus('\u270D\uFE0F 답변 작성 중...'); }
+            onDelta(txt);
+          }
+          if (ch.finish_reason === 'length') throw new Error('Local: response truncated (max_tokens).');
+        }
+      };
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let idx;
+        while ((idx = buffer.indexOf('\\n\\n')) !== -1) {
+          const block = buffer.slice(0, idx);
+          buffer = buffer.slice(idx + 2);
+          parseBlock(block);
+        }
+      }
+      if (buffer.trim()) parseBlock(buffer);
+    }
+
     async function callLLM(query, selected, lang, tier, length, fullTexts, deeper) {
-      const apiKey = _LLM_KEY || _ANTHROPIC_KEY;
+      const apiKey = deepUsesLocal() ? 'local' : (_LLM_KEY || _ANTHROPIC_KEY);
       if (!apiKey) throw new Error('API key missing — Deep Research \uD328\uB110\uC5D0\uC11C \uD0A4\uB97C \uC785\uB825\uD558\uC138\uC694 (Anthropic / OpenAI / Google \uC911 \uD558\uB098).');
       const backend = detectBackend(apiKey);
       if (!backend) throw new Error('\uC54C \uC218 \uC5C6\uB294 API key \uD615\uC2DD\uC785\uB2C8\uB2E4 (Anthropic\uC740 sk-ant-, OpenAI\uB294 sk-, Google\uC740 AIza \uB85C \uC2DC\uC791).');
@@ -2153,6 +2560,7 @@ def _run_topic_index(topic=None, cross=None):
       if (backend === 'anthropic') return callAnthropic(apiKey, model, p, spec, onDelta);
       if (backend === 'openai')    return callOpenAI(apiKey, model, p, spec, onDelta);
       if (backend === 'google')    return callGoogle(apiKey, model, p, spec, onDelta);
+      if (backend === 'local')     return callLocal(p, spec, onDelta);
       throw new Error('Unsupported backend: ' + backend);
     }
 
@@ -2629,7 +3037,7 @@ def _run_topic_index(topic=None, cross=None):
       }
       if (backend === 'google') {
         const url = 'https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(model) + ':generateContent?key=' + encodeURIComponent(apiKey);
-        const gbody = { systemInstruction: { parts: [{ text: useWeb ? (sys + WEB_SEARCH_ADDENDUM) : sys }] }, contents: [{ role: 'user', parts: [{ text: user }] }], generationConfig: { maxOutputTokens: mt } };
+        const gbody = { systemInstruction: { parts: [{ text: useWeb ? (sys + WEB_SEARCH_ADDENDUM) : sys }] }, contents: [{ role: 'user', parts: [{ text: user }] }], generationConfig: googleGenConfig(mt) };
         if (useWeb) gbody.tools = [{ google_search: {} }];
         const resp = await deepFetch(url, {
           method: 'POST', headers: { 'content-type': 'application/json' },
@@ -2642,7 +3050,19 @@ def _run_topic_index(topic=None, cross=None):
         let t = ''; if (parts) for (const p of parts) if (p.text) t += p.text;
         return t;
       }
+      if (backend === 'local') {
+        const resp = await localChat(sys, user, mt, false);
+        if (!resp.ok) { const eb = await resp.text().catch(function(){ return ''; }); throw new Error('Local complete ' + resp.status + ': ' + eb.slice(0, 300)); }
+        const data = await resp.json();
+        return (data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content) || '';
+      }
       throw new Error('Unsupported backend: ' + backend);
+    }
+
+    // Planner budgets were sized for cloud latency. A local planner shares
+    // one GPU with queued requests and decodes at ~25 tok/s, so it gets minutes.
+    function planTimeoutMs(backend, cloudMs) {
+      return backend === 'local' ? 600000 : cloudMs;
     }
 
     // Fallback report outline: compare neighbours without inventing relations.
@@ -2684,7 +3104,7 @@ def _run_topic_index(topic=None, cross=None):
       try {
         text = await Promise.race([
           llmComplete(backend, apiKey, model, sys, user, 1500),
-          new Promise(function(_, rej) { setTimeout(function() { rej(new Error('plan-timeout')); }, 20000); }),
+          new Promise(function(_, rej) { setTimeout(function() { rej(new Error('plan-timeout')); }, planTimeoutMs(backend, 20000)); }),
         ]);
       } catch (e) { return fallback; }
       let arr = null;
@@ -2711,6 +3131,16 @@ def _run_topic_index(topic=None, cross=None):
     // Per-section writer agent. Writes ONE section body from the shared
     // numbered evidence, citing [ref:N]. Returns markdown (no heading).
     async function writeSection(query, all, lang, backend, apiKey, model, sec, fullTexts) {
+      const SECTION_MAX_TOKENS = 9000;
+      // Local context window: original-text windows share 40% of the prompt
+      // so the review excerpts of the section's papers still fit.
+      if (backend === 'local' && fullTexts) {
+        const slugs = Object.keys(fullTexts);
+        const cap = Math.floor(0.4 * localUserBudgetChars('', localOutputTokens(SECTION_MAX_TOKENS), LOCAL_CHARS_PER_TOKEN) / Math.max(1, slugs.length));
+        const capped = {};
+        slugs.forEach(function(slug) { capped[slug] = String(fullTexts[slug]).slice(0, Math.max(0, cap)); });
+        fullTexts = capped;
+      }
       const refSet = (sec.refs && sec.refs.length) ? new Set(sec.refs) : null;
       const evidence = buildEvidenceText(all, refSet, fullTexts);
       const sys = (lang === 'ko')
@@ -2722,7 +3152,7 @@ def _run_topic_index(topic=None, cross=None):
       const user = evidence + '\\n\\n---\\n'
         + (lang === 'ko' ? '작성할 단락: ' : 'Section to write: ') + sec.title + (sec.focus ? (' — ' + sec.focus) : '') + lenDir + '\\n'
         + (lang === 'ko' ? '원 질문: ' : 'Question: ') + query;
-      return await llmComplete(backend, apiKey, model, sys, user, 9000, true);
+      return await llmComplete(backend, apiKey, model, sys, user, SECTION_MAX_TOKENS, true);
     }
 
     // Orchestrator: assemble section drafts into one coherent report and
@@ -2749,6 +3179,7 @@ def _run_topic_index(topic=None, cross=None):
       if (backend === 'anthropic') return callAnthropic(apiKey, model, prompt, spec, onDelta);
       if (backend === 'openai') return callOpenAI(apiKey, model, prompt, spec, onDelta);
       if (backend === 'google') return callGoogle(apiKey, model, prompt, spec, onDelta);
+      if (backend === 'local') return callLocal(prompt, spec, onDelta);
       throw new Error('Unsupported backend: ' + backend);
     }
 
@@ -2809,7 +3240,7 @@ def _run_topic_index(topic=None, cross=None):
       try {
         text = await Promise.race([
           llmComplete(backend, apiKey, model, pp.system, pp.user, 800),
-          new Promise(function(_, rej) { setTimeout(function() { rej(new Error('plan-timeout')); }, 15000); }),
+          new Promise(function(_, rej) { setTimeout(function() { rej(new Error('plan-timeout')); }, planTimeoutMs(backend, 15000)); }),
         ]);
       } catch (e) { return fallback; }
       let arr = null;
@@ -2889,7 +3320,7 @@ def _run_topic_index(topic=None, cross=None):
       const lang = detectLang(query);
       DEEP._ftCache = {}; DEEP._ftInflight = {};  // per-run windowed text.md cache (로컬 전용)
       const _ftTerms = _ftQueryTerms(query);
-      const apiKey = _LLM_KEY || _ANTHROPIC_KEY || _OPENAI_KEY || (window._GEMINI_KEY || '');
+      const apiKey = deepActiveKey();
       const backend = detectBackend(apiKey);
       if (!backend) {
         throw new Error('알 수 없는 API key 형식입니다 (Anthropic sk-ant- / OpenAI sk- / Google AIza).');
@@ -2992,6 +3423,11 @@ def _run_topic_index(topic=None, cross=None):
           });
       }));
       deepThrowIfAborted(run);
+      // Nothing to assemble: without this the assembler would write a report
+      // from empty drafts, or the run would end as '완료' with no answer.
+      if (!drafts.some(function(d) { return d.text; })) {
+        throw new Error('모든 단락 작성이 실패했습니다 (' + topLabel + '). 모델 서버 상태를 확인한 뒤 다시 시도하세요.');
+      }
       // 6) Orchestrator assembles + streams the final report into #deep-answer.
       deepSetStatus('\U0001F9F5 최종 리포트 취합 중 (' + topLabel + ')...');
       // The assembler can throw (e.g. a provider rejects the large max_tokens,
@@ -3037,6 +3473,14 @@ def _run_topic_index(topic=None, cross=None):
       // Enter remains active while streaming; all entry points share one lock.
       // Otherwise independent streams append into the same answer/ref state.
       if (!query || DEEP.running) return;
+      if (DEEP.localLLMPending) {
+        if (DEEP.awaitingLocalLLM) return;
+        DEEP.awaitingLocalLLM = true;
+        deepShowPanel();
+        deepSetStatus('⏳ local model 연결 확인 중...');
+        try { await DEEP.localLLMReady; } finally { DEEP.awaitingLocalLLM = false; }
+        if (DEEP.running) return;
+      }
       DEEP.currentQuery = query;
       deepShowPanel();
       // Visible heartbeat — proves the function was actually called.
@@ -3045,7 +3489,7 @@ def _run_topic_index(topic=None, cross=None):
       deepSetStatus('⏳ Deep Research 시작...');
       // 답변 생성/재정렬용 BYOK 키는 검색 방식과 독립이다. Sparse 는 BM25
       // 로만 검색하고, dense/hybrid 만 같은 출처 /api/embed 프록시를 쓴다.
-      if (!_LLM_KEY) {
+      if (!_LLM_KEY && !deepUsesLocal()) {
         const lk = prompt('답변 생성용 API Key를 입력하세요 (Anthropic sk-ant-… / OpenAI sk-… / Google AIza… 중 하나):');
         if (!lk) { deepSetStatus('API Key가 필요합니다.', true); return; }
         const _b = detectBackend(lk);
@@ -3190,9 +3634,18 @@ def _run_topic_index(topic=None, cross=None):
         const FT_PER_CAP = 30000;         // 편당 상한(기존 값)
         const FT_PER_MIN = 6000;          // 편당 하한(너무 잘리면 근거 가치 하락)
         const ftSlugs = dedupedSelected.map(function(s) { return s.slug; });
-        const ftPerCap = Math.max(FT_PER_MIN,
-          Math.min(FT_PER_CAP, Math.floor(FT_TOTAL_BUDGET / Math.max(1, ftSlugs.length))));
-        await Promise.all(ftSlugs.map(async function(slug) {
+        // Local Qwen has a bounded context window: the excerpts get half of
+        // what fits beside the requested output, split across the papers.
+        let ftTotal = FT_TOTAL_BUDGET, ftMin = FT_PER_MIN;
+        if (deepUsesLocal()) {
+          const lspec = LENGTH_SPEC[document.getElementById('deep-length').value || 'short'] || LENGTH_SPEC.short;
+          ftTotal = Math.max(0, Math.min(FT_TOTAL_BUDGET,
+            Math.floor(localUserBudgetChars('', localOutputTokens(lspec.max_tokens), LOCAL_CHARS_PER_TOKEN) / 2)));
+          ftMin = 0;
+        }
+        const ftPerCap = Math.max(ftMin,
+          Math.min(FT_PER_CAP, Math.floor(ftTotal / Math.max(1, ftSlugs.length))));
+        if (ftPerCap > 0) await Promise.all(ftSlugs.map(async function(slug) {
           try {
             const r = await fetch('../papers/' + slug + '/text.md');
             if (!r.ok) return;
@@ -3621,8 +4074,7 @@ def _run_topic_index(topic=None, cross=None):
           const note = document.getElementById('deep-deeper-note');
           if (note) {
             if (on) {
-              const key = _LLM_KEY || _ANTHROPIC_KEY || _OPENAI_KEY || (window._GEMINI_KEY || '');
-              const lbl = (MODEL_LABEL[detectBackend(key)] || {}).top || '최상위 모델';
+              const lbl = (MODEL_LABEL[detectBackend(deepActiveKey())] || {}).top || '최상위 모델';
               note.textContent = '→ Long · ' + lbl + ' · 단락별 에이전트';
             } else { note.textContent = ''; }
           }
@@ -3630,6 +4082,23 @@ def _run_topic_index(topic=None, cross=None):
         deeperCb.addEventListener('change', applyDeeper);
         applyDeeper();
       }
+      // 'local model' checkbox: shown on loopback once serve_local reaches oMLX.
+      // Starts unchecked on every load and is never persisted.
+      const localCb = document.getElementById('deep-local');
+      const localLbl = document.getElementById('deep-local-lbl');
+      if (localCb && localLbl) deepLoadLocalLLM().then(function(info) {
+        if (!info) return;
+        localLbl.style.display = '';
+        localLbl.title += ' (' + info.model + ', 컨텍스트 ' + info.context_window.toLocaleString() + ' 토큰)';
+        const applyLocal = function() {
+          const web = document.getElementById('deep-websearch');
+          if (web) { if (localCb.checked) web.checked = false; web.disabled = localCb.checked; }
+          updateDeepModelLabels();
+          if (deeperCb) deeperCb.dispatchEvent(new Event('change'));
+        };
+        localCb.addEventListener('change', applyLocal);
+        applyLocal();
+      });
     });"""
 
     # Browser credentials are always reader-owned. Do not read operator
@@ -3643,7 +4112,8 @@ def _run_topic_index(topic=None, cross=None):
     # dense/hybrid query embeddings use the same-origin proxy.
     JS = ("let _ANTHROPIC_KEY = '' || localStorage.getItem('_ANTHROPIC_KEY') || '';\n"
           "let _OPENAI_KEY = '' || localStorage.getItem('_OPENAI_KEY') || '';\n"
-          "let _LLM_KEY = localStorage.getItem('_LLM_KEY') || _ANTHROPIC_KEY || '';\n" + ("window._PC_CROSS = " + ("true" if cross else "false") + ";\n") + JS)
+          "let _LLM_KEY = localStorage.getItem('_LLM_KEY') || _ANTHROPIC_KEY || '';\n" + ("window._PC_CROSS = " + ("true" if cross else "false") + ";\n")
+          + JS)
 
 
     def render_insights_section():
@@ -3745,6 +4215,12 @@ def _run_topic_index(topic=None, cross=None):
 
 
     # Build topic groups
+    subtheme_specs = (interaction_map.load_subtheme_specs(TOPIC_DIR)
+                      if interaction_map.uses_map(TOPIC_DIR) else None)
+    primary_counts = defaultdict(int)
+    if subtheme_specs is not None:
+        for paper in topic_papers:
+            primary_counts[slug_to_cat.get(paper["slug"], "Other")] += 1
     topic_groups_parts = []
     global_num = 1
     for cat_idx, cat_name in enumerate(cat_order):
@@ -3755,14 +4231,25 @@ def _run_topic_index(topic=None, cross=None):
         cat_slug = category_slug(cat_name)
         narr_html = render_category_narrative(cat_name)
 
-        # Category timeline image (in topic dir)
-        cat_tl_file = f"category_timeline_{cat_slug}.png"
-        cat_tl_exists = os.path.exists(os.path.join(TOPIC_DIR, cat_tl_file))
+        # Category figure (in topic dir): the sub-theme interaction map on a
+        # map topic (a single venue has no time axis), otherwise the timeline.
         cat_tl_html = ""
-        if cat_tl_exists:
+        if subtheme_specs is not None:
+            sub_spec = subtheme_specs.get(cat_name)
+            sub_file = interaction_map.subtheme_image(cat_name)
+            if sub_spec and os.path.exists(os.path.join(TOPIC_DIR, sub_file)):
+                shown = sum(c["papers"] for c in sub_spec["categories"])
+                cat_tl_html = (
+                    f'\n<div class="category-timeline">'
+                    f'<img data-src="{sub_file}" alt="{esc(cat_name)} Sub-theme Interaction Map" class="lazy">'
+                    f'<p>대표 분류 기준 {primary_counts[cat_name]:,}편 중 {shown:,}편이 속한 '
+                    f'하위 주제 {len(sub_spec["categories"])}개를 표시했습니다. 선이 없다고 해서 관련 연구가 없다는 뜻은 아닙니다.</p>'
+                    f'</div>\n{interaction_map.interaction_list_html(sub_spec)}'
+                )
+        elif os.path.exists(os.path.join(TOPIC_DIR, f"category_timeline_{cat_slug}.png")):
             cat_tl_html = (
                 f'\n<div class="category-timeline">'
-                f'<img data-src="{cat_tl_file}" alt="{esc(cat_name)} Timeline" class="lazy">'
+                f'<img data-src="category_timeline_{cat_slug}.png" alt="{esc(cat_name)} Timeline" class="lazy">'
                 f'</div>'
             )
 
@@ -3851,18 +4338,34 @@ def _run_topic_index(topic=None, cross=None):
     dates = [d for d in dates if d]
     date_range = f"{min(dates)} ~ {max(dates)}" if dates else ""
 
-    # Research timeline
-    has_research_tl = os.path.exists(os.path.join(TOPIC_DIR, "research_timeline.png"))
+    # Main figure: research timeline, or for single-venue topics the category
+    # interaction map (generate_timelines --interaction-map) with its arrow list.
+    interaction_spec = None
+    if os.path.exists(os.path.join(TOPIC_DIR, interaction_map.IMAGE_FILE)):
+        with open(os.path.join(TOPIC_DIR, interaction_map.SPEC_FILE), encoding="utf-8") as f:
+            interaction_spec = json.load(f)
+    if interaction_spec:
+        main_fig, main_fig_title = interaction_map.IMAGE_FILE, "Category Interaction Map"
+    else:
+        main_fig, main_fig_title = "research_timeline.png", "Research Timeline"
     research_tl_html = ""
-    if has_research_tl:
+    if os.path.exists(os.path.join(TOPIC_DIR, main_fig)):
         research_tl_html = (
             '<div class="timeline-section">\n'
-            '  <h2>Research Timeline</h2>\n'
+            f'  <h2>{main_fig_title}</h2>\n'
             '  <div style="text-align:center;margin:1rem 0">'
-            '<img src="research_timeline.png" alt="Research Timeline"'
+            f'<img src="{main_fig}" alt="{main_fig_title}"'
             ' style="max-width:100%;border-radius:8px;box-shadow:0 2px 8px rgba(0,0,0,0.1)">'
             '</div>\n'
         )
+        if interaction_spec:
+            research_tl_html += (
+                f'<p>대표 분류 기준 {sum(c["papers"] for c in interaction_spec["categories"]):,}편을 묶고, '
+                f'주제 간 연결 {len(interaction_spec["edges"])}개를 골라 표시했습니다. '
+                '선 옆의 숫자는 논문 간 링크 수이고, 굵기는 두 주제의 규모를 보정한 연결 강도입니다. '
+                '화살표는 분류된 관계의 방향이지 인용이나 인과관계의 증거는 아닙니다.</p>\n'
+            )
+            research_tl_html += f'  {interaction_map.interaction_list_html(interaction_spec)}\n'
         if exec_html:
             research_tl_html += f'  <div class="timeline-summary">\n    {exec_html}\n  </div>\n'
         if os.path.exists(os.path.join(TOPIC_DIR, "network.html")):
@@ -3893,8 +4396,8 @@ def _run_topic_index(topic=None, cross=None):
         '<meta property="og:site_name" content="Paper Curation">\n'
         f'<meta property="og:title" content="{esc(theme["title"])} — Paper Curation">\n'
         '<meta property="og:description" content="AI 논문 큐레이션 — 구조화 리뷰 · 연결 그래프 · 타임라인 · Deep Research">\n'
-        f'<meta property="og:url" content="https://paper-curation.jehyunlee.dev/{topic}/">\n'
-        f'<meta property="og:image" content="https://paper-curation.jehyunlee.dev/{topic}/research_timeline.png">\n'
+        f'<meta property="og:url" content="https://paper-curation.jehyunlee.dev/{TOPIC}/">\n'
+        f'<meta property="og:image" content="https://paper-curation.jehyunlee.dev/{TOPIC}/{main_fig}">\n'
         '<meta name="twitter:card" content="summary_large_image">\n'
         # Atom 피드 autodiscovery — RSS 리더가 feed.xml 을 자동 인식 (build_rss.py 생성)
         f'<link rel="alternate" type="application/atom+xml" title="{esc(theme["title"])} — Paper Curation" href="feed.xml">\n'
@@ -3940,7 +4443,7 @@ def _run_topic_index(topic=None, cross=None):
         '          <option value="medium">Medium (2x)</option>\n'
         '          <option value="long">Long (5x)</option>\n'
         '        </select>\n'
-        '        <select id="deep-model" class="deep-model" title="모델 등급. 키에 따라 Anthropic Sonnet/Opus, OpenAI GPT-4.1/GPT-5.5, Google Gemini 3.1 Flash-Lite/3.5 Flash 로 자동 매핑">\n'
+        '        <select id="deep-model" class="deep-model" title="모델 등급. 키에 따라 Anthropic Sonnet/Opus, OpenAI GPT-4.1/GPT-5.5, Google Gemini 4 Neon 으로 자동 매핑">\n'
         '          <option value="fast">Fast (cheap)</option>\n'
         '          <option value="smart">Smart (best)</option>\n'
         '        </select>\n'
@@ -3950,7 +4453,8 @@ def _run_topic_index(topic=None, cross=None):
         '        <label class="deep-deeper-lbl" title="체크 시: 핵심 논문의 임베딩 유사 연구를 추가 검색하고, 단락별 에이전트가 발췌 근거로 작성한 뒤 오케스트레이터가 취합합니다. 유사도가 논문 간 관계를 검증하지는 않습니다. 분량 Long·최상위 모델이 자동 적용 (LLM 호출·시간·비용 증가).">\n'
         '          <input type="checkbox" id="deep-deeper"> Deeper\n'
         '        </label>\n'
-        '        <span class="deep-deeper-note" id="deep-deeper-note"></span>\n'
+        + _local_model_toggle_html()
+        + '        <span class="deep-deeper-note" id="deep-deeper-note"></span>\n'
         '        <button class="deep-btn deep-stop-btn" id="deep-stop" style="display:none" title="생성 중인 답변을 즉시 중단">&#x23F9;&#xFE0F; 중단</button>\n'
         '        <button class="deep-btn" id="deep-rerun" disabled title="현재 질의를 선택한 모델·분량으로 다시 실행">&#x21BB; 재시작</button>\n'
         '        <div class="deep-actions">\n'
@@ -4010,153 +4514,15 @@ def _run_topic_index(topic=None, cross=None):
     out_path = os.path.join(TOPIC_DIR, "index.html")
     with open(out_path, "w", encoding="utf-8") as f:
         f.write(HTML)
+    if not cross and TOPIC == "ai4s-neurips2026":
+        _update_neurips_home_stats(Path(DOCS_DIR) / "index.html", unique_papers, num_cats)
     print(f"Written: {out_path} ({len(HTML):,} chars)")
 
 
-    # Operator convenience: write docs/_zotero_keys.json (slug -> Zotero
-    # itemKey). The Deep Research References list checks this on page load
-    # and, if present, adds a one-click 'Open PDF' button next to each
-    # reference. The button uses 'zotero://open-pdf/library/items/<KEY>'
-    # which the Zotero desktop app handles directly. Git-ignored, so the
-    # Cloudflare deployment never sees it.
     try:
-        import urllib.request as _urllib_request
-        import time as _time
-        # The map is shared across all topics + git-ignored (localhost only).
-        # Re-paginating the whole Zotero library on every topic build only risks
-        # an API hang for no benefit, so reuse a recent (<24h) file. Force a
-        # refresh by deleting docs/_zotero_keys.json; skip entirely with
-        # SKIP_ZOTERO_KEYS=1.
-        _zk_existing = Path(DOCS_DIR) / "_zotero_keys.json"
-        _zm_existing = Path(DOCS_DIR) / "_zotero_meta.json"
-        _zk_fresh = (_zk_existing.exists() and _zm_existing.exists()
-                     and (_time.time() - _zk_existing.stat().st_mtime) < 86400)
-        _skip_zotero = bool(os.environ.get("SKIP_ZOTERO_KEYS"))
-        _api_key = "" if _skip_zotero or _zk_fresh else get_zotero_api_key()
-        _user_id = get_zotero_user_id() if _api_key else ""
-        if _skip_zotero:
-            print("Zotero keys: skipped (SKIP_ZOTERO_KEYS)")
-        elif _zk_fresh:
-            print(f"Zotero keys: reusing existing {_zk_existing} (fresh; skip re-fetch)")
-        elif _api_key and _user_id:
-            _items = []
-            _start = 0
-            _limit = 100
-            while True:
-                _url = f"https://api.zotero.org/users/{_user_id}/items/top?format=json&limit={_limit}&start={_start}"
-                _req = _urllib_request.Request(_url, headers={
-                    "Zotero-API-Key": _api_key,
-                    "User-Agent": "Mozilla/5.0",
-                })
-                with _urllib_request.urlopen(_req, timeout=30) as _resp:
-                    _batch = json.load(_resp)
-                if not _batch:
-                    break
-                _items.extend(_batch)
-                if len(_batch) < _limit:
-                    break
-                _start += _limit
-
-            def _norm_title(t):
-                return re.sub(r"\s+", " ", t.lower().strip()) if t else ""
-
-            def _norm_arxiv(s):
-                m = re.search(r"(\d{4}\.\d{4,5})", s or "")
-                return m.group(1) if m else ""
-
-            # Index Zotero items by title AND DOI AND arXiv-id. The 'Open PDF'
-            # button must reflect "this paper has a PDF", not "its title happens
-            # to match" — exact-title matching silently dropped papers whose
-            # stored title differs (truncation, punctuation, version suffix) even
-            # when a PDF exists. DOI/arXiv give a robust ID-first fallback.
-            _title_to_key, _doi_to_key, _arxiv_to_key = {}, {}, {}
-            _zmeta = {}  # normalized-title -> {url, doi} for build_search_index
-            for _it in _items:
-                _d2 = _it.get("data", {})
-                _zt = re.sub(r"[^a-z0-9]", "", (_d2.get("title", "") or "").lower())
-                if _zt:
-                    _zmeta.setdefault(_zt, {"url": (_d2.get("url") or "").strip(),
-                                            "doi": (_d2.get("DOI") or "").strip()})
-                _k = _it.get("key", "")
-                if not _k:
-                    continue
-                if _d2.get("title"):
-                    _title_to_key.setdefault(_norm_title(_d2["title"]), _k)
-                _doi = (_d2.get("DOI", "") or "").lower().strip()
-                if _doi:
-                    _doi_to_key.setdefault(_doi, _k)
-                _ax = _norm_arxiv((_d2.get("url", "") or "") + " "
-                                  + (_d2.get("extra", "") or "") + " "
-                                  + (_d2.get("archiveID", "") or ""))
-                if _ax:
-                    _arxiv_to_key.setdefault(_ax, _k)
-
-            # Fetch attachment items so we can map parent -> PDF attachment
-            # key. zotero://open-pdf requires the *attachment* key, not the
-            # parent item key, to open the PDF directly.
-            print("  Fetching Zotero attachments for PDF key mapping...")
-            _attach_items = []
-            _start = 0
-            while True:
-                _url = f"https://api.zotero.org/users/{_user_id}/items?itemType=attachment&format=json&limit={_limit}&start={_start}"
-                _req = _urllib_request.Request(_url, headers={
-                    "Zotero-API-Key": _api_key,
-                    "User-Agent": "Mozilla/5.0",
-                })
-                with _urllib_request.urlopen(_req, timeout=30) as _resp:
-                    _batch = json.load(_resp)
-                if not _batch:
-                    break
-                _attach_items.extend(_batch)
-                if len(_batch) < _limit:
-                    break
-                _start += _limit
-
-            # Build parent_key -> first PDF attachment_key map
-            _parent_to_pdf = {}
-            for _att in _attach_items:
-                _d = _att.get("data", {})
-                _parent = _d.get("parentItem", "")
-                _ct = _d.get("contentType", "") or ""
-                _att_key = _att.get("key", "")
-                if _parent and _att_key and "pdf" in _ct.lower() and _parent not in _parent_to_pdf:
-                    _parent_to_pdf[_parent] = _att_key
-            print(f"  {len(_parent_to_pdf)} PDF attachments found")
-
-            _slug_to_key = {}
-            _papers_index = Path(_PAPERS_DIR) / "_papers_index.json"
-            if _papers_index.exists():
-                with open(_papers_index, "r", encoding="utf-8") as _pf:
-                    for _p in json.load(_pf):
-                        _s = _p.get("slug", "")
-                        if not _s:
-                            continue
-                        # Resolve the Zotero parent item: title first (preserves
-                        # all existing matches), then DOI, then arXiv-id — so a
-                        # title mismatch no longer hides a paper that has a PDF.
-                        _parent_key = _title_to_key.get(_norm_title(_p.get("title", "")))
-                        if not _parent_key:
-                            _doi = (_p.get("doi", "") or "").lower().strip()
-                            _parent_key = _doi_to_key.get(_doi) if _doi else None
-                        if not _parent_key:
-                            _ax = _norm_arxiv((_p.get("arxiv_id", "") or "") + " "
-                                              + (_p.get("url", "") or "") + " " + _s)
-                            _parent_key = _arxiv_to_key.get(_ax) if _ax else None
-                        if _parent_key:
-                            # Use PDF attachment key if available, fall back
-                            # to parent key (which at least selects the item)
-                            _slug_to_key[_s] = _parent_to_pdf.get(_parent_key, _parent_key)
-            if _slug_to_key:
-                _zk_path = Path(DOCS_DIR) / "_zotero_keys.json"
-                _zk_path.write_text(json.dumps(_slug_to_key), encoding="utf-8")
-                print(f"Zotero keys: {_zk_path} ({len(_slug_to_key)} matched, for localhost dev, git-ignored)")
-            # Title -> {url, doi} map so build_search_index can give non-DOI
-            # papers a real external URL (Zotero `url`). Local-only, git-ignored.
-            _zm_path = Path(DOCS_DIR) / "_zotero_meta.json"
-            _zm_path.write_text(json.dumps(_zmeta, ensure_ascii=False), encoding="utf-8")
-            print(f"Zotero meta: {_zm_path} ({len(_zmeta)} titles, url/doi enrichment, git-ignored)")
-    except Exception as _e:
-        print(f"Zotero keys skipped: {_e}")
+        _refresh_zotero_keys()
+    except Exception as exc:
+        print(f"Zotero cache refresh failed: {exc}", file=sys.stderr)
 
     # Verify no old-style paths
     old_paths = re.findall(r'(?:href|src)="(\d{3}_[^"]*)"', HTML)
@@ -4196,4 +4562,10 @@ def _run_topic_index(topic=None, cross=None):
 if __name__ == "__main__":
     from _env_guard import force_py312
     force_py312()
-    _run_topic_index()
+    if sys.argv[1:2] == ["--refresh-zotero-keys"]:
+        import argparse
+        parser = argparse.ArgumentParser(description="Refresh the local Zotero PDF cache")
+        parser.add_argument("--prior-keys", type=Path, help="Previous slug-to-PDF map to reverify")
+        _refresh_zotero_keys(force=True, prior_keys_path=parser.parse_args(sys.argv[2:]).prior_keys)
+    else:
+        _run_topic_index()

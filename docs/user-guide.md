@@ -59,7 +59,7 @@ PYTHONUTF8=1 python pipeline/setup.py
 
 ### 1-4. API 키 저장 — Zotero → Settings → Paper Curio → **API 키**
 
-1. **리뷰 제공자**에서 하나를 고릅니다: Anthropic · Sonnet 5(기본) / OpenAI · GPT-5 / Google · Gemini 3.1 Pro.
+1. **리뷰 제공자**에서 하나를 고릅니다: Anthropic · Sonnet 5.5(기본) / OpenAI · GPT-5 / Google · Gemini 4 Neon.
 2. 해당 제공자의 키 입력칸에 키를 붙여 넣고 **OS 키 저장소에 저장** 버튼을 누릅니다.
    - 값은 OS 키 저장소로 들어가고, Zotero 설정에는 `credential:<provider>` 참조만 남습니다.
    - 같은 버튼에 **빈 값**을 저장하면 그 키가 삭제됩니다.
@@ -125,7 +125,7 @@ python pipeline/refresh_paper_connections.py --slug SLUG --execute
 1. 근거로 쓸 논문(1편 이상, 비교는 2편 이상)을 선택한 상태에서 우클릭 메뉴 맨 아래 → **(adv.) run Paper Curation modules** → **논문 AI** 탭.
    (우클릭 **paper-curation Comparison**은 같은 화면의 *근거 기반 비교* 카드를 바로 엽니다.)
 2. 카드에서 **선택한 PDF 본문 사용**을 누르면 선택 논문의 본문이 `sources`에 채워집니다.
-3. 제공자를 고릅니다. 요약·질의는 로컬 **Ollama `qwen3.8:27b-mlx`** 도 선택할 수 있습니다(무료, 로컬). 비교와 리뷰는 클라우드 제공자만 지원합니다.
+3. 제공자를 고릅니다. 요약·질의는 **local** 제공자(oMLX `Qwen4-35B-A3B-oQ4e-mtp`)도 선택할 수 있습니다(무료, 로컬). 비교와 리뷰는 클라우드 제공자만 지원합니다.
 4. `question`(질의는 필수)과 필요하면 비용 상한·단가를 적습니다.
 5. **실행 계획 확인** → 계획 JSON에서 제공자·전송 대상·비용을 읽습니다 → **선택 작업 실행** → 확인 대화상자에서 OK.
 6. 결과는 **원문 인용이 붙은 주장 목록**입니다. 인용을 원문에서 찾을 수 없는 답변은 거부되며, 근거가 부족하면 `insufficient-data`로 끝납니다.
@@ -228,5 +228,5 @@ PYTHONUTF8=1 python pipeline/run_full.py --topic my_topic --mode curate --source
 - **다른 제공자로 자동 재시도하나?** 하지 않습니다. 실패는 상태로 보고되며, 재시도는 사용자가 명시적으로 합니다.
 - **키가 평문으로 남는 곳은?** 없습니다. 설정에는 `credential:<provider>` 참조만, 값은 OS 키 저장소. `credentials.py --operation read`는 플러그인 내부 파이프 전용이므로 터미널에서 실행하지 마세요.
 - **Windows에서 리뷰가 안 된다.** 로컬 리뷰·코퍼스 잠금은 POSIX 파일 잠금이 필요합니다. 읽기와 AI Chat은 동작합니다.
-- **비용은?** 리뷰 1편은 대략 $0.05–0.15(모델·분량에 따라 다름)이며 Curio Review 생성에는 금액 상한이 없습니다. 독립 요약·질의 요청은 선택적으로 예산을 지정할 수 있고, Ollama로는 무료 실행할 수 있습니다.
+- **비용은?** 리뷰 1편은 대략 $0.05–0.15(모델·분량에 따라 다름)이며 Curio Review 생성에는 금액 상한이 없습니다. 독립 요약·질의 요청은 선택적으로 예산을 지정할 수 있고, local 모델로는 무료 실행할 수 있습니다.
 - **기존 전체 파이프라인(run_full)은 없어졌나?** 아닙니다. 4-5의 고급 작업으로 그대로입니다. Curio Review 생성은 등록, 기존 카테고리 분류(HDBSCAN approximate_predict, 모델 번들이 있는 토픽만, LLM 없음), 관련 논문 연결, 그 논문의 서지 DB 반영만 더하며 코퍼스 전체 카테고리 재적합(topic_modeling)·검색 재구축·타임라인·배포를 자동 실행하지 않습니다.

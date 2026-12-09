@@ -60,7 +60,7 @@ The status line at the top of the pane switches to "connected" once the link wor
 
 ### 1-4. Store API keys — Zotero → Settings → Paper Curio → **API keys**
 
-1. Choose one **Review provider**: Anthropic · Sonnet 5 (default) / OpenAI · GPT-5 / Google · Gemini 3.1 Pro.
+1. Choose one **Review provider**: Anthropic · Sonnet 5.5 (default) / OpenAI · GPT-5 / Google · Gemini 4 Neon.
 2. Paste the key into that provider's field and press **Save to OS keyring**.
    - The value goes into the OS keyring; Zotero settings keep only a `credential:<provider>` reference.
    - Saving an **empty value** with the same button deletes the stored key.
@@ -127,7 +127,7 @@ python pipeline/refresh_paper_connections.py --slug SLUG --execute
 1. With the evidence papers selected (one or more; comparison needs two or more), use the last Paper Curio right-click entry → **(adv.) run Paper Curation modules** → **Paper AI** tab.
    (Right-click **paper-curation Comparison** opens the *Grounded comparison* card of the same panel directly.)
 2. Press **Use selected PDF texts** to fill `sources` with the selected papers' text.
-3. Choose a provider. Summary and chat also accept local **Ollama `qwen3.8:27b-mlx`** (free, on-device). Comparison and review support cloud providers only.
+3. Choose a provider. Summary and chat also accept the **local** provider (oMLX `Qwen4-35B-A3B-oQ4e-mtp`; free, on-device). Comparison and review support cloud providers only.
 4. Fill `question` (required for chat) and, optionally, the cost ceiling and rates.
 5. **Inspect plan** → read provider, destination and cost in the plan JSON → **Execute selected task** → OK in the confirmation dialog.
 6. The result is a **list of claims with verbatim quotations**. Answers whose quotations cannot be found in the sources are rejected; weak evidence ends as `insufficient-data`.
@@ -230,5 +230,5 @@ Plugin error messages include a `[code]` such as `[corpus-busy]`. The wording is
 - **Is another provider tried automatically?** No. Failures are reported as status; retries are explicit.
 - **Where could a key remain in plaintext?** Nowhere. Settings hold only `credential:<provider>` references; values live in the OS keyring. `credentials.py --operation read` is a private plugin pipe — do not run it in a terminal.
 - **Reviews fail on Windows.** Local reviews and corpus locks need POSIX file locking. Reading and AI Chat work.
-- **Cost?** Roughly $0.05–0.15 per review depending on model and length; Curio Review generation has no monetary cap. Standalone summary and chat requests may still set an optional budget, and can run free on Ollama.
+- **Cost?** Roughly $0.05–0.15 per review depending on model and length; Curio Review generation has no monetary cap. Standalone summary and chat requests may still set an optional budget, and can run free on the local model.
 - **Is the full pipeline (`run_full`) gone?** No. It remains the advanced task in 4-5. Curio Review generation only adds registration, classification into existing categories (HDBSCAN approximate_predict, only for topics with a model bundle, no LLM), related papers and that paper's bibliography DB rows; it does not trigger corpus-wide category refitting (topic_modeling), search rebuilding, timelines or deployment.

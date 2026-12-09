@@ -41,6 +41,7 @@ from pathlib import Path
 PIPELINE_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(PIPELINE_DIR))
 from config_loader import DOCS_DIR, PAPERS_DIR, get_google_key, get_topic_dir, get_papers_index_path
+from lib import license_util
 
 BUILD_MODES = {"hybrid", "bm25"}
 
@@ -763,6 +764,11 @@ def build_index(topic: str, model: str, limit: int | None, dry_run: bool,
             include_source_text=use_text,
             include_personal_notes=use_notes,
         )
+        if (parsed and not local and os.environ.get("PC_ND_POLICY", "suppress") != "show"
+                and license_util.is_nd(license_util.normalize(p.get("license") or ""))):
+            # Public search must not serve the review suppressed on the paper page.
+            parsed["chunks"] = [{"section": "Title", "text": parsed["title"]}]
+            parsed["figures"] = []
         if not parsed or not parsed["chunks"]:
             skipped += 1
             continue

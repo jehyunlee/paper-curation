@@ -8,7 +8,7 @@ This file provides guidance to Codex (Codex.ai/code) when working with code in t
 `build_search_index.py --mode bm25`는 API 키·NumPy·벡터 없이 내용 인덱스를 만든다.
 BM25 인덱스의 브라우저 답변은 Google 질의 임베딩 없이 선택한 LLM만 사용한다.
 
-Academic paper curation pipeline. The P1 shared single-PDF review endpoint defaults to Anthropic `claude-sonnet-5`; OpenAI and Google are explicit review-provider choices, not automatic fallbacks. The existing Chat/Deep Research surfaces remain independently multi-provider (Anthropic/OpenAI/Google). The explicit full workflow can fetch papers from Zotero, review and classify them, and publish a searchable HTML index with per-paper review pages. Topic pages expose a **Deep Research UI** that performs client-side RAG against a pre-built embedding index (Google `gemini-embedding-001`, 768d int8, task-typed) and streams provider-selected answers with `[ref:N]` citations and inline figures. Retrieval is hybrid BM25+dense fused with RRF and LLM re-ranked; query embeddings are computed for the reader by the worker `/api/embed` route (deployed) or `pipeline/serve_local.py` (local), so readers need no API key for retrieval — keys (BYOK) are only for answer generation.
+Academic paper curation pipeline. The P1 shared single-PDF review endpoint defaults to Anthropic `claude-sonnet-5-5`; OpenAI and Google are explicit review-provider choices, not automatic fallbacks. The existing Chat/Deep Research surfaces remain independently multi-provider (Anthropic/OpenAI/Google). The explicit full workflow can fetch papers from Zotero, review and classify them, and publish a searchable HTML index with per-paper review pages. Topic pages expose a **Deep Research UI** that performs client-side RAG against a pre-built embedding index (Google `gemini-embedding-001`, 768d int8, task-typed) and streams provider-selected answers with `[ref:N]` citations and inline figures. Retrieval is hybrid BM25+dense fused with RRF and LLM re-ranked; query embeddings are computed for the reader by the worker `/api/embed` route (deployed) or `pipeline/serve_local.py` (local), so readers need no API key for retrieval — keys (BYOK) are only for answer generation.
 
 - **Topics**: Configured per-user in `config.json` (e.g., `ai4s`, `scisci`, `bioml`). Per-topic Core-1 search keywords are configurable via the `search_keywords` block (`{topic: {primary: [...], secondary: [...]}}`); `ai4s`/`scisci` ship built-in defaults, so new topics add their own there.
 - **Deploy architecture** (split hosting):
@@ -107,9 +107,14 @@ execution. Curio's module panel uses this registry; features remain independentl
 requested, so a review does not automatically start the full collection workflow,
 deployment, publication, or email.
 
-Review defaults to Anthropic Sonnet 5 without automatic fallback. OpenAI and Google
-are explicit review-provider choices using the reviewed schema. Ollama
-`qwen3.8:27b-mlx` supports summary and chat only, never reviews.
+Review defaults to Anthropic Sonnet 5.5 (`REVIEW_MODELS`) without automatic fallback. OpenAI and Google
+are explicit review-provider choices using the reviewed schema. The `local`
+provider (oMLX `Qwen4-35B-A3B-oQ4e-mtp` on loopback) supports summary and chat only, never reviews.
+
+한국어 리뷰는 교육 트랙·편집본을 포함해 `REVIEW_TEMPLATE`의 항목과 순서를 유지한다.
+원문에 근거가 없는 항목은 삭제하거나 추정해서 채우지 않고 그 자리에 정확히
+`<해당 내용 없음>`이라고 쓴다. 편집 후에는 Markdown뿐 아니라 최종 HTML에서도
+제목과 이 표기가 독자에게 그대로 보이는지 확인한다.
 
 Credentials are environment overrides first, then OS keyring service
 `paper-curation` via `credential:<provider>` references. Plaintext, null, failed,
@@ -158,6 +163,23 @@ Zotero sync, online enrichment, or email; enrichment is optional.
 
 ### Comprehensive workflows remain explicit
 
+Zotero 수집의 기본 범위는 **AI4S ∪ SciSci**다. 이 설치의 `config.json`은
+`zotero.intake_topic: "ai4s+scisci"`를 사용하며, `run_update_force.py`에서
+`--topic`을 생략할 때만 적용된다. `ai4s`, `scisci`의 기존 컬렉션 매핑과
+명시 `--topic`의 의미는 바꾸지 않는다. `run_full.py`는 계속 `--topic`이
+필수이므로 Zotero 합집합 수집에는 `--topic ai4s+scisci --mode curate --source zotero`를
+명시한다. 기본값 수정만으로 진행 중 작업을 다시 시작하거나 전체 리뷰를 실행하지 않는다.
+
+`ai4s+scisci` 수집은 이름이 비슷한 한 컬렉션에 의존하지 않고 **현재 ai4s 컬렉션과
+scisci 컬렉션을 각각 읽어 item key로 합친다**. `zotero.collection_unions`로 다른
+합집합도 정의할 수 있다. 기존 `get_collection_key()`와 단일 주제 도구의 의미는
+유지한다. 합집합 `run_full`에서는 한 컬렉션 기준 삭제를 수행하는 `sync_zotero`
+단계를 자동 실행하지 않으며, 기존 로컬 리뷰를 없애지 않는다. 합집합 수집은
+Zotero 소속을 변경하지 않고 리뷰 생성 자체는 여전히 명시 실행 작업이다.
+입력 컬렉션 소속은 기존 리뷰의 `topics`를 다시 판정하거나 덮어쓰는 명령이 아니다.
+기존 topic은 보존하고 신규 리뷰는 선택한 합집합 view로 분류한다. AI4S KG는
+로컬 완료 인덱스의 모든 topic을 읽으므로 이 topic 표시로 논문을 제외하지 않는다.
+
 `pipeline/run_full.py --topic {alias} --mode curate --source zotero` 같은 기존 전체
 workflow는 별도 명령이며 Zotero/Anthropic/Google 등 그 workflow의 설정과
 environment credential이 필요하다. Email/deploy에는 Resend 등 해당 option의
@@ -190,7 +212,8 @@ credential이 추가로 필요하다. Timeline에 쓸 PaperBanana도 운영자�
 
 `pipeline/lib/` contains shared utilities:
 - `categories.py` — `CATEGORIES_BY_TOPIC` (canonical category lists) + `category_slug()` (name→filesystem slug)
-- `paperbanana.py` — PaperBanana wrapper (path management, agent init, diagram generation)
+- `paperbanana.py` — PaperBanana wrapper (path management, agent init, diagram generation). Image model: `gemini-nano-banana-3` (Nano Banana 3), set in PaperBanana's gitignored `configs/model_config.yaml` and its template; PaperBanana treats a call as image generation by its `IMAGE` response modality, not by the model name
+- `text_providers.py` — Google text calls use `gemini-4-neon` (BYOK Deep/Deeper Research, citedby, default Google provider). Gemini bills thinking inside `max_output_tokens`, so every Google call gets `GOOGLE_THINKING_ALLOWANCE` (16,384) on top of the visible budget; `output_token_bound()` is the billed bound that budget estimates must use. Anthropic models in `ANTHROPIC_JSON_OUTPUT_MODELS` (Sonnet 5.5, Opus 5.5) reject a forced `tool_choice` with HTTP 400, so they receive the schema through structured outputs (`output_config.format`, SDK `transform_schema`); other Anthropic models keep the forced `emit_*` tool. Range/length keywords the grammar drops are still enforced by `_validate_schema_shape`
 - `dateutil.py` — Date parsing and formatting utilities
 
 ### Pipeline Scripts (execution order)
@@ -216,6 +239,7 @@ credential이 추가로 필요하다. Timeline에 쓸 PaperBanana도 운영자�
 | 7 | `pipeline/review_to_html.py` | Convert review.md → index.html (canonical template) |
 | 8 | `pipeline/build_topic_index.py` | Generate `{topic}/index.html` with cards, search, timelines, Deep Research UI |
 | 8.5 | `pipeline/build_search_index.py` | Build Deep Research RAG index — section-aware chunks + Google `gemini-embedding-001` (`output_dimensionality=768`, `task_type=RETRIEVAL_DOCUMENT`; non-3072 차원은 비정규화로 돌아오므로 **반드시 L2-normalize 후 int8 양자화**) + BM25 sparse terms → `{topic}/_search_index.json`. 쿼리 임베딩은 worker `/api/embed` / `serve_local.py` 가 `RETRIEVAL_QUERY` 로 처리 |
+| 8.6 | `pipeline/build_offline_index.py` | **오프라인(기내) Deep Research** — 게시 인덱스의 같은 chunk 를 로컬 Ollama `qwen3-embedding:4b-q8_0` 로 재임베딩(Matryoshka 768d 절단 → L2 → int8, 질의만 `Instruct:` 접두, `pipeline/lib/local_embed.py`) → `{topic}/_search_index.offline.json` + `_search_index_offline_emb.bin`. 벡터는 `.cache/offline_embeddings.sqlite` 에 토픽 공유 캐시(`--all` 은 `_cross` 먼저). loopback 페이지는 오프라인 인덱스를 우선 로드하고 `serve_local` `/api/embed` 가 인덱스 model 로 Ollama 임베딩. 답변 모델은 기본이 독자 BYOK 클라우드다. Deep 패널 `💻 local model` 체크박스를 **체크한 동안만**(매 로드 해제 상태, 저장 안 함, 웹 검색 off) `serve_local` `/api/local-llm` 프록시 → oMLX(`127.0.0.1:8001`) `Qwen4-35B-A3B-oQ4e-mtp`(`pipeline/lib/local_llm.py`, thinking off)가 답한다. 체크박스는 `_local_model_toggle_html()` 이 내는데 `PC_PUBLIC_BUILD=1`(prepare_deploy 의 배포 사본 재렌더)에서는 마크업 자체가 빠지고, 로컬에서도 loopback + oMLX 가동 시에만 보인다. oMLX 키는 `OMLX_API_KEY` 또는 키체인 `omlx-local` 에서 서버가 읽고 브라우저로 내리지 않는다. Qwen4 컨텍스트 창은 oMLX 모델 설정 `max_context_window=524288`(512K); 클라이언트는 oMLX 가 보고하는 창을 넘는 근거 블록만 뒤에서부터 덜어낸다. `.assetsignore` 로 배포 제외. 게시 인덱스나 `index.html` 이 갱신되면 다시 돌릴 것(캐시로 신규 chunk 만 임베딩) |
 | 9 | `pipeline/cleanup.py` | Remove stale files (old timelines, graphify temp, caches) + prune stale category entries from narrative JSONs |
 | 10 | `pipeline/prepare_deploy.py` | PNG→WebP, API-key strip/restore, `wrangler deploy` → Cloudflare, idempotent gh-pages stub sync, Cloudflare 200 OK polling. No master commit (docs/* is gitignored) |
 | Recover | `pipeline/audit_matching.py` | PDF↔review mismatch audit (duplicate text.md + 4-axis cross-check). Output `{topic}/_audit_report.json` |
@@ -372,8 +396,8 @@ All scripts require `PYTHONUTF8=1` on Windows to avoid cp949 encoding issues. �
 # 주간 운영 — 검색 + Zotero 등록 + sync + 신규 리뷰
 PYTHONUTF8=1 python pipeline/run_full.py --topic ai4s --mode curate --source web --days 7
 
-# 로컬 업데이트 — 검색 스킵, sync만
-PYTHONUTF8=1 python pipeline/run_full.py --topic ai4s --mode curate --source zotero
+# Zotero 합집합 업데이트 — 검색 스킵, sync + 신규 리뷰
+PYTHONUTF8=1 python pipeline/run_full.py --topic ai4s+scisci --mode curate --source zotero
 
 # 특정 슬러그만 force-rebuild (감사·복구 시)
 #   --slugs 는 "이 논문들만 바뀌었다"는 선언이라 후처리도 그 범위로 좁혀진다:
@@ -487,7 +511,7 @@ PYTHONUTF8=1 python pipeline/cleanup.py --execute
 ## External Dependencies
 
 - **Zotero Web API**: Collection names are configured for the full workflow. Resolve `ZOTERO_API_KEY` or `credential:zotero` through the OS keyring; never store/read the key in `config.json`.
-- **Anthropic API**: Shared reviews default to `claude-sonnet-5` from the provider contract. Narrative/vision modules declare their own models and prerequisites. Credentials use environment/OS keyring, never generated HTML. Browser answers use explicit reader BYOK; classification itself remains non-LLM.
+- **Anthropic API**: Shared reviews default to `claude-sonnet-5-5` from the provider contract (`lib.text_providers.REVIEW_MODELS`, mirrored by `local_review.MODEL` and Paper Curio's `pybridge.ts`); other Anthropic text capabilities keep `DEFAULT_MODELS` (`claude-sonnet-5`). Narrative/vision modules declare their own models and prerequisites. Credentials use environment/OS keyring, never generated HTML. Browser answers use explicit reader BYOK; classification itself remains non-LLM.
 - **Google Gemini API**: Figure validation in `pipeline/run_update_force.py`, TTS for Audio Overview, and **Deep Research embeddings** — `gemini-embedding-001` (`output_dimensionality=768`, `task_type=RETRIEVAL_DOCUMENT` for the index in `pipeline/build_search_index.py`, `RETRIEVAL_QUERY` for queries). Query embeddings are served to readers by the worker `/api/embed` route (deployed) or `pipeline/serve_local.py` (local), so readers need no key for retrieval. CLI credentials come from the `GOOGLE_API_KEY` process environment. **Gotcha**: non-3072 dims come back non-normalized — L2-normalize before int8 quantization.
 - **OpenAI API (optional)**: reader BYOK answer generation + `extract_insights` cross-category fallback + Citedby topic filter via the Decision API (`client.decisions.create`, `gpt-6-luna`, `pipeline/lib/citedby/decisions.py`; needs `openai>=3.35`). Decision returns probabilities only, no text — use it for yes/no or pick-one judgments, never for steps that must show a reason sentence. No longer required for the search index. CLI credentials come from the `OPENAI_API_KEY` process environment.
 - **PyMuPDF (fitz)**: PDF text extraction and figure rendering
@@ -756,8 +780,8 @@ DOI 보유 논문에 대해 저자별 기관(ROR)·교신저자 플래그·OpenA
 
 소스: `/Users/jehyunlee/Documents/내노트북/01_Work/01_Devs/AX/paper-curio` (TypeScript, Zotero 플러그인).
 Curio의 모듈 패널은 공통 feature registry 요청을 만들고, CLI와 같은 계획 → 비용/전송
-확인 → 명시적 실행 순서를 사용한다. 리뷰 기본값은 Anthropic Sonnet 5이며 OpenAI/Google은
-명시 선택이다. Ollama `qwen3.8:27b-mlx`는 요약·대화 전용이다. 공유 코퍼스 writer는
+확인 → 명시적 실행 순서를 사용한다. 리뷰 기본값은 Anthropic Sonnet 5.5이며 OpenAI/Google은
+명시 선택이다. `local` 제공자(oMLX `Qwen4-35B-A3B-oQ4e-mtp`)는 요약·대화 전용이다. 공유 코퍼스 writer는
 reserve/register/cancel 트랜잭션과 공통 잠금으로 조정하고 Curio 목록을 갱신한다.
 분류·연결·검색·타임라인·게시·이메일은 이 작업의 자동 후속 단계가 아니다.
 게시와 이메일은 명시 요청 및 별도 cloud authorization, recipient, export-rights 확인이 필요하다.

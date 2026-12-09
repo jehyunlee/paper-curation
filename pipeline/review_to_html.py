@@ -36,6 +36,86 @@ def _zotero_keys():
     return _ZOTERO_KEYS
 
 
+_ARXIV_ID = r"(?:[0-9]{4}\.[0-9]{4,5}|[a-z-]+(?:\.[a-z]+)?/[0-9]{7})(?:v[1-9][0-9]*)?"
+_ARXIV_SOURCE = re.compile(
+    r"(?:https?://arxiv\.org/(?:abs|pdf)/|(?:https?://doi\.org/)?10\.48550/arxiv\.|arxiv:)"
+    rf"({_ARXIV_ID})(?:\.pdf)?", re.I | re.ASCII)
+_DIRECT_PDF = re.compile(
+    r"https://(?:"
+    r"(?:proceedings|papers)\.neurips\.cc/(?:paper|paper_files/paper)/[0-9]{4}/file/[A-Za-z0-9-]+\.pdf|"
+    r"(?:www\.)?(?:bio|med)rxiv\.org/content/10\.1101/[0-9.v]+\.full\.pdf|"
+    r"aclanthology\.org/[A-Za-z0-9.-]+\.pdf|"
+    r"www\.nature\.com/articles/[\w-]+\.pdf|"
+    r"raw\.githubusercontent\.com/[\w.-]+/[\w.-]+/[\w./-]+\.pdf|"
+    r"libraries\.acm\.org/binaries/content/assets/libraries/[\w.-]+\.pdf)", re.ASCII)
+_RECEIPT_PDF = re.compile(
+    r"https://(?:(?:sevvandi|solitus0726)\.github\.io/[\w./-]+|"
+    r"raw\.githubusercontent\.com/[\w.-]+/[\w.-]+/[0-9a-f]{40}/(?:[\w./-]|%20|%2[Cc]|%3[Ff])+|"
+    r"publications\.ut-capitole\.fr/id/eprint/[0-9]+/[0-9]+/[\w.-]+|"
+    r"ijarsct\.co\.in/Paper[0-9]+|www\.nature\.com/articles/[\w-]+|"
+    r"www\.cambridge\.org/engage/api-gateway/coe/assets/orp/resource/item/"
+    r"[0-9a-f]{24}/original/[\w-]+)\.pdf", re.ASCII)
+
+
+def _pdf_source(value):
+    """Only return known public PDF endpoints, never a DOI redirect or a local URL."""
+    if not isinstance(value, str):
+        return ""
+    value = value.strip()
+    match = _ARXIV_SOURCE.fullmatch(value)
+    if match:
+        return "https://arxiv.org/pdf/" + match[1]
+    match = re.fullmatch(r"https?://openreview\.net/(?:forum|pdf)\?id=([A-Za-z0-9_-]+)", value)
+    if match:
+        return "https://openreview.net/pdf?id=" + match[1]
+    return value if _DIRECT_PDF.fullmatch(value) and "/../" not in value else ""
+
+
+def _public_pdf_url(slug_dir, doi, meta_line, md):
+    """Resolve this review's paper; body citations cannot establish its identity."""
+    try:
+        with open(os.path.join(slug_dir, "bibliography.json"), encoding="utf-8") as stream:
+            sidecar = json.load(stream)
+    except (OSError, ValueError):
+        sidecar = {}
+    if not isinstance(sidecar, dict):
+        sidecar = {}
+    receipt = sidecar.get("verified_original_pdf")
+    if isinstance(receipt, dict) and isinstance(receipt.get("sha256"), str):
+        if re.fullmatch(r"[0-9a-f]{64}", receipt["sha256"]):
+            original = receipt.get("url")
+            if isinstance(original, str) and original.startswith("https://"):
+                if _RECEIPT_PDF.fullmatch(original) and "/../" not in original:
+                    return original
+                url = _pdf_source(original)
+                if url and url == original:
+                    return url
+    record = sidecar.get("zotero")
+    candidates = [record.get(k) for k in ("url", "DOI", "archiveID")] if isinstance(record, dict) else []
+    candidates.append(doi)
+    for field in meta_line.split("|"):
+        match = re.fullmatch(r"\s*\*\*(?:DOI|URL|arXiv|OpenReview|PDF|원문)\*\*:\s*(.*?)\s*", field, re.I)
+        if match:
+            link = re.fullmatch(r"\[[^\]]*\]\(([^()\s]+)\)", match[1])
+            candidates.append(link[1] if link else match[1])
+    for index, candidate in enumerate(candidates):
+        url = _pdf_source(candidate)
+        if not url:
+            continue
+        if url.startswith("https://arxiv.org/pdf/") and not re.search(r"v[0-9]+$", url):
+            # A review may identify the revision actually reviewed. Require the
+            # same bibliographic ID, a direct PDF and an explicit original label.
+            labeled = re.findall(
+                    r"\[[^\]\n]*(?:원문|original PDF)[^\]\n]*\]\((https://arxiv\.org/pdf/[^()\s]+)\)",
+                    md, re.I)
+            for target in candidates[index + 1:] + labeled:
+                versioned = _pdf_source(target)
+                if re.fullmatch(re.escape(url) + r"v[1-9][0-9]*", versioned):
+                    return versioned
+        return url
+    return ""
+
+
 THEMES = {
     "ai4s": {"accent": "#D63423", "accent_dark": "#A62018", "accent_bg": "#FEF0EF",
              "essence_border": "#8B1A1A", "essence_bg": "#FDF8F8",
@@ -209,7 +289,7 @@ def _paper_topic_views(slug, *, public, fallback_topic=None):
     docs_dir = os.path.dirname(PAPERS)
     entry = _index_entries().get(slug, {})
     topics = list(dict.fromkeys(entry.get("topics", [])))
-    if not topics and fallback_topic:
+    if not topics and fallback_topic and not public:
         topics = [fallback_topic]
     if public:
         deployable = _deploy_topics()
@@ -234,17 +314,13 @@ def _paper_topic_views(slug, *, public, fallback_topic=None):
 
 
 # Reads ?topic= (set by the topic list, network and search pages, and by the
-# related-paper links themselves). A topic the page offers retargets the back
-# link and shows only that topic's related papers, hiding the box when the paper
-# has none there. An unknown or missing topic leaves the default rendering.
+# related-paper links themselves). Switch the related papers, not the footer
+# destinations: direct visits and JS-disabled readers get the same topic links.
 _TOPIC_VIEW_SCRIPT = """<script>
 (function () {
   var t = new URLSearchParams(location.search).get('topic');
-  var back = document.querySelector('.back a[data-topic-hrefs]');
-  if (!t || !back) return;
-  var hrefs = JSON.parse(back.getAttribute('data-topic-hrefs'));
-  if (!Object.prototype.hasOwnProperty.call(hrefs, t)) return;
-  back.setAttribute('href', hrefs[t]);
+  var back = document.querySelector('.back[data-view-topics]');
+  if (!t || !back || !JSON.parse(back.dataset.viewTopics).includes(t)) return;
   document.querySelectorAll('.connections-box[data-topic]').forEach(function (box) {
     box.hidden = box.getAttribute('data-topic') !== t;
   });
@@ -252,13 +328,26 @@ _TOPIC_VIEW_SCRIPT = """<script>
 </script>"""
 
 
-def _back_link_html(default_href, topic_hrefs):
-    """사용자가 들어온 토픽의 목록으로 돌아가는 링크 (+ ?topic= 전환 스크립트)."""
-    if not topic_hrefs:
-        return f'<div class="back"><a href="{esc(default_href)}">&larr; 목록으로 돌아가기</a></div>'
-    data = esc(json.dumps(topic_hrefs, ensure_ascii=False))
-    return (f'<div class="back"><a href="{esc(default_href)}" data-topic-hrefs="{data}">'
-            '&larr; 목록으로 돌아가기</a></div>\n' + _TOPIC_VIEW_SCRIPT)
+_TOPIC_LABELS = {
+    "ai4s": "AI4S", "scisci": "SciSci", "ai4s+scisci": "AI4S+SciSci",
+    "ai4s-neurips2026": "AI4S-NeurIPS2026", "ai4s-icml2026": "AI4S-ICML2026",
+}
+
+
+def _back_link_html(topic_hrefs):
+    """Render independent links for actual memberships in this build's view."""
+    links = []
+    for topic, href in topic_hrefs.items():
+        if topic == CROSS_TOPIC:  # aggregate search context, not a membership
+            continue
+        label = _TOPIC_LABELS.get(topic, topic)
+        particle = "으로" if label.endswith(("0", "3", "6")) else "로"
+        links.append(f'<a href="{esc(href)}">&larr; {esc(label)}{particle} 돌아가기</a>')
+    if not links:
+        links.append('<a href="../../index.html">&larr; 홈으로 돌아가기</a>')
+    data = esc(json.dumps(list(topic_hrefs), ensure_ascii=False))
+    return (f'<nav class="back" aria-label="목록 이동" data-view-topics="{data}">'
+            + "\n".join(links) + '</nav>\n' + (_TOPIC_VIEW_SCRIPT if topic_hrefs else ''))
 
 def get_css(t):
     return f"""* {{ margin: 0; padding: 0; box-sizing: border-box; }}
@@ -293,7 +382,7 @@ strong {{ color: #1a1a2e; }}
 .data-artifacts strong {{ color: #D32F2F; }}
 .data-artifacts .da-dots {{ color: #D32F2F; letter-spacing: 0.05em; }}
 a {{ color: {t['link_color']}; }}
-.back {{ margin-top: 1.5rem; padding: 0.8rem 0; border-top: 2px solid #e0e0e0; }}
+.back {{ display: flex; flex-wrap: wrap; gap: .5rem 1rem; margin-top: 1.5rem; padding: 0.8rem 0; border-top: 2px solid #e0e0e0; }}
 .back a {{ font-weight: 600; text-decoration: none; }}
 .back a:hover {{ text-decoration: underline; }}
 .connections-box {{ background: white; border-radius: 12px; padding: 1.2rem 1.5rem; margin: 1.2rem 0; box-shadow: 0 1px 4px rgba(0,0,0,0.06); }}
@@ -911,7 +1000,8 @@ def convert_review(md_path, topic, slug_dir, *, keyless=False):
         title = _tm.group(1).strip().strip('"').strip("'") if _tm else _slug
 
     # Extract metadata blockquote
-    meta_m = re.search(r'^>\s*\*\*저자\*\*.*$', md, re.MULTILINE)
+    preamble = re.split(r'^##\s+', md, maxsplit=1, flags=re.MULTILINE)[0]
+    meta_m = re.search(r'^>\s*\*\*저자\*\*.*$', preamble, re.MULTILINE)
     meta_line = meta_m.group(0)[2:].strip() if meta_m else ""
     # Second line of blockquote (리뷰 모드)
     mode_m = re.search(r'^>\s*\*\*리뷰 모드\*\*:\s*(.+)', md, re.MULTILINE)
@@ -947,17 +1037,16 @@ def convert_review(md_path, topic, slug_dir, *, keyless=False):
         body_parts.append(audio_bar_html())
 
     # Metadata
-    if meta_line:
+    public_pdf = _public_pdf_url(slug_dir, _fm_doi, meta_line, md)
+    public_btn = (f' <a class="public-pdf" href="{esc(public_pdf)}" '
+                  'target="_blank" rel="noopener noreferrer">원문 PDF</a>' if public_pdf else "")
+    zkey = _zotero_keys().get(_slug, "") if not keyless else ""
+    if meta_line or public_btn or zkey:
         meta_html = _inline(meta_line)
         # Zotero "Open PDF" button — same inline style as the Deep Research
         # reference list buttons in build_topic_index.py, so the affordance
         # looks identical wherever it appears. Only rendered when we have a
         # PDF attachment key for this slug (otherwise harmless skip).
-        # slug_dir is a full path (docs/papers/<slug>) — strip to bare slug for lookup
-        zkey = (
-            _zotero_keys().get(os.path.basename(slug_dir), "")
-            if not keyless else ""
-        )
         pdf_btn = ""
         if zkey:
             pdf_btn = (
@@ -969,7 +1058,7 @@ def convert_review(md_path, topic, slug_dir, *, keyless=False):
                 f'border:1px solid #ddd;">'
                 f'&#x1F4C4; PDF</a>'
             )
-        body_parts.append(f'<blockquote><p>{meta_html}{pdf_btn}</p></blockquote>')
+        body_parts.append(f'<blockquote><p>{meta_html}{public_btn}{pdf_btn}</p></blockquote>')
 
     body_parts.append('<hr>')
     # 인공지능기본법 제31조 고지 + 원문 저작권/출처 안내 (배포 대상=arXiv·OpenReview 공개 프리프린트)
@@ -992,7 +1081,7 @@ def convert_review(md_path, topic, slug_dir, *, keyless=False):
             if not sec_html.strip():
                 continue
             body_parts.append(f'<div class="essence-box"><h2>Essence</h2>\n{sec_html}</div>')
-        elif sec_title.startswith('평가') or sec_title.lower().startswith('eval'):
+        elif (sec_title.startswith('평가') or sec_title.lower().startswith('eval')) and '<해당 내용 없음>' not in sec_body:
             # Evaluation section — render as badges (not table)
             badges = []
             for label, key in [("Novelty", "novelty"), ("Technical Soundness", "tech"),
@@ -1167,15 +1256,7 @@ def convert_review(md_path, topic, slug_dir, *, keyless=False):
             if i == 0:
                 conns = items
 
-    # Back link: the default topic's list page; the script below retargets it
-    # (and swaps the related-papers box) to the topic named in ?topic=.
-    if views:
-        back_href = back_hrefs[views[0][0]]
-    elif topic:
-        back_href = f"../../{_urlquote(topic, safe='+')}/index.html"
-    else:
-        back_href = "../../index.html"
-    back_html = _back_link_html(back_href, back_hrefs)
+    back_html = _back_link_html(back_hrefs)
     body_parts.append(back_html)
 
     # Audio Overview context: title + cleaned review + related papers, embedded
@@ -1203,7 +1284,7 @@ def convert_review(md_path, topic, slug_dir, *, keyless=False):
     # prepare_deploy 가 .webp 로 함께 재작성하므로 로컬/웹 모두 정합.
     og_desc = ""
     ess_m = re.search(r'\n##\s*Essence[^\n]*\n([\s\S]+?)(?=\n##\s|\Z)', md)
-    if ess_m:
+    if ess_m and not _nd_restrict:
         t = re.sub(r'!\[[^\]]*\]\([^)]*\)', '', ess_m.group(1))
         t = re.sub(r'\[([^\]]*)\]\([^)]*\)', r'\1', t)
         t = re.sub(r'[*_`>#|]', '', t)
@@ -1216,7 +1297,7 @@ def convert_review(md_path, topic, slug_dir, *, keyless=False):
         og_desc = pick[:160]
     og_img = ""
     fig_dir = os.path.join(slug_dir, "figures")
-    if os.path.isdir(fig_dir):
+    if _allow_figs and not _nd_restrict and os.path.isdir(fig_dir):
         figs = sorted((f for f in os.listdir(fig_dir)
                        if re.match(r'fig\d+\.(png|webp)$', f)),
                       key=lambda f: int(re.findall(r'\d+', f)[0]))
@@ -1237,7 +1318,8 @@ def convert_review(md_path, topic, slug_dir, *, keyless=False):
         _src = _portable_url(_fm_doi, title)
         body_html = (
             f'<h1>{esc(title)}</h1>'
-            + (f'<blockquote><p>{_inline(meta_line)}</p></blockquote>' if meta_line else '')
+            + (f'<blockquote><p>{_inline(meta_line)}{public_btn}</p></blockquote>'
+               if meta_line or public_btn else '')
             + f'<p style="font-size:0.8rem;color:#777;margin:0.2rem 0;">라이선스: <strong>{esc(_lic.label(_lic_cls))}</strong></p>'
             + '<div class="ai-notice" style="margin:0.8rem 0;padding:0.7rem 0.9rem;'
               'background:#fdecea;border:1px solid #f5b7b1;border-radius:8px;'

@@ -663,6 +663,21 @@ npx wrangler secret put AUDIO_REPLY_TO    # 답장이 갈 운영자 메일, 예:
 ```
 
 - `GOOGLE_API_KEY` 가 없으면 `/api/embed` 가 실패해 Deep Research 검색이 동작하지 않습니다 (배포 시 필수). 로컬에서는 `pipeline/serve_local.py` 가 같은 역할을 합니다.
+
+**오프라인 Deep Research (인터넷 없이, 로컬 전용)** — 비행기처럼 망이 없을 때 검색은 이 컴퓨터의 Ollama 임베딩으로, 답변은 oMLX Qwen4 로 돌린다.
+
+```bash
+ollama pull qwen3-embedding:4b-q8_0                       # 질의·문서 임베딩 (1회)
+python pipeline/build_offline_index.py --all               # _cross 먼저, 이후 토픽은 캐시 적중
+python pipeline/build_offline_index.py --topic ai4s        # 토픽 하나만
+python pipeline/serve_local.py                             # http://127.0.0.1:8000/<topic>/
+```
+
+- 출발 전에 만든다. `_cross` 전체(약 7만 chunk) 최초 임베딩은 M5 Max 에서 수 시간 걸리므로 `tmux` 에서 돌린다. 벡터는 `.cache/offline_embeddings.sqlite` 에 배치마다 커밋돼 중단해도 이어서 돌고, 게시 인덱스가 갱신되면 새 chunk 만 임베딩한다.
+- 토픽 페이지를 `localhost`/`127.0.0.1` 로 열면 `_search_index.offline.json` 을 우선 로드하고, `serve_local` 이 질의를 같은 로컬 모델로 임베딩한다. 없으면 게시 인덱스(Gemini)로 돌아간다.
+- 답변은 기본적으로 입력한 API 키의 클라우드 모델이 만든다. Deep 패널의 **💻 local model** 을 체크한 동안만 oMLX 서버(`127.0.0.1:8001`, `Qwen4-35B-A3B-oQ4e-mtp`)가 답한다. 페이지를 열 때마다 해제 상태로 시작하고, oMLX 가 떠 있고 loopback 으로 열었을 때만 보이며, 배포본(Cloudflare)에는 없다. `serve_local` 이 `/api/local-llm` 으로 중계하며 oMLX 키는 `OMLX_API_KEY` 또는 키체인 `omlx-local`(`qwen4` CLI 와 같은 항목)에서 서버가 읽는다. API 키가 필요 없고 웹 검색은 꺼지며, 재정렬(rerank)은 건너뛴다.
+- Qwen4 컨텍스트 창은 512K(`~/.omlx/model_settings.json` 의 `max_context_window: 524288`)다. oMLX 관리 화면이나 `PUT /admin/api/models/<id>/settings` 로 바꾸면 재시작 없이 반영된다. 창을 넘는 근거는 뒤 논문부터 빠진다.
+- 오프라인 파일은 `docs/.assetsignore` 로 배포에서 빠진다 (Worker 는 Gemini 로만 질의를 임베딩하므로 쓸 수 없다). 토글은 `build_topic_index.py` 로 페이지를 다시 만든 토픽에만 나타난다.
 - `RESEND_API_KEY` 가 비어 있으면 `/api/audio-email` 이 503 을 반환하고, 클라이언트는 다운로드만으로 fallback 합니다.
 - `AUDIO_FROM` 의 도메인은 Resend 에서 SPF/DKIM/DMARC TXT 3개를 등록해 verify 해두어야 임의 수신자에게 발송할 수 있습니다 (verify 전엔 Resend 계정 메일 1명만 가능).
 - 로컬 빌드 시 운영자 본인 메일을 미리 박아두려면 `config.json` 에 `"local_emails": ["a@b.com", ...]` 또는 환경변수 `PAPER_CURATION_LOCAL_EMAILS="a@b.com,c@d.com"`. 배포 시 자동 strip 됩니다.

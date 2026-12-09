@@ -24,6 +24,15 @@ Usage:
   PYTHONUTF8=1 python generate_timelines.py --topic ai4s --images-only
   PYTHONUTF8=1 python generate_timelines.py --topic ai4s --main-only
   PYTHONUTF8=1 python generate_timelines.py --topic ai4s --category-only
+  PYTHONUTF8=1 python generate_timelines.py --topic ai4s-neurips2026 --main-only --interaction-map
+
+단일 학회 토픽은 메인 그림을 타임라인 대신 카테고리 상호작용 지도로 그린다
+(--interaction-map). 카테고리·화살표·방향 근거는 데이터(lib/interaction_map.py), 문구만
+Opus, 그림은 matplotlib 로 결정적으로 그린다(lib/interaction_map_figure.py, PaperBanana 아님).
+카테고리별 그림도 같은 방식의 하위 주제 상호작용 지도다(_subtheme_interactions.json,
+subtheme_map_<slug>.png). 지도는 결정적이고 싸므로 spec 을 갱신하는 Step 1 에서 바로
+그린다(--narrative-only 도 지도를 다시 그린다).
+토픽 디렉토리에 _category_interactions.json 이 생기면 이후 실행도 지도를 유지한다.
 """
 
 import argparse
@@ -44,6 +53,8 @@ from config_loader import (PAPERS_DIR as _PAPERS_DIR, get_paperbanana_dir,
                            get_topic_dir, IMG_TIMELINES_DIR)
 from lib.categories import category_slug
 from lib.credentials import credential_status, resolve_credential
+from lib import interaction_map as imap
+from lib import interaction_map_figure as imap_figure
 PAPERS_DIR = str(_PAPERS_DIR)
 
 
@@ -294,7 +305,7 @@ def summary_from_method_text(method_text, category, sub_counts):
     }
 
 
-def build_category_narrative(papers, topic, category):
+def build_category_narrative(papers, topic, category, *, interaction_map=False):
     """카테고리 내 논문 전체를 Opus로 분석.
     Returns: (method_text, caption, summary_json)"""
 
@@ -315,6 +326,34 @@ def build_category_narrative(papers, topic, category):
         paper_lines.append(f"- ({year}) [{sub}] {title} | {essence}")
 
     papers_text = "\n".join(paper_lines)
+
+    if interaction_map:
+        prompt = f"""Explain what the papers in "{category}" at "{topic}" study.
+This is a single-venue snapshot. Describe research questions, methods and evaluations
+in Korean, grounded in the supplied titles and summaries. Identify specific shared
+topics where supported. Similarity is not evidence of causal influence, adoption or
+chronology. Discuss selected examples, not an exhaustive map. Do not invent names.
+Use the sub-category names exactly as supplied. Return only JSON:
+{{"current_state_summary":"2-3 Korean sentences explaining the research focus",
+  "sub_themes":[{{"name":"supplied sub-category","description_ko":"what it studies",
+                  "key_developments":["specific shared method or task"]}}]}}
+
+Sub-category counts:
+{sub_counts_text}
+Papers:
+{papers_text}"""
+        summary = _parse_summary_json(opus_streaming_call(prompt))
+        focus = summary["current_state_summary"].strip()
+        themes = summary["sub_themes"]
+        if not focus or not isinstance(themes, list) or not themes:
+            raise ValueError(f"incomplete venue summary for {category}")
+        for theme in themes:
+            name = theme["name"]
+            if name not in sub_counts or not theme["description_ko"].strip():
+                raise ValueError(f"invalid venue sub-theme {name!r} for {category}")
+            theme["paper_count"] = sub_counts[name]
+        summary.update(category=category, paper_count=len(papers), sub_category_counts=dict(sub_counts))
+        return focus, focus, summary
 
     prompt = f"""Analyze the following {len(papers)} papers in the "{category}" category of {topic}.
 
@@ -536,8 +575,16 @@ A one-paragraph figure caption.
     return method, caption
 
 
-def build_executive_summary(category_summaries, topic):
-    """카테고리별 요약을 종합하여 executive summary (한국어) 생성."""
+def build_executive_summary(category_summaries, topic, interaction_spec=None):
+    """카테고리별 요약을 종합하여 executive summary (한국어) 생성.
+
+    interaction_spec 이 있으면(단일 학회 토픽의 상호작용 지도) 시간 흐름 대신
+    학회의 연구 지형과 카테고리 간 상호작용을 서술한다."""
+
+    if interaction_spec is not None:
+        prompt = _venue_summary_prompt(category_summaries, interaction_spec, topic)
+        log("  Opus executive summary, single venue (streaming)...")
+        return _finish_executive_summary(opus_streaming_call(prompt, max_tokens=4000))
 
     summaries_text = json.dumps(category_summaries, indent=2, ensure_ascii=False)
 
@@ -560,8 +607,54 @@ def build_executive_summary(category_summaries, topic):
 """
 
     log(f"  Opus executive summary (streaming)...")
-    text = opus_streaming_call(prompt, max_tokens=4000)
+    return _finish_executive_summary(opus_streaming_call(prompt, max_tokens=4000))
 
+
+def _venue_summary_prompt(category_summaries, spec, topic):
+    """단일 학회 요약 프롬프트. 연대기 재료(milestones, time_span 등)는 빼고
+    카테고리 구성과 지도의 화살표만 넘긴다."""
+    total = sum(s.get("paper_count", 0) for s in category_summaries)
+    cats = [{
+        "category": s.get("category", ""),
+        "paper_count": s.get("paper_count", 0),
+        "sub_themes": [{"name": t.get("name", ""), "paper_count": t.get("paper_count", 0),
+                        "focus": t.get("description_ko", ""),
+                        "key_developments": t.get("key_developments", [])[:4]}
+                       for t in s.get("sub_themes", [])],
+        "current_state_summary": s.get("current_state_summary", ""),
+    } for s in category_summaries]
+    arrows = []
+    for e in spec["edges"]:
+        if e["direction"] == "b->a":
+            pair = f"{e['b']} → {e['a']}"
+        else:
+            pair = f"{e['a']} {'↔' if e['direction'] == 'both' else '→'} {e['b']}"
+        arrows.append(f"- {pair} (연결 {e['links']}건): {e['label']} — {e['description_ko']} "
+                      f"[typed {e['a']}→{e['b']}: {e['flow_ab']}, reverse: {e['flow_ba']}]")
+    return f"""당신은 "{topic}" 학회에 실린 논문 {total}편의 연구 지형을 분석하는 전문가입니다.
+이 컬렉션은 한 학회의 단면(snapshot)이라 시간축이 없습니다.
+
+카테고리별 요약 ({len(cats)}개):
+{json.dumps(cats, indent=2, ensure_ascii=False)}
+
+선별한 카테고리 쌍 (↔는 공통 주제일 뿐 상호 영향이 아님. →는 일부 논문의 기록된 관계 방향):
+{chr(10).join(arrows)}
+
+위 내용을 바탕으로, 이 학회의 연구 지형을 요약하는 **Executive Summary**를 한국어로 작성하세요.
+
+요구사항:
+- 분량: 800~1500자 (반드시 이 범위 안에서 작성할 것)
+- 반드시 **완전한 문장으로 끝낼 것** (문장 도중에 끊기지 않도록)
+- 시간 흐름으로 서술하지 말 것: 연도, "~년대", "~이후 등장" 같은 연대기 표현 금지
+- 주요 주제가 각각 무엇을 연구하는지 먼저 설명한 뒤, 선별된 연결 2~4개에서 공유하는 질문·방법·평가 자료를 구체적으로 설명
+- 연결 건수는 그래프에 기록된 논문 링크 수이며 인용, 인과, 영향력의 근거가 아님. 생략된 연결이나 주제가 없다고 단정하지 말 것
+- 이 학회 논문의 대표 연구(벤치마크·방법 이름)를 2~3개 구체적으로 언급
+- 기술 용어는 영문 병기 (예: "강화학습(Reinforcement Learning)")
+- 순수 한국어 산문만 출력. 마크다운, 제목, 번호 목록 없이 하나의 연속된 단락으로 작성
+"""
+
+
+def _finish_executive_summary(text):
     # 잘림 검증: 마침표로 끝나지 않으면 마지막 완전한 문장까지 자르기
     text = text.strip()
     if text and not text.endswith(".") and not text.endswith("다."):
@@ -574,8 +667,10 @@ def build_executive_summary(category_summaries, topic):
     return text
 
 
-def save_timeline_narrative(topic_dir, executive_summary, category_summaries):
-    """_timeline_narrative.json 저장."""
+def save_timeline_narrative(topic_dir, executive_summary, category_summaries,
+                            interaction_hash=None):
+    """_timeline_narrative.json 저장. interaction_hash: 요약이 근거로 삼은
+    상호작용 지도 spec 의 input_hash (지도가 바뀌면 요약도 다시 쓴다)."""
     # category_analyses 형식으로 변환
     category_analyses = {}
     for s in category_summaries:
@@ -589,6 +684,8 @@ def save_timeline_narrative(topic_dir, executive_summary, category_summaries):
         "executive_summary_ko": executive_summary,
         "category_analyses": category_analyses,
     }
+    if interaction_hash:
+        data["interaction_input_hash"] = interaction_hash
 
     path = os.path.join(topic_dir, "_timeline_narrative.json")
     with open(path, "w", encoding="utf-8") as f:
@@ -1038,13 +1135,175 @@ def deploy_candidate(results, deploy_path, caption=""):
 
 
 # ═══════════════════════════════════════════
+# Category interaction map (single-venue topics)
+# ═══════════════════════════════════════════
+
+def _map_inputs(topic_dir):
+    """(paper connections, UMAP coordinates) the interaction maps are built from."""
+    conn_path = os.path.join(topic_dir, "_paper_connections.json")
+    if not os.path.exists(conn_path):
+        raise RuntimeError(f"interaction map needs {conn_path}; build connections first")
+    with open(conn_path, "r", encoding="utf-8") as f:
+        connections = json.load(f)
+    umap_path = os.path.join(topic_dir, "_umap_coords.json")
+    umap_coords = {}
+    if os.path.exists(umap_path):
+        with open(umap_path, "r", encoding="utf-8") as f:
+            umap_coords = json.load(f)
+    return connections, umap_coords
+
+
+def ensure_interaction_map_spec(topic, topic_papers, topic_dir, *, force=False):
+    """Write the interaction-map spec to the topic dir. Opus labels the arrows
+    only when the categories or arrows changed (or ``force``); a layout-only
+    change refreshes the positions and keeps the labels."""
+    connections, umap_coords = _map_inputs(topic_dir)
+    titles = {p["slug"]: p.get("title", "") for p in topic_papers}
+    data = imap.build_interaction_data(topic_papers, connections, umap_coords, titles)
+    if not data["edges"]:
+        raise RuntimeError("interaction map: no cross-category links in this topic")
+
+    spec_path = os.path.join(topic_dir, imap.SPEC_FILE)
+    spec = None
+    if not force and os.path.exists(spec_path):
+        with open(spec_path, "r", encoding="utf-8") as f:
+            prev = json.load(f)
+        if imap.current_spec(prev) and prev.get("input_hash") == data["input_hash"]:
+            log("  [cache] interaction map inputs unchanged — reusing labels (no Opus call)")
+            spec = imap.with_layout(prev, data)
+    if spec is None:
+        subthemes = {}
+        narratives_path = os.path.join(topic_dir, "_category_narratives.json")
+        if os.path.exists(narratives_path):
+            with open(narratives_path, "r", encoding="utf-8") as f:
+                for s in json.load(f):
+                    subthemes[s.get("category", "")] = [
+                        t.get("name", "") for t in s.get("sub_themes", []) if t.get("name")]
+        log(f"  Opus interaction labels: {len(data['categories'])} categories, "
+            f"{len(data['edges'])} arrows...")
+        text = opus_streaming_call(imap.label_prompt(data, subthemes, topic), max_tokens=8000)
+        spec = imap.apply_labels(data, imap.parse_labels(text))
+    with open(spec_path, "w", encoding="utf-8") as f:
+        json.dump(spec, f, ensure_ascii=False, indent=2)
+    log(f"  Interaction map spec saved: {spec_path}")
+    return spec
+
+
+def ensure_subtheme_map_specs(topic, cat_papers, topic_dir, categories, *, force=False):
+    """Write each category's sub-theme map spec to SUBTHEME_SPEC_FILE.
+
+    Nodes are the category's largest sub-themes (sub_category), arrows the
+    strongest links between them: as many arrows as nodes, since links within
+    a category are dense and more arrows leave no room for their labels. Opus labels a category only when its
+    sub-themes or arrows changed (or ``force``); a category whose sub-themes
+    have no links is stored as None (no map). Categories that no longer exist
+    are dropped; other categories outside ``categories`` keep their specs."""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    connections, umap_coords = _map_inputs(topic_dir)
+    subtheme_notes = {}
+    summaries_path = os.path.join(topic_dir, "_category_narratives.json")
+    if os.path.exists(summaries_path):
+        with open(summaries_path, "r", encoding="utf-8") as f:
+            for s in json.load(f):
+                subtheme_notes[s.get("category", "")] = {
+                    t.get("name", ""): t.get("description_ko") or t.get("description", "")
+                    for t in s.get("sub_themes", [])}
+    specs = {c: v for c, v in imap.load_subtheme_specs(topic_dir).items() if cat_papers.get(c)}
+    todo = {}
+    for cat in categories:
+        papers = cat_papers.get(cat, [])
+        titles = {p["slug"]: p.get("title", "") for p in papers}
+        nodes = min(imap.MAX_SUBTHEMES, len({p["sub_category"] for p in papers
+                                              if p.get("sub_category")
+                                              and p["sub_category"] != "Other"}))
+        data = imap.build_interaction_data(papers, connections, umap_coords, titles,
+                                           group="sub_category", max_nodes=imap.MAX_SUBTHEMES,
+                                           max_edges=nodes)
+        if not data["edges"]:
+            log(f"  [no map] {cat}: no links between its sub-themes")
+            specs[cat] = None
+            continue
+        prev = specs.get(cat)
+        if not force and prev and imap.current_spec(prev) and prev.get("input_hash") == data["input_hash"]:
+            log(f"  [cache]  {cat} — sub-theme map inputs unchanged, reusing labels")
+            specs[cat] = imap.with_layout(prev, data)
+            continue
+        context = imap.subtheme_context(papers, subtheme_notes.get(cat, {}), connections, titles)
+        todo[cat] = (data, imap.label_prompt(data, context, topic, parent=cat))
+
+    def _label(cat):
+        data, prompt = todo[cat]
+        log(f"  [start] {cat}: Opus labels for {len(data['categories'])} sub-themes, "
+            f"{len(data['edges'])} arrows")
+        text = opus_streaming_call(prompt, max_tokens=8000)
+        return imap.apply_labels(data, imap.parse_labels(text)) | {"unit": "sub-theme"}
+
+    failures = []
+    workers = int(os.environ.get("TIMELINE_NARRATIVE_PARALLEL", "8"))
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+        futures = {ex.submit(_label, c): c for c in sorted(todo)}
+        for fut in as_completed(futures):
+            cat = futures[fut]
+            try:
+                specs[cat] = fut.result()
+                log(f"  [done]  {cat}")
+            except Exception as e:
+                failures.append(cat)
+                log(f"  [sub-theme labels failed] {cat}: {str(e)[:150]}")
+    if failures:
+        raise RuntimeError("sub-theme map labels failed for: " + ", ".join(sorted(failures)))
+    with open(os.path.join(topic_dir, imap.SUBTHEME_SPEC_FILE), "w", encoding="utf-8") as f:
+        json.dump(dict(sorted(specs.items())), f, ensure_ascii=False, indent=2)
+    return specs
+
+
+def render_subtheme_maps(topic_dir, categories):
+    """Draw each category's saved sub-theme spec to its image."""
+    specs = imap.load_subtheme_specs(topic_dir)
+    missing = [c for c in categories if c not in specs]
+    if missing:
+        raise RuntimeError(f"no sub-theme map spec for: {', '.join(missing)}; "
+                           "run without --images-only first")
+    for cat in categories:
+        if specs[cat] is None:
+            continue
+        if not imap.current_spec(specs[cat]):
+            raise RuntimeError(f"stale sub-theme map for {cat}; refresh narratives first")
+        out = os.path.join(topic_dir, imap.subtheme_image(cat))
+        drawn = imap_figure.render(specs[cat], out)
+        log(f"  Sub-theme map: {cat} — {len(specs[cat]['categories'])} sub-themes, "
+            f"{len(drawn)} arrows -> {out}")
+
+
+def _summary_interaction_hash(path):
+    """The map spec hash the saved executive summary was written from, if any."""
+    if not os.path.exists(path):
+        return None
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f).get("interaction_input_hash")
+
+
+def render_interaction_map(topic_dir):
+    """Draw the saved spec to the topic's interaction-map image."""
+    with open(os.path.join(topic_dir, imap.SPEC_FILE), "r", encoding="utf-8") as f:
+        spec = json.load(f)
+    if not imap.current_spec(spec):
+        raise RuntimeError("stale category map; refresh narratives first")
+    out = os.path.join(topic_dir, imap.IMAGE_FILE)
+    drawn = imap_figure.render(spec, out)
+    log(f"\n--- Category interaction map: {len(spec['categories'])} categories, "
+        f"{len(drawn)} arrows -> {out}")
+
+
+# ═══════════════════════════════════════════
 # Main
 # ═══════════════════════════════════════════
 
 def _run_timeline(topic="ai4s", *, candidates=3, narrative_only=False,
                    images_only=False, main_only=False, category_only=False,
                    categories=None, mode="all", force_narrative=False,
-                   refresh_main=False):
+                   refresh_main=False, interaction_map=False):
     """Programmatic entrypoint for generate_timelines.
 
     `mode` is reserved for the api facade (legacy compatibility); the
@@ -1065,6 +1324,9 @@ def _run_timeline(topic="ai4s", *, candidates=3, narrative_only=False,
 
     narratives_path = os.path.join(topic_dir, "_category_narratives.json")
     method_texts_dir = candidates_dir  # method texts saved alongside candidates
+    # Main figure: a timeline, or for single-venue topics a category interaction
+    # map. The saved spec keeps a topic on the map in later runs.
+    use_map = interaction_map or os.path.exists(os.path.join(topic_dir, imap.SPEC_FILE))
 
     # Image-only must consume persisted narrative artifacts only.  In
     # particular, do not invoke an Anthropic narrative builder to fill a
@@ -1097,7 +1359,11 @@ def _run_timeline(topic="ai4s", *, candidates=3, narrative_only=False,
 
     if images_only:
         missing_methods = []
-        if not main_only:
+        if not main_only and use_map:
+            specs = imap.load_subtheme_specs(topic_dir)
+            missing_methods.extend(f"{os.path.join(topic_dir, imap.SUBTHEME_SPEC_FILE)}: {cat}"
+                                   for cat in target_cats if cat not in specs)
+        elif not main_only:
             missing_methods.extend(
                 os.path.join(method_texts_dir, f"_method_text_{category_slug(cat)}.txt")
                 for cat in target_cats
@@ -1105,7 +1371,8 @@ def _run_timeline(topic="ai4s", *, candidates=3, narrative_only=False,
                     method_texts_dir, f"_method_text_{category_slug(cat)}.txt"))
             )
         if not category_only:
-            main_method = os.path.join(method_texts_dir, "_method_text_main.txt")
+            main_method = (os.path.join(topic_dir, imap.SPEC_FILE) if use_map
+                           else os.path.join(method_texts_dir, "_method_text_main.txt"))
             if not os.path.exists(main_method):
                 missing_methods.append(main_method)
         if missing_methods:
@@ -1161,13 +1428,17 @@ def _run_timeline(topic="ai4s", *, candidates=3, narrative_only=False,
             caption_path = os.path.join(method_texts_dir, f"_caption_{slug}.txt")
             if (not force_narrative and cached
                     and cached.get("_input_hash") == input_hash
+                    and cached.get("_venue_version") == (imap.SPEC_VERSION if use_map else None)
                     and os.path.exists(method_path)):
                 log(f"  [cache]  {cat_name} ({len(papers)} papers) — input unchanged, reusing narrative")
                 return cached
 
             log(f"  [start] {cat_name} ({len(papers)} papers)")
-            method_text, caption, summary = build_category_narrative(papers, topic, cat_name)
+            options = {"interaction_map": True} if use_map else {}
+            method_text, caption, summary = build_category_narrative(papers, topic, cat_name, **options)
             summary["_input_hash"] = input_hash
+            if use_map:
+                summary["_venue_version"] = imap.SPEC_VERSION
             with open(method_path, "w", encoding="utf-8") as f:
                 f.write(method_text)
             with open(caption_path, "w", encoding="utf-8") as f:
@@ -1189,6 +1460,8 @@ def _run_timeline(topic="ai4s", *, candidates=3, narrative_only=False,
                     if s is not None:
                         summary_by_cat[c] = s
                 except Exception as e:
+                    if use_map:
+                        raise RuntimeError(f"category narrative failed for {c}") from e
                     log(f"  [category narrative failed] {c}: {str(e)[:150]}")
 
         # A scoped run (--categories) must not discard the other categories'
@@ -1207,6 +1480,16 @@ def _run_timeline(topic="ai4s", *, candidates=3, narrative_only=False,
             if cat_papers.get(cat_name):
                 summary_by_cat[cat_name] = cached
 
+        if use_map:
+            expected = set(cat_papers) - {"Other"}
+            missing = sorted(c for c in expected if c not in summary_by_cat or
+                             summary_by_cat[c].get("category") != c or
+                             summary_by_cat[c].get("paper_count") != len(cat_papers[c]) or
+                             summary_by_cat[c].get("_venue_version") != imap.SPEC_VERSION or
+                             summary_by_cat[c].get("_input_hash") != category_input_hash(cat_papers[c]))
+            if not expected or missing:
+                raise RuntimeError(f"incomplete venue category narratives; refresh all categories: {missing}")
+
         # 결정적 순서: 카테고리명 정렬. `_input_hash` 가 들어간 캐시판은 디스크에
         # 저장하고, downstream(main narrative / executive summary) 에는 캐시
         # 메타키를 제거한 깨끗한 사본을 넘긴다 (프롬프트 오염 방지).
@@ -1222,27 +1505,42 @@ def _run_timeline(topic="ai4s", *, candidates=3, narrative_only=False,
 
         main_method_path = os.path.join(method_texts_dir, "_method_text_main.txt")
         exec_summary_path = os.path.join(topic_dir, "_timeline_narrative.json")
+        spec = None
+        if use_map:
+            log("\n--- Sub-theme interaction maps ---")
+            ensure_subtheme_map_specs(topic, cat_papers, topic_dir, target_cats,
+                                      force=force_narrative)
+            render_subtheme_maps(topic_dir, target_cats)
+        if not category_only and use_map:
+            log("\n--- Category interaction map spec ---")
+            spec = ensure_interaction_map_spec(topic, topic_papers, topic_dir,
+                                               force=force_narrative or refresh_main)
+            render_interaction_map(topic_dir)
         synthesis_needed = (
             bool(regenerated) or force_narrative or refresh_main
-            or not os.path.exists(main_method_path)
+            or (not use_map and not os.path.exists(main_method_path))
             or not os.path.exists(exec_summary_path)
+            or (spec is not None
+                and _summary_interaction_hash(exec_summary_path) != spec["input_hash"])
         )
         if not category_only and not synthesis_needed:
             log("\n[cache] no category narrative changed — main narrative and "
                 "executive summary reused (no Opus call)")
 
         if not category_only and synthesis_needed:
-            log("\n--- Main narrative (from category summaries) ---")
-            method_text, caption = build_main_narrative_from_summaries(category_summaries, topic)
-            with open(main_method_path, "w", encoding="utf-8") as f:
-                f.write(method_text)
-            with open(os.path.join(method_texts_dir, "_caption_main.txt"), "w", encoding="utf-8") as f:
-                f.write(caption)
-            log("Main narrative saved.")
+            if not use_map:
+                log("\n--- Main narrative (from category summaries) ---")
+                method_text, caption = build_main_narrative_from_summaries(category_summaries, topic)
+                with open(main_method_path, "w", encoding="utf-8") as f:
+                    f.write(method_text)
+                with open(os.path.join(method_texts_dir, "_caption_main.txt"), "w", encoding="utf-8") as f:
+                    f.write(caption)
+                log("Main narrative saved.")
 
             log("\n--- Executive summary (Korean) ---")
-            exec_summary = build_executive_summary(category_summaries, topic)
-            save_timeline_narrative(topic_dir, exec_summary, category_summaries)
+            exec_summary = build_executive_summary(category_summaries, topic, spec)
+            save_timeline_narrative(topic_dir, exec_summary, category_summaries,
+                                    interaction_hash=spec and spec["input_hash"])
 
     if narrative_only:
         log("\n--narrative-only: stopping after Step 1.")
@@ -1262,8 +1560,8 @@ def _run_timeline(topic="ai4s", *, candidates=3, narrative_only=False,
         log(f"Loaded {len(category_summaries)} narratives from {narratives_path}")
 
     image_failures = []
-    # Category timelines
-    if not main_only:
+    # Category timelines (a map topic's category figures are sub-theme maps)
+    if not main_only and not use_map:
         # ThreadPool: PaperBanana (Gemini image) calls per category.
         # 이미지 생성의 fd/cwd 민감 구간은 _PB_GLOBAL_LOCK 으로 직렬화되므로
         # 워커를 여러 개 띄워도 lock 에서 줄을 서기만 한다. default 1 로 두어
@@ -1305,7 +1603,16 @@ def _run_timeline(topic="ai4s", *, candidates=3, narrative_only=False,
                     image_failures.append(f"category:{c}")
                     log(f"  [image failed] {c}: {str(e)[:150]}")
 
-    if not category_only:
+    if use_map:
+        if not run_narratives:  # otherwise Step 1 drew the maps with their specs
+            if not main_only:
+                render_subtheme_maps(topic_dir, target_cats)
+            if not category_only:
+                if not images_only:
+                    ensure_interaction_map_spec(topic, topic_papers, topic_dir,
+                                                force=refresh_main)
+                render_interaction_map(topic_dir)
+    elif not category_only:
         method_path = os.path.join(method_texts_dir, "_method_text_main.txt")
         caption_path = os.path.join(method_texts_dir, "_caption_main.txt")
 
@@ -1363,12 +1670,16 @@ def main():
                         help="narrative 입력 해시 캐시 무시하고 모든 카테고리 narrative 강제 재생성")
     parser.add_argument("--refresh-main", action="store_true",
                         help="regenerate the main narrative from cached category summaries before rendering")
+    parser.add_argument("--interaction-map", action="store_true",
+                        help="main figure = category interaction map instead of a timeline "
+                             "(single-venue topics); kept for the topic in later runs")
     args = parser.parse_args()
     _run_timeline(topic=args.topic, candidates=args.candidates,
                   narrative_only=args.narrative_only,
                   images_only=args.images_only, main_only=args.main_only,
                   category_only=args.category_only, categories=args.categories,
-                  force_narrative=args.force_narrative, refresh_main=args.refresh_main)
+                  force_narrative=args.force_narrative, refresh_main=args.refresh_main,
+                  interaction_map=args.interaction_map)
 
 
 if __name__ == "__main__":

@@ -238,6 +238,19 @@ function controlledProviderStream(backend) {
   };
 }
 
+// serve_local /api/local-llm relays oMLX's OpenAI-compatible responses:
+// SSE chunks (split mid-event on purpose) when streaming, JSON otherwise.
+function localChatResponse(body, text) {
+  if (!body.stream) return completionResponse(text);
+  const half = Math.ceil(text.length / 2);
+  return eventStreamResponse([
+    providerDelta("openai", text.slice(0, half)),
+    providerDelta("openai", text.slice(half)),
+    { choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+    "[DONE]",
+  ], 7);
+}
+
 function completionResponse(text) {
   return jsonResponse({ choices: [{ message: { content: text } }] });
 }
@@ -292,11 +305,27 @@ function denseFixture(marker) {
 function makeHarness(indices, options = {}) {
   const queue = indices.slice();
   let loadedIndex;
-  const stats = { calls: [], providerBodies: [], statuses: [], prompts: [] };
+  const stats = { calls: [], providerBodies: [], localBodies: [], statuses: [], prompts: [] };
   const document = makeDocument(stats);
+  if (options.localToggle) document.getElementById("deep-local").checked = true;
   const fetchImpl = async (url, init = {}) => {
     const target = String(url);
     stats.calls.push({ url: target, init });
+    if (target === "_search_index.offline.json") {
+      if (!options.offlineIndex) return jsonResponse({ error: "not found" }, 404);
+      loadedIndex = options.offlineIndex;
+      return jsonResponse(loadedIndex);
+    }
+    if (target === "offline-index.bin") return binaryResponse([127, 0]);
+    if (target === "/api/local-llm") {
+      if (init.method !== "POST") {
+        return options.localInfo ? jsonResponse(options.localInfo) : jsonResponse({ error: "oMLX down" }, 503);
+      }
+      const body = JSON.parse(init.body);
+      stats.localBodies.push(body);
+      if (options.localResponse) return options.localResponse(body, stats.localBodies.length);
+      return localChatResponse(body, options.answer || "로컬 근거 답변 [ref:1]");
+    }
     if (target === "_search_index.json") {
       if (!queue.length) throw new Error("unexpected extra index request");
       loadedIndex = queue.shift();
@@ -327,12 +356,13 @@ function makeHarness(indices, options = {}) {
     throw new Error("unexpected fetch: " + target);
   };
 
-  const key = options.key || "sk-test-byok-not-a-credential";
+  const key = options.key ?? "sk-test-byok-not-a-credential";
   const storage = new Map([["_LLM_KEY", key]]);
   const context = {
     console,
     document,
     fetch: fetchImpl,
+    location: { hostname: options.hostname || "example.test" },
     localStorage: {
       getItem(key) { return storage.get(key) || ""; },
       setItem(key, value) { storage.set(key, String(value)); },
@@ -368,6 +398,8 @@ function makeHarness(indices, options = {}) {
       retrieveSeeds,
       runDeepResearch,
       deepRequestStop,
+      deepLoadLocalLLM,
+      fitLocalUser,
       state: () => ({
         index: DEEP.index,
         mode: DEEP.retrievalMode || '',
@@ -677,6 +709,177 @@ console.log("[12] retired Deeper workers cannot join a retry or overwrite its ca
   output.end();
   await pending;
   assert(h.api.state().answer === "재시도한 종합 결과 [ref:1][ref:2].", "only the retry's report is published");
+}
+
+function offlineFixture() {
+  const value = denseFixture("hybrid");
+  value.model = "qwen3-embedding:test";
+  value.emb_file = "offline-index.bin";
+  return value;
+}
+
+console.log("[13] loopback pages prefer the offline index and embed with its model");
+{
+  const h = makeHarness([denseFixture("hybrid")], { hostname: "localhost", offlineIndex: offlineFixture() });
+  await h.api.runDeepResearch("vector retrieval");
+  const urls = h.stats.calls.map((call) => call.url);
+  const embed = h.stats.calls.find((call) => call.url === "/api/embed");
+  assert(urls[0] === "_search_index.offline.json" && !urls.includes("_search_index.json"), "loopback loads the offline index instead of the published one");
+  assert(urls.includes("offline-index.bin") && !urls.includes("legacy-index.bin"), "the offline sidecar named by the offline index is loaded");
+  assert(embed && JSON.parse(embed.init.body).model === "qwen3-embedding:test", "query embedding requests the offline index model");
+  assert(h.api.state().answer.includes("Grounded result"), "offline retrieval reaches the answer provider");
+}
+{
+  const h = makeHarness([denseFixture("hybrid")], { hostname: "localhost" });
+  await h.api.runDeepResearch("vector retrieval");
+  const urls = h.stats.calls.map((call) => call.url);
+  assert(urls[0] === "_search_index.offline.json" && urls[1] === "_search_index.json", "missing offline index falls back to the published index");
+  assert(h.api.state().answer.includes("Grounded result"), "fallback index still answers");
+}
+{
+  const h = makeHarness([denseFixture("hybrid")], { offlineIndex: offlineFixture() });
+  await h.api.runDeepResearch("vector retrieval");
+  assert(!h.stats.calls.some((call) => call.url === "_search_index.offline.json"), "a deployed (non-loopback) page never requests the offline index");
+}
+
+const LOCAL_INFO = { model: "Qwen4-test", context_window: 32768 };
+
+async function localHarness(options = {}) {
+  const h = makeHarness([sparseFixture()], { hostname: "localhost", localToggle: true, key: "", localInfo: LOCAL_INFO, ...options });
+  await h.api.deepLoadLocalLLM();
+  return h;
+}
+
+console.log("[14] local Qwen4 toggle answers through the serve_local oMLX proxy without a key");
+{
+  const h = await localHarness();
+  await h.api.runDeepResearch("protein catalyst");
+  const body = h.stats.localBodies[0];
+  assert(h.stats.prompts.length === 0, "no API key prompt when the local backend is selected");
+  assert(h.stats.providerBodies.length === 0, "no cloud provider is contacted");
+  assert(!h.stats.calls.some((c) => c.url.includes("11434") || c.url.includes("8001")), "the page talks only to the same-origin proxy, never to a model server");
+  assert(body && body.stream === true && typeof body.system === "string" && !("model" in body) && !("api_key" in body),
+    "basic Deep streams through the proxy and sends neither model nor key");
+  assert(body.max_tokens <= LOCAL_INFO.context_window / 2, "output is capped to half the reported context window");
+  assert(body.user.includes("Protein folding catalyst discovery"), "local answer is grounded with the matched chunk");
+  assert(h.api.state().answer === "로컬 근거 답변 [ref:1]", "fragmented SSE deltas are assembled into the answer");
+}
+{
+  const h = await localHarness({
+    localResponse: (body) => {
+      if (body.stream) return localChatResponse(body, "로컬 종합 리포트 [ref:1][ref:2].");
+      if (body.max_tokens === 800) return localChatResponse(body, '["protein climate"]');
+      if (body.max_tokens === 1500) return localChatResponse(body, JSON.stringify([
+        { title: "첫 단락", refs: [1] }, { title: "둘째 단락", refs: [2] },
+      ]));
+      return localChatResponse(body, "로컬 단락 [ref:1][ref:2].");
+    },
+  });
+  h.document.getElementById("deep-deeper").checked = true;
+  await h.api.runDeepResearch("protein climate");
+  const planners = h.stats.localBodies.filter((b) => !b.stream);
+  assert(h.stats.providerBodies.length === 0 && h.stats.prompts.length === 0, "Deeper with local Qwen4 never contacts a cloud provider or asks for a key");
+  assert(planners.length >= 4, "Deeper planners and both section writers run on the local model");
+  assert(h.api.state().answer === "로컬 종합 리포트 [ref:1][ref:2].", "the local assembler output becomes the Deeper report");
+}
+{
+  // oMLX is available but the box is not ticked: the cloud key answers.
+  const h = makeHarness([sparseFixture()], { hostname: "localhost", localInfo: LOCAL_INFO });
+  await h.api.deepLoadLocalLLM();
+  await h.api.runDeepResearch("protein catalyst");
+  assert(h.stats.localBodies.length === 0 && h.stats.providerBodies.length === 1, "an available but unticked local model is never used");
+}
+{
+  // Unticked and no cloud key: the reader is asked for a key, not routed local.
+  const h = makeHarness([sparseFixture()], { hostname: "localhost", localInfo: LOCAL_INFO, key: "", prompt: () => null });
+  await h.api.deepLoadLocalLLM();
+  await h.api.runDeepResearch("protein catalyst");
+  assert(h.stats.prompts.length === 1 && h.stats.localBodies.length === 0, "without the tick a missing key prompts instead of falling back to the local model");
+  assert(h.api.state().answer === "" && !h.api.state().running, "declining the key prompt ends the run without a local answer");
+}
+{
+  const h = makeHarness([sparseFixture()], { localToggle: true, localInfo: LOCAL_INFO });
+  await h.api.deepLoadLocalLLM();
+  await h.api.runDeepResearch("protein catalyst");
+  assert(!h.stats.calls.some((c) => c.url === "/api/local-llm"), "a deployed page never probes the local proxy");
+  assert(h.stats.providerBodies.length === 1, "off loopback the toggle is ignored and the cloud key is used");
+}
+{
+  const h = makeHarness([sparseFixture()], { hostname: "localhost", localToggle: true });
+  await h.api.deepLoadLocalLLM();
+  await h.api.runDeepResearch("protein catalyst");
+  assert(h.stats.localBodies.length === 0 && h.stats.providerBodies.length === 1, "when oMLX is unavailable the toggle has no effect and the cloud key answers");
+}
+{
+  const h = await localHarness({ localResponse: () => { throw new TypeError("Failed to fetch"); } });
+  await h.api.runDeepResearch("protein catalyst");
+  assert(h.stats.statuses.some((s) => s.includes("serve_local")), "an unreachable local proxy is reported as such");
+  assert(h.api.state().answer === "" && !h.api.state().running, "an unreachable proxy leaves no answer and no active run");
+}
+
+{
+  // Enter pressed while the oMLX probe is still in flight: the run waits
+  // for it instead of prompting for an API key, and a second Enter is ignored.
+  const h = makeHarness([sparseFixture()], { hostname: "localhost", localToggle: true, key: "", localInfo: LOCAL_INFO });
+  h.api.deepLoadLocalLLM();
+  const first = h.api.runDeepResearch("protein catalyst");
+  const second = h.api.runDeepResearch("protein catalyst");
+  await Promise.all([first, second]);
+  assert(h.stats.prompts.length === 0, "an early run waits for the local probe instead of asking for a key");
+  assert(h.stats.localBodies.length === 1, "a second Enter during the probe does not start a second run");
+}
+
+{
+  // The model server goes away after planning (e.g. it is restarted): every
+  // section fails, and the run must say so instead of finishing empty.
+  const h = await localHarness({
+    localResponse: (body) => {
+      if (body.max_tokens === 800) return localChatResponse(body, '["protein climate"]');
+      if (body.max_tokens === 1500) return localChatResponse(body, JSON.stringify([{ title: "단락", refs: [1] }]));
+      return jsonResponse({ error: "로컬 Qwen(oMLX) 연결 실패" }, 503);
+    },
+  });
+  h.document.getElementById("deep-deeper").checked = true;
+  await h.api.runDeepResearch("protein climate");
+  assert(h.api.state().answer === "" && !h.api.state().running, "all sections failing leaves no fabricated report");
+  assert(h.stats.statuses.some((s) => s.includes("모든 단락 작성이 실패")), "all sections failing is reported as a failure");
+  assert(!h.stats.localBodies.some((b) => b.stream), "the assembler is not called with empty drafts");
+}
+
+console.log("[15] local prompts are fitted to the context window");
+{
+  const h = await localHarness();
+  const user = "Excerpts:\n\n[1] AAAA\n\n---\n\n[2] BBBBBBBB\n\n---\n\n[3] CCCCCCCC\n\n---\nQuestion: q";
+  const tail = "\n\n---\nQuestion: q";
+  assert(h.api.fitLocalUser(user, user.length) === user, "a prompt within budget is unchanged");
+  const fitted = h.api.fitLocalUser(user, user.length - 5);
+  assert(fitted === "Excerpts:\n\n[1] AAAA\n\n---\n\n[2] BBBBBBBB" + tail, "trailing evidence blocks are dropped first and the question survives");
+  assert(h.api.fitLocalUser(user, ("Excerpts:\n\n[1] AAAA" + tail).length) === "Excerpts:\n\n[1] AAAA" + tail, "the first block is kept when it alone fits");
+  assert(h.api.fitLocalUser(user, 10) === null, "an unfittable prompt is refused instead of cut mid-block");
+  assert(h.api.fitLocalUser("no separators ".repeat(10), 20) === null, "a prompt without evidence blocks is never truncated blindly");
+}
+{
+  // oMLX counts more tokens than the estimate: the proxy relays its 400 and
+  // the client refits once from the reported token count.
+  const sent = [];
+  const h = await localHarness({
+    localResponse: (body, n) => {
+      sent.push(body.user);
+      if (n === 1) {
+        // Report a count that leaves room for exactly the first block + question.
+        const blocks = body.user.split("\n\n---\n\n");
+        const keep = body.user.length - blocks[blocks.length - 1].length;
+        const tailLen = body.user.length - body.user.lastIndexOf("\n\n---\n");
+        const tokens = Math.ceil((body.system.length + body.user.length) * (32768 - body.max_tokens - 512) / (body.system.length + keep + tailLen) * 0.95);
+        return jsonResponse({ error: { message: "Prompt is too long: " + tokens + " tokens > 32768 maximum context length", code: "context_length_exceeded" } }, 400);
+      }
+      return localChatResponse(body, "줄인 근거 답변 [ref:1]");
+    },
+  });
+  await h.api.runDeepResearch("protein catalyst climate");
+  assert(sent.length === 2 && sent[1].length < sent[0].length, "a context-length rejection is retried once with less evidence");
+  assert(sent[1].endsWith("Question: protein catalyst climate"), "the retried prompt still ends with the question");
+  assert(h.api.state().answer === "줄인 근거 답변 [ref:1]", "the refitted request produces the answer");
 }
 
 if (failures) {

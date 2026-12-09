@@ -9,7 +9,9 @@ Gemini 키로 프록시해 로컬 미리보기에서도 검색이 동작하게 �
 - GET                 → docs/ 정적 파일 (mime 자동, 디렉토리는 index.html)
 - POST /api/embed     → {"text": ...} → gemini-embedding-001 (768d,
                         taskType RETRIEVAL_QUERY) → L2 정규화 후
-                        {"embedding": [...], "model": ..., "dim": 768}
+                        {"embedding": [...], "model": ..., "dim": 768}.
+                        {"model": "qwen3-embedding:..."} 요청은 오프라인 인덱스용으로
+                        로컬 Ollama 에서 임베딩한다 (lib.local_embed).
 - POST /api/audio-email → Resend 포워딩 (worker/index.js 와 동일). 운영자
                         RESEND_API_KEY 로 MP3 첨부 메일 발송. 키 없으면 503
                         → UI 가 다운로드로 폴백.
@@ -50,6 +52,9 @@ try:
 except Exception:
     load_config = None
 from lib.credentials import CredentialsError, resolve_credential
+from lib import local_llm
+from lib.local_embed import LOCAL_EMBED_MODEL
+from lib.local_embed import embed_query as local_embed_query
 
 # Gemini 임베딩 설정 (인덱스 빌드와 동일 — RETRIEVAL_QUERY 만 다르다).
 GEMINI_MODEL = "gemini-embedding-001"
@@ -228,6 +233,12 @@ class LocalHandler(SimpleHTTPRequestHandler):
                 "service": "paper-curation-serve-local",
             })
             return
+        if route == "/api/local-llm":
+            try:
+                self._send_json(200, local_llm.model_info())
+            except local_llm.LocalLLMError as e:
+                self._send_json(503, {"error": str(e)})
+            return
         # .html 은 env→config 키를 즉석 주입해 서빙한다 (Audio Overview _GEMINI_KEY,
         # 로컬 이메일 _LOCAL_EMAILS). baked 상태(배포 strip 후 미복원 등)와 무관하게
         # 로컬에서 동작하게 한다. 그 외 파일은 표준 정적 서빙.
@@ -270,6 +281,8 @@ class LocalHandler(SimpleHTTPRequestHandler):
         route = self.path.split("?", 1)[0]
         if route == "/api/embed":
             self._handle_embed()
+        elif route == "/api/local-llm":
+            self._handle_local_llm()
         elif route == "/api/citedby-answer":
             self._handle_citedby_answer()
         elif route == "/api/audio-email":
@@ -474,6 +487,17 @@ class LocalHandler(SimpleHTTPRequestHandler):
             self._send_json(400, {"error": "missing 'text'"})
             return
 
+        # 오프라인 인덱스(build_offline_index)는 로컬 Ollama 모델로 임베딩돼 있다.
+        # 브라우저가 로드한 인덱스의 model 을 보내므로 같은 모델로 질의를 임베딩한다.
+        if req.get("model") == LOCAL_EMBED_MODEL:
+            try:
+                vec = local_embed_query(text)
+            except Exception as e:
+                self._send_json(502, {"error": f"로컬 임베딩 실패 (Ollama 실행 여부 확인): {e}"})
+                return
+            self._send_json(200, {"embedding": vec, "model": LOCAL_EMBED_MODEL, "dim": len(vec)})
+            return
+
         api_key = resolve_google_key()
         if not api_key:
             self._send_json(503, {
@@ -496,6 +520,53 @@ class LocalHandler(SimpleHTTPRequestHandler):
             return
 
         self._send_json(200, {"embedding": vec, "model": GEMINI_MODEL, "dim": len(vec)})
+
+    # ── 오프라인 답변: local model(oMLX) 프록시 — Deep 패널에서 체크했을 때만 호출됨 ──
+    #
+    # oMLX 는 bearer 키를 요구한다. 키를 브라우저로 내리지 않고 여기서 붙여
+    # 중계한다. 스트림은 OpenAI SSE 바이트를 그대로 흘려보내고, oMLX 의 HTTP
+    # 오류(예: 400 context_length_exceeded)는 상태코드와 본문을 그대로 전달해
+    # 클라이언트가 근거를 줄여 다시 보낼 수 있게 한다.
+    def _handle_local_llm(self):
+        try:
+            req = json.loads(self._read_body() or b"{}")
+        except Exception as e:
+            self._send_json(400, {"error": f"invalid JSON body: {e}"})
+            return
+        system, user = req.get("system"), req.get("user")
+        max_tokens, stream = req.get("max_tokens"), req.get("stream")
+        if (not isinstance(system, str) or not isinstance(user, str) or not user.strip()
+                or not isinstance(max_tokens, int) or isinstance(max_tokens, bool)
+                or max_tokens < 1 or not isinstance(stream, bool)):
+            self._send_json(400, {"error": "system, user, max_tokens, stream 이 필요합니다"})
+            return
+        try:
+            upstream = local_llm.open_chat(system, user, max_tokens, stream)
+        except urllib.error.HTTPError as e:
+            body = e.read()
+            self.send_response(e.code)
+            self.send_header("Content-Type", e.headers.get("Content-Type", "application/json"))
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        except (local_llm.LocalLLMError, OSError) as e:
+            self._send_json(503, {"error": f"local model(oMLX) 연결 실패: {e}"})
+            return
+        with upstream:
+            self.send_response(200)
+            self.send_header("Content-Type", upstream.headers.get("Content-Type", "application/json"))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            try:
+                while True:
+                    chunk = upstream.read1(65536)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                return  # 중단 — upstream 을 닫아 oMLX 생성도 멈춘다
 
     # ── Audio Overview 이메일 발송 (Resend 포워딩) ──────────────────────────
     def _parse_multipart(self):
@@ -624,6 +695,9 @@ def main():
     has_key = bool(resolve_google_key())
     print(f"docs/ 서빙 + /api/embed → Gemini ({GEMINI_MODEL}, {EMBED_DIM}d) 프록시")
     print(f"Gemini 키: {'감지됨' if has_key else '없음 (검색 임베딩 비활성 — 키 설정 필요)'}")
+    print(f"오프라인 인덱스(_search_index.offline.json)가 있는 토픽은 로컬 Ollama "
+          f"({LOCAL_EMBED_MODEL})로 검색합니다. Deep 패널에서 'local model' 을 체크한 답변만 "
+          f"oMLX {local_llm.LOCAL_LLM_MODEL} 이 만듭니다.")
     print(f"열기: {url}")
     if (DOCS_DIR / "_cross" / "index.html").exists():
         print(f"통합 Deep Research (로컬 전용): http://localhost:{args.port}/_cross/")

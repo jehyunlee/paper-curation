@@ -188,9 +188,9 @@ python pipeline/run_feature.py --request /absolute/path/review.request.json --ex
 
 | 리뷰 제공자 | 기본 모델 | 선택 |
 |---|---|---|
-| `anthropic` | `claude-sonnet-5` | 기본값 |
+| `anthropic` | `claude-sonnet-5-5` | 기본값 |
 | `openai` | `gpt-5` | 명시적 선택 |
-| `google` | `gemini-3.1-pro-preview` | 명시적 선택 |
+| `google` | `gemini-4-neon` | 명시적 선택 |
 
 제공자를 바꾸면 최상위 `credential_ref`도 동일 제공자로 바꾼다. 직접 `local_review.py`를 실행할 때는
 `params.request` 안의 객체에 `provider`, `credential_ref`, `budget`을 넣은 평평한 요청을 사용한다.
@@ -199,14 +199,14 @@ python pipeline/run_feature.py --request /absolute/path/review.request.json --ex
 ### 3.2 근거 기반 요약과 채팅
 
 `summary`는 질문 생략 시 요약을, `chat`은 `question`을 반드시 요구한다. 두 기능은 Anthropic,
-OpenAI, Google 또는 로컬 loopback Ollama를 지원한다. `comparison`은 최소 두 source가 필요하고 Ollama를
+OpenAI, Google 또는 로컬 loopback `local` 모델(oMLX)을 지원한다. `comparison`은 최소 두 source가 필요하고 `local`을
 지원하지 않는다. 입력 원문은 요청 파일에 포함되므로 민감한 원문을 공유 저장소에 커밋하지 않는다.
 
 ```json
 {
   "schema_version": 1,
   "feature": "chat",
-  "provider": "ollama",
+  "provider": "local",
   "params": {
     "sources": [
       {"id": "paper-a", "title": "__TITLE__", "text": "__LOCAL_EXCERPT__"}
@@ -218,12 +218,12 @@ OpenAI, Google 또는 로컬 loopback Ollama를 지원한다. `comparison`은 �
 }
 ```
 
-로컬 Ollama는 loopback에서 처리되며 cloud API 키가 필요 없다. cloud 제공자를 선택하면 최상위에
+`local` 모델은 loopback의 oMLX에서 처리되며 cloud API 키가 필요 없다(oMLX 키는 `OMLX_API_KEY` 또는 키체인 `omlx-local`). cloud 제공자를 선택하면 최상위에
 `credential_ref`와 필요 시 `budget`을 추가한다. `max_input_chars`는 1–1,000,000, `max_output_tokens`는
 1–32,000 범위다. 모델이 원문 근거 인용을 만들지 못하면 텍스트 작업은 답변을 성공으로 가장하지 않는다.
 
 위 JSON을 `chat.request.json`으로 저장하고 아래처럼 실행한다. `summary`는 `feature`를 `summary`로
-바꾸고 질문을 요약 요청으로 수정하면 된다. 로컬 모델 `qwen3.8:27b-mlx`와 Ollama 서버가 준비되어 있어야 한다.
+바꾸고 질문을 요약 요청으로 수정하면 된다. oMLX 서버에 `Qwen4-35B-A3B-oQ4e-mtp`이 떠 있어야 한다.
 
 ```bash
 python pipeline/run_feature.py --request chat.request.json

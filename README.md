@@ -16,7 +16,7 @@
 | 경로 | 무엇을 | 필요한 것 | 어디에서 |
 |------|--------|-----------|----------|
 | **Read** | 생성된 리뷰·검색·타임라인 열람, 공개 기관표·보고서 내보내기 | 키 없음 | 웹 사이트 · Zotero 우클릭 **Review HTML 열기** · 기능 모듈 |
-| **AI** | PDF 리뷰, 근거 기반 요약·질의·비교, AI Chat | 선택한 제공자 (Anthropic 기본 / OpenAI / Google, 요약·질의는 로컬 Ollama 가능) | Zotero 우클릭 **Review 생성** · **Paper Curation 기능 모듈** · CLI |
+| **AI** | PDF 리뷰, 근거 기반 요약·질의·비교, AI Chat | 선택한 제공자 (Anthropic 기본 / OpenAI / Google, 요약·질의는 로컬 oMLX 모델 가능) | Zotero 우클릭 **Review 생성** · **Paper Curation 기능 모듈** · CLI |
 | **Collection** | 검색 색인·지표·서지 DB·오디오·타임라인, Zotero 동기화·배포·이메일, 컬렉션 전체 처리 | 기능별 요구조건, 명시적 확인 | 기능 모듈 **컬렉션 관리 / 선택 기능** 탭 · `run_feature.py` · `run_full.py` |
 
 독립 기능 모듈과 CLI 작업은 **계획(요구조건·전송 대상·비용) → 확인 → 실행** 순서입니다.
@@ -174,7 +174,7 @@ OS keyring보다 우선하며, 없으면 `credential:<provider>` 참조가 OS ke
 
 1. [Paper Curio 최신 릴리스](https://github.com/jehyunlee/paper-curio/releases/latest)에서 **사용 중인 Zotero 버전에 맞는 XPI**를 받아 Zotero **Tools → Plugins**에서 설치합니다 — Zotero 10은 `paper-curio-zotero10.xpi`, Zotero 9(7·8 포함)는 `paper-curio-zotero9.xpi`. 릴리스마다 두 파일이 함께 나오며 기능은 동일합니다.
 2. Zotero **Settings → Paper Curio → 출력 위치**에 위 체크아웃 경로를 넣습니다(Python 경로는 비우면 `py312`).
-3. **Settings → Paper Curio → API 키**에서 선택한 리뷰 제공자의 키를 **OS 키 저장소에 저장**합니다. 관련 논문 설명은 리뷰 기본값과 같은 Anthropic Sonnet 5(`claude-sonnet-5`)를 사용하므로, 리뷰에 OpenAI/Google을 골라도 Anthropic 자격증명이 필요합니다(`ANTHROPIC_API_KEY` 또는 `credential:anthropic`).
+3. **Settings → Paper Curio → API 키**에서 선택한 리뷰 제공자의 키를 **OS 키 저장소에 저장**합니다. 관련 논문 설명은 Anthropic Sonnet 5(`claude-sonnet-5`)를 사용하므로, 리뷰에 OpenAI/Google을 골라도 Anthropic 자격증명이 필요합니다(`ANTHROPIC_API_KEY` 또는 `credential:anthropic`).
 4. 논문 항목 우클릭 → **paper-curation Review 생성**을 누르면 내부 준비 상태·자격증명 검사 후 즉시 시작합니다. 비모달 진행 창은 최종 상태까지 열려 있어 Zotero에서 읽기·가져오기를 계속할 수 있습니다. 실행 중 같은 메뉴를 다시 누르면 현재 생성 중임을 보여 주고 **대기**(기본값) 또는 **처음부터 다시 시작**을 고릅니다. 다시 시작을 고르면 진행 창은 기다리는 동안 재시작 중을 표시합니다. 현재 Python 단계가 원자적 게시를 안전하게 마친 뒤 이전 작업과 예약 정리를 끝내고, 같은 논문과 아직 처리하지 않은 선택 항목을 덮어써 캐시 없이 다시 생성합니다. 중복 생성은 시작하지 않으며 이미 발생한 API 비용은 환불되지 않습니다. 요약·질의·비교 등은 우클릭 **Paper Curation 기능 모듈**에서 계획 확인 후 실행합니다.
 
 화면별 설정 항목과 상태 메시지 해석은 **[활용 매뉴얼](docs/user-guide.md)** 을 따릅니다.
@@ -203,8 +203,8 @@ python pipeline/refresh_paper_connections.py --slug SLUG --execute
 `params: {"slug":"SLUG"}`를 사용합니다. 후보 검색은 로컬이지만 설명에는 양쪽 논문의
 `text.md`와 Anthropic 자격증명이 필요하며, 설명 캐시 미스 시 유료 호출이 발생합니다.
 
-기본 리뷰는 Anthropic Sonnet 5이며 자동 fallback이 없습니다. OpenAI와 Google은
-명시적으로 고르는 provider입니다. Ollama `qwen3.8:27b-mlx`는 요약·대화 전용이며
+기본 리뷰는 Anthropic Sonnet 5.5이며 자동 fallback이 없습니다. OpenAI와 Google은
+명시적으로 고르는 provider입니다. `local` 제공자(oMLX `Qwen4-35B-A3B-oQ4e-mtp`)는 요약·대화 전용이며
 리뷰 대체가 아닙니다. `provider`, `credential_ref`, `budget`은 요청에서 선택할
 수 있고, 예산의 알 수 없는 요율 또는 상한 초과는 실행을 막습니다. 요청 계획을
 먼저 확인한 뒤에만 `--execute`를 붙이세요.
@@ -223,7 +223,8 @@ ingest하며, `--changed-only --skip-zotero --offline --no-email`로 외부 동�
 
 | 단계 | 모델 | 단가 (입력 / 출력) |
 |------|------|------|
-| 리뷰 기본 제공자 · 인사이트 | `claude-sonnet-5` | $3 / $15 |
+| 리뷰 기본 제공자 | `claude-sonnet-5-5` | $2 / $10 |
+| 인사이트 | `claude-sonnet-5` | $2 / $10 |
 | 같이 보면 좋은 논문 | 후보: SPECTER2 + BM25/RRF · 설명: `claude-sonnet-5` | 후보 검색은 로컬 · 설명 캐시 미스 시 위 Sonnet 요율로 과금 |
 | Figure 검증 (vision judge) | `claude-haiku-4-5` | $1 / $5 |
 | 타임라인 내러티브 | `claude-opus-5` (5) | $5 / $25 |
@@ -232,8 +233,8 @@ ingest하며, `--changed-only --skip-zotero --offline --no-email`로 외부 동�
 
 **편당 리뷰 대략치** — 리뷰 1편은 논문 본문 발췌 + 프롬프트를 입력, 6섹션 한국어 리뷰를 출력합니다. 대략 입력 ~15k · 출력 ~4k 토큰으로 잡으면:
 
-- `15k × $3/1M + 4k × $15/1M ≈ $0.045 + $0.06 = ~$0.11`
-- 관련 논문 설명 비용은 별도입니다. 리뷰와 같은 Sonnet 5 요율을 적용하되, 쌍당 입력은 두 논문 요약 수준(약 2k 토큰)이라 논문 쌍 수·설명 캐시 적중률에 따라 달라지며 위 편당 리뷰 추정치를 그대로 적용할 수 없습니다. 유효한 설명 캐시를 재사용하면 해당 쌍의 LLM 재호출은 없습니다. Figure 검증(Haiku) 비용도 별도입니다.
+- `15k × $2/1M + 4k × $10/1M ≈ $0.03 + $0.04 = ~$0.07` (2026-12 실측 8편 평균: 입력 20.4k · 출력 2.8k 토큰, $0.069)
+- 관련 논문 설명 비용은 별도입니다. Sonnet 5 요율을 적용하되, 쌍당 입력은 두 논문 요약 수준(약 2k 토큰)이라 논문 쌍 수·설명 캐시 적중률에 따라 달라지며 위 편당 리뷰 추정치를 그대로 적용할 수 없습니다. 유효한 설명 캐시를 재사용하면 해당 쌍의 LLM 재호출은 없습니다. Figure 검증(Haiku) 비용도 별도입니다.
 
 **월간 리뷰·타임라인 대략치** — 주간 ~20편(월 ~80편) 사이클 기준, 관련 논문 설명 비용 제외:
 
@@ -251,7 +252,7 @@ ingest하며, `--changed-only --skip-zotero --offline --no-email`로 외부 동�
 |------|-----------|------|
 | Read | 열람 · `institution-export` · `extract` | 생성된 리뷰·검색·타임라인 열람(키 없음), 공개 기관표 내보내기, 로컬 PDF 텍스트·그림 추출 |
 | AI | **구조화 리뷰** `review` | `local_review.py`: PDF에서 텍스트/Figure 추출 → 선택한 제공자가 7개 섹션(Essence·Motivation·Achievement·How·Originality·Limitation & Further Study·Evaluation) 한국어 리뷰 작성. Limitation 아래 Data Artifacts는 [데이터 인위성 지도](https://app.jehyunlee.dev/dataartifact/) 기준으로 논문이 범할 수 있는 오류를 짚음(새로 생성·재생성되는 리뷰에만 포함, 기존 리뷰에 일괄 보강하지 않음) → HTML + 서지 사이드카. Curio Review 생성은 등록과 관련 논문 연결도 수행 |
-| AI | `summary` · `chat` · `comparison` | 선택한 PDF 본문만 근거로 **원문 인용이 붙은 주장**을 생성. 인용을 찾을 수 없는 답변은 거부. 요약·질의는 로컬 Ollama 가능 |
+| AI | `summary` · `chat` · `comparison` | 선택한 PDF 본문만 근거로 **원문 인용이 붙은 주장**을 생성. 인용을 찾을 수 없는 답변은 거부. 요약·질의는 로컬 oMLX 모델 가능 |
 | AI | **AI Chat / Citedby** | PDF와 멀티턴 대화, 인용 계보 분석 — Zotero 플러그인의 기존 기능 |
 | Collection | `keyword-search` · `semantic-search` | BM25 색인·조회(키 없음) / Gemini 임베딩 hybrid 색인·조회(Google 키) |
 | Collection | `metrics` · `bibliography-update` | 피인용·레퍼런스 누적, 서지 DB·기관 귀속 반영(기본 offline) |
@@ -297,7 +298,7 @@ Review 생성은 등록된 리뷰의 관련 논문 연결만 수행하며, 나�
 2. **구조화 리뷰** — Claude가 6섹션 한국어 `review.md`
 3. **피인용·레퍼런스** — `citations.md`(이력 누적) + `references.md`. 기본 30일 증분, 외부 API 장애가 파이프라인을 죽이지 않는 soft step(`--skip-metrics`)
 4. **토픽 모델링 + 분류** — SPECTER2 + HDBSCAN + UMAP로 카테고리 자동 생성·배정
-5. **같이 보면 좋은 논문** — `topic_modeling.py` Step 6, `extract_insights.py` connections pass, 단일 논문 갱신(`refresh_paper_connections.py`) 모두 SPECTER2 코사인 + 제목·저자 BM25/RRF(`k=60`)로 후보를 정한 뒤, 리뷰와 같은 기본 Anthropic Sonnet 5로 양쪽 논문 요약(제목·날짜·저자·분류·리뷰 핵심·독창성 요약) 근거의 한국어 설명을 짧은 호출로 만듭니다. 생성 모델·별도 역방향 설명을 보존하고 설명 캐시(이전 원문 비교 설명 포함)를 재사용합니다. 코퍼스 전체는 `rebuild_connections.py --recompute`로 다시 계산하며, 임베딩 캐시가 있어도 설명 캐시 미스에는 유료 LLM 호출이 필요합니다.
+5. **같이 보면 좋은 논문** — `topic_modeling.py` Step 6, `extract_insights.py` connections pass, 단일 논문 갱신(`refresh_paper_connections.py`) 모두 SPECTER2 코사인 + 제목·저자 BM25/RRF(`k=60`)로 후보를 정한 뒤, Anthropic Sonnet 5로 양쪽 논문 요약(제목·날짜·저자·분류·리뷰 핵심·독창성 요약) 근거의 한국어 설명을 짧은 호출로 만듭니다. 생성 모델·별도 역방향 설명을 보존하고 설명 캐시(이전 원문 비교 설명 포함)를 재사용합니다. 코퍼스 전체는 `rebuild_connections.py --recompute`로 다시 계산하며, 임베딩 캐시가 있어도 설명 캐시 미스에는 유료 LLM 호출이 필요합니다.
 6. **카테고리 요약 + 타임라인 내러티브/main·category 다이어그램** & **Deep Research 검색 인덱스**(BM25 + Gemini 임베딩)
 7. **토픽 인덱스** `index.html`(Deep Research·Audio Overview 내장) → **로컬 열람**(`serve_local.py`) 또는 **배포**
 
@@ -362,6 +363,26 @@ BM25 인덱스를 사용하는 브라우저 답변도 `/api/embed`를 호출하�
 사용합니다. 키워드 일치가 없으면 근거 없는 문서를 골라 답변하지 않습니다.
 BM25 인덱스에 `dense`/`hybrid` 질의를 보내면 자동 폴백 대신 명시적으로 실패합니다.
 개인 메모와 원문 보강은 로컬 전용 토픽에 한하며 공개 토픽에는 넣지 않습니다.
+
+**오프라인 Deep Research (로컬 전용)** — 비행기처럼 인터넷이 없을 때도 검색과 답변을 이 컴퓨터에서
+돌립니다. 배포 사이트는 그대로 Gemini 인덱스를 씁니다.
+```bash
+ollama pull qwen3-embedding:4b-q8_0              # 문서·질의 임베딩 모델 (1회)
+python pipeline/build_offline_index.py --all      # 출발 전에: _cross 먼저, 이후 토픽은 캐시 적중
+python pipeline/serve_local.py --topic ai4s       # http://127.0.0.1:8000/ai4s/
+```
+- **검색** — `_search_index.offline.json` + `_search_index_offline_emb.bin`(Ollama
+  `qwen3-embedding:4b-q8_0`, 768차원). 토픽 페이지를 `127.0.0.1`/`localhost`로 열면 이 인덱스를 먼저
+  읽고 `serve_local`이 질의를 같은 모델로 임베딩합니다. 없으면 게시 인덱스(Gemini)를 씁니다.
+- **답변** — Deep 패널의 **💻 local model**을 체크한 동안만 oMLX `Qwen4-35B-A3B-oQ4e-mtp`
+  (`127.0.0.1:8001`, 컨텍스트 512K)가 Deep·Deeper Research 답변을 만듭니다. API 키가 필요 없고 웹
+  검색과 재정렬은 꺼집니다. 체크하지 않으면 평소처럼 입력한 API 키의 클라우드 모델이 답합니다.
+  체크박스는 oMLX가 떠 있을 때 loopback으로 연 페이지에만 보이며 배포본에는 없습니다. oMLX 키는
+  `serve_local`이 `OMLX_API_KEY` 또는 키체인 `omlx-local`에서 읽어 `/api/local-llm`으로 중계합니다.
+- `_cross` 전체(약 7만 chunk)의 첫 임베딩은 수 시간 걸리므로 `tmux`에서 돌립니다. 벡터는
+  `.cache/offline_embeddings.sqlite`에 배치마다 저장돼 중단해도 이어지고, 이후에는 새 chunk만
+  임베딩합니다. 오프라인 파일은 `docs/.assetsignore`로 배포에서 빠집니다. 운영 상세 →
+  [docs/operations.md](docs/operations.md)
 
 **검색 품질 회귀 테스트** — 8개 컬렉션의 고정 40질의·고정 Gemini query vector로
 `recall@5/10`, `MRR@10`, 실패 질의를 네트워크 없이 측정합니다. 인덱스 재빌드 뒤에는

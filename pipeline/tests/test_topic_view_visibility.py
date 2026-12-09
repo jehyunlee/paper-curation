@@ -49,7 +49,7 @@ class TopicViewVisibilityTests(unittest.TestCase):
             "license": license,
         })
 
-    def _build(self, *, public=False):
+    def _build(self, *, public=False, cli=False):
         index_path = self.papers / "_papers_index.json"
         classification_path = self.topic / "_new_classification.json"
         index_path.write_text(json.dumps(self.records), encoding="utf-8")
@@ -77,7 +77,11 @@ class TopicViewVisibilityTests(unittest.TestCase):
                 "PC_ND_POLICY": "suppress",
             }, clear=True),
         ):
-            builder._run_topic_index("demo")
+            if cli:  # `build_topic_index.py demo`: the topic comes from argv
+                with patch.object(sys, "argv", ["build_topic_index.py", "demo"]):
+                    builder._run_topic_index()
+            else:
+                builder._run_topic_index("demo")
         api_key.assert_not_called()
         user_id.assert_not_called()
         network.assert_not_called()
@@ -93,6 +97,26 @@ class TopicViewVisibilityTests(unittest.TestCase):
 
     def _link(self, slug):
         return f'href="../papers/{slug}/index.html"'
+
+    def test_home_card_updates_only_its_marked_stats(self):
+        home = self.docs / "index.html"
+        template = '기존 카드 7편 · 한국어 리뷰 <span data-neurips-stats>{}</span>로 정리했습니다.'
+        home.write_text(template.format('오래된 수치'), encoding="utf-8")
+        builder._update_neurips_home_stats(home, 1234, 3)
+        self.assertEqual(home.read_text(encoding="utf-8"), template.format('1,234건을 3개 연구 주제'))
+        with patch.object(builder, "atomic_write_text") as write:
+            builder._update_neurips_home_stats(home, 1234, 3)
+            write.assert_not_called()
+        builder._update_neurips_home_stats(home, 1235, 4)
+        self.assertEqual(home.read_text(encoding="utf-8"), template.format('1,235건을 4개 연구 주제'))
+
+    def test_home_stats_reject_missing_or_duplicate_markers(self):
+        home = self.docs / "index.html"
+        for content in ('untouched', '<span data-neurips-stats>old</span>' * 2):
+            home.write_text(content, encoding="utf-8")
+            with self.assertRaises(ValueError):
+                builder._update_neurips_home_stats(home, 12, 1)
+            self.assertEqual(home.read_text(encoding="utf-8"), content)
 
     def test_unclassified_and_explicit_other_members_render_with_known_categories(self):
         self._add_paper("001_known", {"primary_category": "Established"})
@@ -179,6 +203,67 @@ class TopicViewVisibilityTests(unittest.TestCase):
         self.assertNotIn(f"VERDICT-{slug}", public_html)
         self.assertIn(f"ESSENCE-{slug}", local_html)
         self.assertIn(f"VERDICT-{slug}", local_html)
+
+    def test_local_model_checkbox_exists_only_in_the_local_render(self):
+        self._add_paper("001_local_model")
+
+        public_html = self._build(public=True)
+        local_html = self._build()
+
+        self.assertNotIn('id="deep-local"', public_html)
+        self.assertNotIn("&#x1F4BB; local model", public_html)
+        self.assertIn('<input type="checkbox" id="deep-local"> &#x1F4BB; local model', local_html)
+        # Unchecked by default and hidden until serve_local reports oMLX.
+        self.assertNotIn('id="deep-local" checked', local_html)
+        self.assertIn('id="deep-local-lbl" style="display:none"', local_html)
+        self.assertNotIn("_PC_LOCAL_LLM", local_html)
+
+    def test_interaction_map_replaces_the_timeline_and_lists_its_arrows(self):
+        from lib import interaction_map
+        self._add_paper("001_map", {"primary_category": "Established"})
+        (self.topic / "research_timeline.png").write_bytes(b"png")
+        (self.topic / "category_timeline_Established.png").write_bytes(b"png")
+        site = "https://paper-curation.jehyunlee.dev/demo/"
+
+        html = self._build(cli=True)
+        self.assertIn("<h2>Research Timeline</h2>", html)
+        self.assertIn(f'og:image" content="{site}research_timeline.png"', html)
+        self.assertIn('data-src="category_timeline_Established.png"', html)
+
+        (self.topic / interaction_map.IMAGE_FILE).write_bytes(b"png")
+        (self.topic / interaction_map.SPEC_FILE).write_text(json.dumps({
+            "categories": [{"name": "A&B", "papers": 3}, {"name": "C", "papers": 2}],
+            "edges": [{"a": "A&B", "b": "C", "direction": "b->a", "links": 1234,
+                       "flow_ab": 0, "flow_ba": 3,
+                       "label": "shared <data>", "description_ko": "공유 데이터"}],
+        }), encoding="utf-8")
+        html = self._build(cli=True)
+        self.assertIn("<h2>Category Interaction Map</h2>", html)
+        self.assertNotIn("<h2>Research Timeline</h2>", html)
+        self.assertIn(f'<img src="{interaction_map.IMAGE_FILE}"', html)
+        self.assertIn(f'og:image" content="{site}{interaction_map.IMAGE_FILE}"', html)
+        self.assertIn(f'og:url" content="{site}"', html)
+        self.assertIn('<span class="ix-pair">C &rarr; A&amp;B</span>', html)
+        self.assertIn("shared &lt;data&gt;", html)
+        self.assertIn("연결 1,234건", html)
+        # A map topic never shows a category timeline: without a sub-theme
+        # map the category has no figure.
+        self.assertNotIn("category_timeline_Established.png", html)
+
+        sub_image = interaction_map.subtheme_image("Established")
+        (self.topic / sub_image).write_bytes(b"png")
+        (self.topic / interaction_map.SUBTHEME_SPEC_FILE).write_text(json.dumps({"Established": {
+            "unit": "sub-theme",
+            "categories": [{"name": "S1", "papers": 2}, {"name": "S2", "papers": 1}],
+            "edges": [{"a": "S1", "b": "S2", "direction": "both", "links": 7,
+                       "label": "shared probes", "description_ko": "프로브 공유"}],
+        }}), encoding="utf-8")
+        established = self._groups(self._build(cli=True))["Established"]
+        self.assertIn(f'data-src="{sub_image}" alt="Established Sub-theme Interaction Map"',
+                      established)
+        self.assertIn('<span class="ix-pair">S1 &mdash; S2</span>', established)
+        self.assertIn("연결 7건", established)
+        self.assertNotIn("category_timeline_Established.png", established)
 
 
 if __name__ == "__main__":

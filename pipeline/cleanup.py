@@ -94,17 +94,19 @@ def collect_targets(purge_text=False):
                 if p.exists():
                     add_file(p, "search/register cache")
 
-    # 8. docs/{topic}/category_timeline_*.png — 과거 카테고리 배포 이미지 삭제
+    # 8. docs/{topic}/category_timeline_*.png, subtheme_map_*.png — 과거 카테고리
+    #    배포 이미지 삭제
     current_slugs = _get_current_categories()
     current_slugs.add("main")
     for topic_dir in DOCS_DIR.iterdir():
         if not topic_dir.is_dir() or topic_dir.name == "papers":
             continue
-        for f in topic_dir.glob("category_timeline_*"):
-            # category_timeline_{slug}.png or .webp
-            slug = f.stem.replace("category_timeline_", "")
-            if slug not in current_slugs:
-                add_file(f, "stale deployed timeline")
+        for prefix in ("category_timeline_", "subtheme_map_"):
+            for f in topic_dir.glob(f"{prefix}*"):
+                # {prefix}{slug}.png or .webp
+                slug = f.stem[len(prefix):]
+                if slug not in current_slugs:
+                    add_file(f, "stale deployed category figure")
         # Also check _method_text_{slug}.txt / _caption_{slug}.txt
         for f in topic_dir.glob("_method_text_*.txt"):
             slug = f.stem[len("_method_text_"):]

@@ -153,6 +153,15 @@ Alpha catalyst retrieval improves the measured reaction yield over the baseline 
             builder._run_search_index("demo", mode="bm25", include_personal_notes="yes")
         self.assertEqual(self._snapshot(), before)
 
+    def test_public_nd_paper_is_searchable_only_by_title(self):
+        rows = json.loads(self.papers_index.read_text())
+        rows[0]["license"] = "CC BY-NC-ND 4.0"
+        self.papers_index.write_text(json.dumps(rows))
+        with _block_dense_dependencies(), patch.dict(os.environ, {"PC_ND_POLICY": "suppress"}):
+            built = builder._run_search_index("demo", mode="bm25")
+        self.assertEqual(built["papers"]["alpha-paper"]["figures"], [])
+        self.assertEqual([c["text"] for c in built["chunks"]], ["Alpha Catalyst Discovery"])
+
     def test_invalid_notes_policy_is_rejected_before_filesystem_access(self):
         self.topic_lookup.reset_mock()
         with self.assertRaisesRegex(ValueError, "include_personal_notes"):

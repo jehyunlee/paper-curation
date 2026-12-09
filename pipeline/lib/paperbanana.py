@@ -39,28 +39,36 @@ def _ensure_config():
         shutil.copy2(template_path, config_path)
 
 
+def _load_prepare_bench():
+    """Return PaperBanana's ``scripts/prepare_bench.prepare``.
+
+    The Hub dataset ships Parquet (``data/<task>/<split>-*.parquet``); ``prepare``
+    writes the ``{test,ref}.json`` + ``images/`` layout the Retriever reads.
+    ``scripts`` is not a package, so load the file by location.
+    """
+    import importlib.util
+
+    script = PAPERBANANA_DIR / "scripts" / "prepare_bench.py"
+    spec = importlib.util.spec_from_file_location("paperbanana_prepare_bench", script)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load {script}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.prepare
+
+
 def _ensure_dataset(task_name: str = "diagram"):
-    """Download PaperBananaBench reference data from HuggingFace if not present."""
+    """Prepare PaperBananaBench reference data from the Hub if not present."""
     data_dir = PAPERBANANA_DIR / "data" / "PaperBananaBench" / task_name
-    ref_path = data_dir / "ref.json"
-    images_dir = data_dir / "images"
-    if ref_path.exists() and images_dir.exists():
-        _prune_ref_to_available(data_dir)
-        return
-    try:
-        from huggingface_hub import snapshot_download
-        logger.info(f"Downloading PaperBananaBench/{task_name} from HuggingFace...")
-        snapshot_download(
-            "dwzhu/PaperBananaBench",
-            repo_type="dataset",
-            allow_patterns=[f"{task_name}/*"],
-            local_dir=str(PAPERBANANA_DIR / "data" / "PaperBananaBench"),
-        )
-    except ImportError:
-        logger.warning("huggingface_hub not installed — skipping dataset download, "
-                       "falling back to retrieval_setting=none")
-    except Exception as e:
-        logger.warning(f"Dataset download failed: {e} — using retrieval_setting=none")
+    if not ((data_dir / "ref.json").exists() and (data_dir / "images").is_dir()):
+        try:
+            logger.info(f"Preparing PaperBananaBench/{task_name} from the Hugging Face Hub...")
+            _load_prepare_bench()([task_name], PAPERBANANA_DIR / "data")
+        except ImportError as e:
+            logger.warning(f"PaperBananaBench prepare needs huggingface_hub and pyarrow ({e}) "
+                           "— using retrieval_setting=none")
+        except Exception as e:
+            logger.warning(f"Dataset download failed: {e} — using retrieval_setting=none")
     _prune_ref_to_available(data_dir)
 
 
@@ -113,21 +121,41 @@ def _prune_ref_to_available(data_dir: Path):
 
 
 def _extract_final_image_b64(result: dict, exp_mode: str) -> str | None:
-    """Return the base64-encoded final image from a pipeline result dict."""
-    task_name = "diagram"
+    """Return the base64-encoded final image from a pipeline result dict.
 
-    # Try critic rounds 3 → 0
-    for round_idx in range(3, -1, -1):
-        key = f"target_{task_name}_critic_desc{round_idx}_base64_jpg"
-        if key in result and result[key]:
+    Same order as PaperBanana's ``skill/run.py``: the highest critic round that
+    produced an image (no fixed 0–3 cap), then the stylist or planner image.
+    """
+    _ensure_path()
+    from utils.critic_rounds import critic_round_indexes
+
+    prefix = "target_diagram"
+    for round_idx in reversed(critic_round_indexes(result, prefix)):
+        key = f"{prefix}_critic_desc{round_idx}_base64_jpg"
+        if result.get(key):
             return result[key]
 
-    # Fallback: stylist (demo_full) or planner
     if exp_mode == "demo_full":
-        key = f"target_{task_name}_stylist_desc0_base64_jpg"
+        key = f"{prefix}_stylist_desc0_base64_jpg"
     else:
-        key = f"target_{task_name}_desc0_base64_jpg"
+        key = f"{prefix}_desc0_base64_jpg"
     return result.get(key)
+
+
+def _failed_text_stage(result: dict, exp_mode: str) -> str | None:
+    """Name the text stage whose model call failed, if any.
+
+    PaperBanana's call helpers return the literal "Error" once retries are
+    exhausted and the pipeline keeps going, so a failed Planner or Stylist
+    still yields an image drawn from that placeholder, unrelated to the input.
+    """
+    stages = [("Planner", "target_diagram_desc0")]
+    if exp_mode == "demo_full":
+        stages.append(("Stylist", "target_diagram_stylist_desc0"))
+    for name, key in stages:
+        if str(result.get(key) or "").strip() in ("", "Error"):
+            return name
+    return None
 
 
 def _resolve_output_path(output_path: str | Path | None) -> Path | None:
@@ -238,6 +266,12 @@ def generate_diagram(method: str, caption: str,
 
         if not results:
             logger.error("PaperBanana returned no results")
+            return None
+
+        failed_stage = _failed_text_stage(results[0], exp_mode)
+        if failed_stage:
+            logger.error(f"PaperBanana {failed_stage} model call failed after retries; "
+                         "discarding the image drawn from its placeholder")
             return None
 
         b64 = _extract_final_image_b64(results[0], exp_mode)

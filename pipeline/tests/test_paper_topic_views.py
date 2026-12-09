@@ -94,7 +94,10 @@ class PaperTopicViewTests(unittest.TestCase):
         self.assertIn('href="../3_OnlyPlus/index.html?topic=ai4s%2Bx"', html)
         self.assertIn('href="../2_OnlyT1/index.html?topic=t1"', html)
         self.assertNotIn("leaks out of t1", html)
-        self.assertIn('<a href="../../ai4s+x/index.html" data-topic-hrefs=', html)
+        nav = html.split('<nav class="back"', 1)[1].split('</nav>', 1)[0]
+        self.assertIn('<a href="../../ai4s+x/index.html">', nav)
+        self.assertIn('<a href="../../t1/index.html">', nav)
+        self.assertNotIn('href="../../_cross/', nav)
         self.assertIn("URLSearchParams(location.search).get('topic')", html)
 
     def test_reason_references_outside_the_topic_stay_plain(self):
@@ -109,12 +112,45 @@ class PaperTopicViewTests(unittest.TestCase):
         self.assertNotIn("Only In Plus", html)
         self.assertNotIn("cross reason", html)
         self.assertIn('<div class="connections-box" data-topic="t1">', html)
-        self.assertIn('<a href="../../t1/index.html" data-topic-hrefs=', html)
+        nav = html.split('<nav class="back"', 1)[1].split('</nav>', 1)[0]
+        self.assertIn('<a href="../../t1/index.html">', nav)
+        self.assertNotIn("ai4s+x", nav)
+        self.assertEqual(nav.count('<a href='), 1)
 
     def test_paper_without_a_list_page_falls_back_without_a_box(self):
         html = self.render("4_Elsewhere")
         self.assertNotIn('class="connections-box"', html.split("<body>", 1)[1])
-        self.assertIn('class="back"><a href="../../_cross/index.html"', html)
+        self.assertIn('<a href="../../index.html">&larr; 홈으로 돌아가기</a>', html)
+
+    def test_restricted_public_review_keeps_only_public_navigation(self):
+        md = self.papers / "1_Shared" / "review.md"
+        md.write_text("---\nlicense: CC BY-ND 4.0\n---\n" + md.read_text(encoding="utf-8")
+                      + "\n## Essence\n\n비공개 리뷰 본문\n",
+                      encoding="utf-8")
+        with patch.dict(os.environ, {"PC_ND_POLICY": "suppress"}):
+            html = self.render("1_Shared", public=True)
+        self.assertIn("원문 보기", html)
+        self.assertNotIn("비공개 리뷰 본문", html)
+        self.assertNotIn('property="og:description"', html)
+        nav = html.split('<nav class="back"', 1)[1].split('</nav>', 1)[0]
+        self.assertIn('href="../../t1/index.html"', nav)
+        self.assertNotIn("ai4s+x", nav)
+
+    def test_multiple_deployable_memberships_keep_independent_links(self):
+        members = ["ai4s+scisci", "ai4s", "ai4s-neurips2026", "ai4s-icml2026"]
+        for topic in members:
+            d = self.papers.parent / topic
+            d.mkdir()
+            (d / "index.html").touch()
+        with patch.object(R, "_PIDX", {"1_Shared": {"topics": members}}), \
+             patch.object(R, "_DEPLOY_TOPICS", set(members[2:])):
+            local = self.render("1_Shared").split('<nav class="back"', 1)[1].split('</nav>', 1)[0]
+            public = self.render("1_Shared", public=True).split('<nav class="back"', 1)[1].split('</nav>', 1)[0]
+        for topic, label in zip(members, ("AI4S+SciSci로", "AI4S로", "AI4S-NeurIPS2026으로", "AI4S-ICML2026으로")):
+            link = f'<a href="../../{topic}/index.html">&larr; {label} 돌아가기</a>'
+            self.assertIn(link, local)
+            self.assertEqual(link in public, topic in members[2:])
+        self.assertEqual(public.count("<a "), 2)
 
 
 if __name__ == "__main__":

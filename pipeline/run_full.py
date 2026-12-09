@@ -10,8 +10,8 @@ Usage (가장 자주 쓰는 패턴):
   # 주간 운영 — 검색 + Zotero 등록 + 신규만 리뷰
   PYTHONUTF8=1 python pipeline/run_full.py --topic ai4s --mode curate --source web --days 7
 
-  # 로컬 업데이트 — 검색 스킵, Zotero 변경만 동기화 후 신규 리뷰
-  PYTHONUTF8=1 python pipeline/run_full.py --topic ai4s --mode curate --source zotero
+  # 로컬 업데이트 — 검색 스킵, 현재 두 컬렉션 합집합에서 신규 리뷰
+  PYTHONUTF8=1 python pipeline/run_full.py --topic ai4s+scisci --mode curate --source zotero
 
   # 특정 슬러그만 force-rebuild (복구 시)
   PYTHONUTF8=1 python pipeline/run_full.py --topic ai4s --mode rebuild --slugs 088,1093 --strict-pdf
@@ -27,7 +27,7 @@ Usage (가장 자주 쓰는 패턴):
 
 플래그 자동 연계:
   --source web    → --with-search --with-register --with-sync 자동 활성
-  --source zotero → --with-sync 만 자동 활성
+  --source zotero → 단일 컬렉션은 sync 활성, 동적 합집합은 삭제 sync 생략
   명시적 --with-* 은 자동 활성을 override
 """
 
@@ -39,6 +39,7 @@ from pathlib import Path
 PIPELINE = Path(__file__).resolve().parent
 sys.path.insert(0, str(PIPELINE))
 from lib.pipeline_state import mark_running, mark_finished  # noqa: E402
+from config_loader import get_intake_members  # noqa: E402
 
 
 def run(cmd, timeout=None, env=None):
@@ -126,6 +127,14 @@ def resolve_source_routing(args):
             auto[k] = True
         if getattr(args, f"no_{k}"):
             auto[k] = False
+
+    # sync_zotero reconciles deletions against one named collection. A dynamic
+    # union intake must preserve existing corpus entries, including named-only
+    # members, and leave cleanup to an explicit single-collection operation.
+    if len(get_intake_members(args.topic)) > 1:
+        if args.with_sync and not args.no_sync:
+            raise ValueError('--with-sync is not supported for a dynamic union intake')
+        auto['sync'] = False
 
     # retime/reclassify/deploy 는 검색·등록·sync 모두 무의미
     if args.mode in ("retime", "reclassify", "deploy"):

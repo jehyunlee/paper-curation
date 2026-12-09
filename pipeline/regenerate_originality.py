@@ -33,7 +33,6 @@ import os
 import sys
 import threading
 import time
-import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -66,8 +65,6 @@ PROMPT = (
 )
 
 ANTHROPIC_MODELS = {"haiku": "claude-haiku-4-5", "sonnet": "claude-sonnet-5"}
-LOCAL_MODEL = os.environ.get("ORIGINALITY_LOCAL_MODEL", "qwen3.8:27b-mlx")
-LOCAL_URL = os.environ.get("ORIGINALITY_LOCAL_URL", "http://localhost:11434/api/chat")
 
 _print_lock = threading.Lock()
 
@@ -97,15 +94,11 @@ def call_anthropic(client, model, window):
 
 
 def call_local(window, timeout=900.0):
-    body = json.dumps({
-        "model": LOCAL_MODEL, "stream": False, "think": False,
-        "options": {"temperature": 0.2, "num_ctx": 8192},
-        "messages": [{"role": "user", "content": PROMPT.format(text=window)}],
-    }).encode()
-    req = urllib.request.Request(LOCAL_URL, data=body,
-                                 headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as fh:
-        return (json.load(fh).get("message", {}) or {}).get("content", "").strip()
+    """oMLX Qwen4 on loopback (lib.local_llm), thinking off."""
+    from lib import local_llm
+    with local_llm.open_chat("", PROMPT.format(text=window), 400, stream=False, timeout=timeout) as fh:
+        choice = (json.load(fh).get("choices") or [{}])[0]
+    return ((choice.get("message") or {}).get("content") or "").strip()
 
 
 def build_backends(names):
