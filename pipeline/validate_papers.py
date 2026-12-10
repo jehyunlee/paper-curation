@@ -54,6 +54,20 @@ def check_title_header(review_path):
             " (fix_review_headers.py --execute)"]
 
 
+_BOLD_SPAN = re.compile(r"\*\*(?=\S)(.+?)(?<=\S)\*\*")
+
+
+def _unclosed_bold(line: str) -> bool:
+    """True when a ``**`` that opens bold text is never closed.
+
+    A cut-off generation leaves ``**`` directly before a word (``**Approach``).
+    A leftover ``**`` before a space, punctuation or the line end is notation
+    that renders as written: the basis set ``B3LYP/6-311G**``, the biconjugate
+    ``f**(x)``, ``N**)``, significance stars ``0.91**,``.
+    """
+    return re.search(r"\*\*(?=\w)", _BOLD_SPAN.sub("", line)) is not None
+
+
 def check_truncated_sections(review_path):
     """섹션 본문이 확실히 잘린 경우만 감지 (보수적).
 
@@ -88,9 +102,9 @@ def check_truncated_sections(review_path):
         if len(body_text) < 50:
             issues.append(f"  SHORT_SECTION [{sec_name}]: {len(body_text)} chars")
 
-        # Unclosed bold: odd number of ** in last line
+        # Unclosed bold in the last line (a cut-off generation)
         last_line = body_lines[-1]
-        if last_line.count("**") % 2 != 0:
+        if _unclosed_bold(last_line):
             issues.append(f"  UNCLOSED_BOLD [{sec_name}]: ...{last_line[-60:]}")
 
     return issues
