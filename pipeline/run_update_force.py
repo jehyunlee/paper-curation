@@ -3433,9 +3433,11 @@ def main():
             run_step("generate_timelines",
                      ["python", "pipeline/generate_timelines.py", "--topic", topic], 21600)
 
-        # Step 7-10: Always run (fast steps)
+        # Step 7-10: Always run. inject_frontmatter pages through the whole
+        # Zotero library twice (attachments, then parents) for PDF paths: about
+        # 10 minutes at 7k PDFs (2026-12-11), so 600s killed it before it wrote.
         run_step("inject_frontmatter",
-                 ["python", "pipeline/inject_frontmatter.py", "--topic", topic], 600)
+                 ["python", "pipeline/inject_frontmatter.py", "--topic", topic], 1800)
         # Keep the collection-independent bibliography DB synchronized with every
         # review/frontmatter refresh; `--changed-only` keeps it incremental.
         # Connection import, strict validation and push wait for the `_cross`
