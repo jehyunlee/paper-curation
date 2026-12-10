@@ -457,8 +457,9 @@ python pipeline/serve_local.py --topic ai4s       # http://127.0.0.1:8000/ai4s/
   `omlx-local` and relays requests through `/api/local-llm`.
 - The first embedding of all of `_cross` (about 70k chunks) takes hours, so run it in `tmux`.
   Vectors are committed per batch to `.cache/offline_embeddings.sqlite`, so an interrupted build
-  resumes and later builds embed only new chunks. `docs/.assetsignore` keeps the offline files out
-  of deployment. Operations details → [docs/operations.md](docs/operations.md)
+  resumes and later builds embed only new chunks. Once built, every review's view refresh also
+  refreshes the offline index of its topics and `_cross`, embedding only the new chunks.
+  `docs/.assetsignore` keeps the offline files out of deployment. Operations details → [docs/operations.md](docs/operations.md)
 
 ### 6. Index + Network
 

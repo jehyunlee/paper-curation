@@ -142,6 +142,13 @@ directories with existing output. Existing search mode (`bm25`/`hybrid`), model,
 and source policy (source text/personal notes and local-only restrictions) are
 retained; a missing search index defaults to hybrid. Cached embeddings are reused,
 but hybrid cache misses may require Google embedding credentials and paid calls.
+Each rebuilt topic/`_cross` index is then followed by its offline index
+(`build_offline_index.py --refresh`, last so local embedding never delays the
+published pages): loopback pages prefer the offline index, so a stale one hides
+new papers from local Deep Research. Only a machine that uses offline mode (an
+offline `_cross` or topic index exists) embeds, and only the new chunks; a topic
+with an offline index fails the refresh when Ollama or the model is unreachable.
+`run_update_force` runs the same refresh after its `_cross` step.
 View failures preserve the generated review, report failed/partial steps and a
 retry command, and must not be reported as indexing complete. Retry the helper,
 not a paid review or a full rebuild. This refresh does not classify the corpus,

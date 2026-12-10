@@ -381,7 +381,8 @@ python pipeline/serve_local.py --topic ai4s       # http://127.0.0.1:8000/ai4s/
   `serve_local`이 `OMLX_API_KEY` 또는 키체인 `omlx-local`에서 읽어 `/api/local-llm`으로 중계합니다.
 - `_cross` 전체(약 7만 chunk)의 첫 임베딩은 수 시간 걸리므로 `tmux`에서 돌립니다. 벡터는
   `.cache/offline_embeddings.sqlite`에 배치마다 저장돼 중단해도 이어지고, 이후에는 새 chunk만
-  임베딩합니다. 오프라인 파일은 `docs/.assetsignore`로 배포에서 빠집니다. 운영 상세 →
+  임베딩합니다. 한 번 만든 뒤에는 리뷰를 만들 때마다 화면 갱신 단계가 해당 토픽과 `_cross`의 오프라인
+  색인도 새 chunk만 임베딩해 함께 갱신합니다. 오프라인 파일은 `docs/.assetsignore`로 배포에서 빠집니다. 운영 상세 →
   [docs/operations.md](docs/operations.md)
 
 **검색 품질 회귀 테스트** — 8개 컬렉션의 고정 40질의·고정 Gemini query vector로

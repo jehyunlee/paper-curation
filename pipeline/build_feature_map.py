@@ -146,7 +146,8 @@ EN_PIPELINE = {
     "validate": ("Validate", "Check sections, links, figures, and timelines with --strict."),
     "html": ("Paper pages", "Create an index.html page for each paper."),
     "topic-index": ("Topic index", "Create topic pages with category cards, Deep Research, and Audio Overview."),
-    "search-index": ("Search index", "Create a BM25 plus Gemini-embedding hybrid index and a cross-topic index."),
+    "search-index": ("Search index", "Create a BM25 plus Gemini-embedding hybrid index and a cross-topic index; machines that use "
+                     "offline mode also refresh the local-embedding offline index."),
     "bibliography": ("Bibliography database", "Update the bibliography database (prepare institution sources, apply, finalize, synchronize related papers, validate strictly) and send it to the Mac mini."),
     "cleanup": ("Clean up", "Remove obsolete timeline images and temporary files."),
     "deploy": ("Deploy", "Deploy through Cloudflare Workers and gh-pages redirect stubs. Runs with --mode deploy or credentials."),

@@ -297,6 +297,10 @@ this does not create a new network for every topic. Existing `_cross` network
 rebuilds retain the all-topic membership rather than shrinking to whichever topic
 triggered the refresh.
 
+Each rebuilt topic/`_cross` search index is followed by its offline index
+(`build_offline_index.py --refresh`, the last steps of the refresh); see the
+offline Deep Research section below.
+
 Search refresh preserves each existing index's `bm25`/`hybrid` mode, embedding
 model, and source policy, including source-text/personal-note inclusion and
 local-only restrictions. A missing index uses the default hybrid policy. Do not
@@ -674,6 +678,7 @@ python pipeline/serve_local.py                             # http://127.0.0.1:80
 ```
 
 - 출발 전에 만든다. `_cross` 전체(약 7만 chunk) 최초 임베딩은 M5 Max 에서 수 시간 걸리므로 `tmux` 에서 돌린다. 벡터는 `.cache/offline_embeddings.sqlite` 에 배치마다 커밋돼 중단해도 이어서 돌고, 게시 인덱스가 갱신되면 새 chunk 만 임베딩한다.
+- 한 번 만들고 나면 따로 돌릴 필요가 없다. 리뷰 뒤 화면 갱신(`refresh_paper_views`)과 `run_update_force` 가 게시 인덱스를 다시 만든 다음 `build_offline_index.py --refresh` 로 해당 토픽과 `_cross` 의 오프라인 인덱스를 따라 갱신한다(새 chunk 만, 수십 chunk 에 10초 안팎). 오프라인 인덱스가 하나도 없는 컴퓨터(맥미니 등)는 건너뛰고, 오프라인 인덱스가 있는데 Ollama 나 모델이 없으면 갱신이 실패로 보고된다 — 그대로 두면 loopback 페이지가 새 논문이 빠진 오프라인 인덱스를 쓰기 때문이다.
 - 토픽 페이지를 `localhost`/`127.0.0.1` 로 열면 `_search_index.offline.json` 을 우선 로드하고, `serve_local` 이 질의를 같은 로컬 모델로 임베딩한다. 없으면 게시 인덱스(Gemini)로 돌아간다.
 - 답변은 기본적으로 입력한 API 키의 클라우드 모델이 만든다. Deep 패널의 **💻 local model** 을 체크한 동안만 oMLX 서버(`127.0.0.1:8001`, `Qwen4-35B-A3B-oQ4e-mtp`)가 답한다. 페이지를 열 때마다 해제 상태로 시작하고, oMLX 가 떠 있고 loopback 으로 열었을 때만 보이며, 배포본(Cloudflare)에는 없다. `serve_local` 이 `/api/local-llm` 으로 중계하며 oMLX 키는 `OMLX_API_KEY` 또는 키체인 `omlx-local`(`qwen4` CLI 와 같은 항목)에서 서버가 읽는다. API 키가 필요 없고 웹 검색은 꺼지며, 재정렬(rerank)은 건너뛴다.
 - Qwen4 컨텍스트 창은 512K(`~/.omlx/model_settings.json` 의 `max_context_window: 524288`)다. oMLX 관리 화면이나 `PUT /admin/api/models/<id>/settings` 로 바꾸면 재시작 없이 반영된다. 창을 넘는 근거는 뒤 논문부터 빠진다.

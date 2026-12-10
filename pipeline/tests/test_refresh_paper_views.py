@@ -199,11 +199,14 @@ class RefreshPaperViewsTests(unittest.TestCase):
         self.assertFalse((other / "network.html").exists())
         builders = {Path(call.args[0][1]).name for call in self.builder.call_args_list}
         self.assertEqual(builders, {"-c", "build_bibliography_db.py", "build_search_index.py",
-                                    "build_topic_index.py", "generate_network.py"})
+                                    "build_topic_index.py", "generate_network.py",
+                                    "build_offline_index.py"})
         self.assertEqual([step["builder"] for step in report["steps"][:3]],
                          ["metadata", "review", "bibliography"])
         order = [step["builder"] for step in report["steps"] if step["topic"] == "demo"]
         self.assertLess(order.index("search"), order.index("topic"))
+        # Local embedding never delays the published pages.
+        self.assertEqual(order[-1], "offline")
 
     def test_missing_topic_views_are_built_without_creating_a_network(self):
         self.entries[0]["topics"] = ["fresh"]
@@ -334,6 +337,47 @@ class RefreshPaperViewsTests(unittest.TestCase):
         self.assertEqual([step["status"] for step in self._steps(report, "network")], ["completed"])
         self.assertEqual(review.read_bytes(), before)
         self.assertIn(self.slug, shlex.split(report["retry_command"]))
+
+    def test_every_rebuilt_index_is_followed_by_its_offline_refresh(self):
+        cross = self._topic("_cross")
+        (cross / "_cross_meta.json").write_text(json.dumps({"topics": [{"slug": "demo"}]}),
+                                                 encoding="utf-8")
+        report = self._refresh()
+        self.assertEqual(report["status"], "completed", report)
+        offline = self._steps(report, "offline")
+        self.assertEqual([step["topic"] for step in offline], ["demo", "_cross"])
+        for step in offline:
+            self.assertEqual(step["command"][1:], [str(views.PIPELINE_DIR / "build_offline_index.py"),
+                                                   "--refresh", "--topic", step["topic"]])
+            self.assertEqual(step["status"], "completed")
+        builders = [step["builder"] for step in report["steps"]]
+        self.assertEqual(builders[-2:], ["offline", "offline"])
+        self.assertNotIn("offline", builders[:-2])
+
+    def test_offline_refresh_waits_for_a_successful_published_index(self):
+        def fail_search(command, *, timeout):
+            if Path(command[1]).name == "build_search_index.py":
+                return {"status": "failed", "error": "embedding service unavailable", "returncode": 2}
+            return self._build(command, timeout=timeout)
+        self.builder.side_effect = fail_search
+        report = self._refresh()
+        offline, = self._steps(report, "offline")
+        self.assertEqual((offline["status"], offline["reason"]),
+                         ("skipped", "published search index refresh failed"))
+        self.assertNotIn("build_offline_index.py",
+                         {Path(call.args[0][1]).name for call in self.builder.call_args_list})
+        self.assertEqual(len(report["errors"]), 1, report["errors"])
+
+    def test_failed_offline_refresh_fails_the_view_report(self):
+        def fail_offline(command, *, timeout):
+            if Path(command[1]).name == "build_offline_index.py":
+                return {"status": "failed", "error": "Ollama is not running", "returncode": 1}
+            return self._build(command, timeout=timeout)
+        self.builder.side_effect = fail_offline
+        report = self._refresh()
+        self.assertEqual(report["status"], "failed")
+        self.assertTrue(any(error.startswith("demo/offline:") for error in report["errors"]), report)
+        self.assertEqual([step["status"] for step in self._steps(report, "search")], ["completed"])
 
     def test_missing_builder_output_is_failure_not_false_completion(self):
         directory = self.papers.parent / "demo"

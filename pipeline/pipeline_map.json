@@ -282,13 +282,14 @@
           "script": "build_search_index",
           "run_steps": [
             "build_search_index",
-            "build_cross_index"
+            "build_cross_index",
+            "build_offline_index"
           ],
           "features": [
             "keyword-search",
             "semantic-search"
           ],
-          "desc": "BM25 + Gemini 임베딩 hybrid 색인과 전체 통합 색인을 만듭니다.",
+          "desc": "BM25 + Gemini 임베딩 hybrid 색인과 전체 통합 색인을 만들고, 오프라인 색인을 쓰는 컴퓨터에서는 로컬 임베딩 오프라인 색인도 따라 갱신합니다.",
           "cost": "paid",
           "outputs": [
             "_search_index.json"

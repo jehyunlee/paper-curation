@@ -48,6 +48,22 @@ class LocalEmbedTests(unittest.TestCase):
             with self.assertRaises(local_embed.LocalEmbedError):
                 local_embed.ollama_url()
 
+    def test_model_availability_requires_a_reachable_ollama_with_the_model(self):
+        class Resp:
+            def __init__(self, body): self.body = body
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self): return json.dumps(self.body).encode()
+        pulled = {"models": [{"name": "other:1b"}, {"name": local_embed.LOCAL_EMBED_MODEL}]}
+        cases = ((Resp(pulled), True), (Resp({"models": [{"name": "other:1b"}]}), False),
+                 (Resp([]), False), (urllib.error.URLError("refused"), False))
+        for response, expected in cases:
+            with self.subTest(expected=expected), \
+                 patch.object(local_embed, "urlopen",
+                              side_effect=response if isinstance(response, Exception) else None,
+                              return_value=response):
+                self.assertIs(local_embed.local_model_available(), expected)
+
     def test_batch_size_mismatch_is_rejected(self):
         class Resp:
             def __enter__(self): return self
@@ -115,9 +131,84 @@ class BuildOfflineIndexTests(unittest.TestCase):
 
     def test_rebuild_is_served_from_the_shared_cache(self):
         self._build([])
+        (self.docs / "t" / offline.OFFLINE_NAME).unlink()
         calls = []
         self._build(calls)
         self.assertEqual(calls, [])
+        self.assertTrue((self.docs / "t" / offline.OFFLINE_NAME).is_file())
+
+    def test_index_built_from_the_current_source_is_not_rewritten(self):
+        first = self._build([])
+        path = self.docs / "t" / offline.OFFLINE_NAME
+        before = path.read_bytes()
+        os.utime(path, (1, 1))
+        calls = []
+        self.assertEqual(self._build(calls), first)
+        self.assertEqual(calls, [])
+        self.assertEqual((path.read_bytes(), path.stat().st_mtime), (before, 1))
+
+    def test_source_rewritten_during_the_build_restarts_from_the_new_source(self):
+        # A review refresh can publish a newer index while a long --all run
+        # is still embedding the old snapshot; the old one must not win.
+        source_path = self.docs / "t" / "_search_index.json"
+        newer = json.loads(json.dumps(self.source))
+        newer["chunks"].append({"slug": "p", "section": "New", "text": "gamma!", "text_sha": "w"})
+        calls = []
+        embed = _fake_embedder(calls)
+
+        def embed_while_publishing(texts, *, model):
+            if not calls:
+                source_path.write_text(json.dumps(newer), encoding="utf-8")
+            return embed(texts, model=model)
+        out = offline.build_offline_index("t", docs_dir=self.docs, cache_path=self.cache,
+                                          embed=embed_while_publishing, model="m")
+        self.assertEqual([c["text"] for c in out["chunks"]], ["alpha", "beta text", "alpha", "gamma!"])
+        self.assertEqual(calls, [["alpha", "beta text"], ["gamma!"]])
+        written = json.loads((self.docs / "t" / offline.OFFLINE_NAME).read_text(encoding="utf-8"))
+        self.assertEqual(written["count"], 4)
+
+    def _refresh(self, calls, *, available):
+        return offline.refresh_offline_index("t", docs_dir=self.docs, cache_path=self.cache,
+                                             embed=_fake_embedder(calls), model="m",
+                                             available=lambda: available)
+
+    def _opt_in(self):
+        (self.docs / "_cross").mkdir()
+        (self.docs / "_cross" / offline.OFFLINE_NAME).write_text("{}", encoding="utf-8")
+
+    def test_refresh_never_starts_offline_mode_on_a_machine_without_it(self):
+        # Even with the model pulled, a first build is an explicit --all run.
+        calls = []
+        self.assertEqual(self._refresh(calls, available=True), "skipped")
+        self.assertEqual(calls, [])
+        self.assertFalse((self.docs / "t" / offline.OFFLINE_NAME).exists())
+
+    def test_refresh_embeds_only_new_chunks_of_an_existing_index(self):
+        self._build([])
+        self.source["chunks"].append({"slug": "p", "section": "New", "text": "gamma!", "text_sha": "w"})
+        (self.docs / "t" / "_search_index.json").write_text(json.dumps(self.source), encoding="utf-8")
+        calls = []
+        self.assertEqual(self._refresh(calls, available=True), "built")
+        self.assertEqual(calls, [["gamma!"]])
+        written = json.loads((self.docs / "t" / offline.OFFLINE_NAME).read_text(encoding="utf-8"))
+        self.assertEqual(written["count"], 4)
+
+    def test_refresh_creates_a_new_topic_index_once_the_machine_uses_offline_mode(self):
+        self._opt_in()
+        self.assertEqual(self._refresh([], available=True), "built")
+        self.assertTrue((self.docs / "t" / offline.OFFLINE_NAME).is_file())
+
+    def test_unreachable_model_skips_a_topic_that_falls_back_to_the_published_index(self):
+        self._opt_in()
+        calls = []
+        self.assertEqual(self._refresh(calls, available=False), "skipped")
+        self.assertEqual(calls, [])
+
+    def test_unreachable_model_fails_rather_than_leave_an_existing_index_stale(self):
+        self._build([])
+        with self.assertRaises(SystemExit) as raised:
+            self._refresh([], available=False)
+        self.assertIn("Ollama", str(raised.exception))
 
     def test_new_chunk_embeds_only_the_new_text(self):
         self._build([])

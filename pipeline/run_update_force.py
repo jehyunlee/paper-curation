@@ -2677,6 +2677,21 @@ def run_cross_view_refresh(run_step, topic):
         run_step(name, step["command"], timeout)
 
 
+def run_offline_index_refresh(run_step, topic):
+    """Follow the just-rebuilt published indexes with their offline indexes.
+
+    Loopback pages prefer the offline index, so a stale one hides new papers
+    from local Deep Research. The builder skips machines without the local
+    embedding model and without offline indexes.
+    """
+    topics = [topic]
+    if (_pathlib.Path(PAPERS_DIR).resolve().parent / "_cross" / "_search_index.json").is_file():
+        topics.append("_cross")
+    run_step("build_offline_index",
+             ["python", "pipeline/build_offline_index.py", "--refresh",
+              *[arg for name in topics for arg in ("--topic", name)]], 1800)
+
+
 def _apply_mode_mapping(args):
     """Translate --mode into legacy flag values.
 
@@ -3497,6 +3512,7 @@ def main():
         # Merge without embeddings, retaining an existing aggregate's policy
         # and refreshing its page plus any already-enabled network.
         run_cross_view_refresh(run_step, topic)
+        run_offline_index_refresh(run_step, topic)
         run_bibliography_publish_steps(run_step)
 
         # Fixed query vectors make this a deterministic, network-free deploy

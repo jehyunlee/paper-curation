@@ -39,6 +39,17 @@ def ollama_url() -> str:
     return url.rstrip("/")
 
 
+def local_model_available(model: str = LOCAL_EMBED_MODEL, *, timeout: float = 3) -> bool:
+    """Whether Ollama answers on loopback and has ``model`` pulled."""
+    try:
+        with urlopen(ollama_url() + "/api/tags", timeout=timeout) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except (OSError, ValueError, LocalEmbedError):
+        return False
+    models = payload.get("models") if isinstance(payload, dict) else None
+    return any(isinstance(m, dict) and m.get("name") == model for m in models or [])
+
+
 def query_text(question: str) -> str:
     """Wrap a reader question in the Qwen3-Embedding query instruction."""
     return f"Instruct: {QUERY_INSTRUCTION}\nQuery: {question}"

@@ -204,6 +204,30 @@ class BatchCrossRefreshTests(unittest.TestCase):
             runner.run_cross_view_refresh(run_step, "demo")
         run_step.assert_not_called()
 
+    def test_offline_indexes_follow_the_topic_and_an_existing_cross(self):
+        run_step = Mock()
+        runner.run_offline_index_refresh(run_step, "demo")
+        run_step.assert_called_once_with(
+            "build_offline_index",
+            ["python", "pipeline/build_offline_index.py", "--refresh", "--topic", "demo"], 1800)
+        self._existing_cross()
+        run_step = Mock()
+        runner.run_offline_index_refresh(run_step, "demo")
+        run_step.assert_called_once_with(
+            "build_offline_index",
+            ["python", "pipeline/build_offline_index.py", "--refresh",
+             "--topic", "demo", "--topic", "_cross"], 1800)
+
+    def test_offline_refresh_runs_after_the_published_indexes(self):
+        source = Path(runner.__file__).read_text(encoding="utf-8")
+        main_body = source[source.index("def main("):]
+        order = [main_body.index(marker) for marker in (
+            "_search_index_command(topic)",
+            "run_cross_view_refresh(run_step, topic)",
+            "run_offline_index_refresh(run_step, topic)",
+        )]
+        self.assertEqual(order, sorted(order))
+
     def test_failed_merge_stops_before_network_without_retry_or_mode_change(self):
         self._existing_cross(mode="hybrid", network=True)
         run_step = Mock(side_effect=RuntimeError("hybrid cannot merge BM25 source"))

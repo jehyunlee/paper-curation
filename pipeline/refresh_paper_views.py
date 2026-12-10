@@ -4,8 +4,10 @@
 Existing search indexes determine their own retrieval/model/source policy. A
 missing index uses the search builder's standard hybrid policy. Hybrid cache
 misses can incur separate Google embedding costs; review budgets do not cover
-these calls. No PDF ingestion, classification, connection inference or deployment
-is performed here.
+these calls. Each rebuilt index is followed by its offline (local-embedding)
+index, which loopback pages prefer (``build_offline_index.py --refresh``). No
+PDF ingestion, classification, connection inference or deployment is performed
+here.
 """
 from __future__ import annotations
 
@@ -202,6 +204,16 @@ def _cross_plan(papers: Path, topics: list[str], *, all_topics: bool) -> list[di
     return steps
 
 
+def _offline_step(topic: str) -> dict[str, Any]:
+    # Loopback pages prefer the offline index, so it must follow the published
+    # one or the new papers silently drop out of local Deep Research. The
+    # builder decides whether this machine builds, skips or fails.
+    return {"topic": topic, "builder": "offline", "status": "planned",
+            "command": [sys.executable, str(PIPELINE_DIR / "build_offline_index.py"),
+                        "--refresh", "--topic", topic],
+            "outputs": []}
+
+
 def _network_step(topic: str, directory: Path) -> dict[str, Any]:
     return {"topic": topic, "builder": "network", "status": "planned",
             "command": [sys.executable, str(PIPELINE_DIR / "generate_network.py"), "--topic", topic],
@@ -336,6 +348,9 @@ def _refresh_paper_views(slug: str | None = None, *, slugs=(), papers_dir: str |
                 report["topics"] = sorted({*report["topics"], "_cross"})
         except (OSError, ValueError, TypeError) as exc:
             report["steps"].append({"topic": "_cross", "builder": "cross", "status": "failed", "error": str(exc)})
+        # Last, so the published pages never wait for local embedding.
+        report["steps"] += [_offline_step(step["topic"]) for step in list(report["steps"])
+                            if step["builder"] in {"search", "cross"}]
         if any(step.get("settings", {}).get("mode") == "hybrid" and step["builder"] == "search"
                for step in report["steps"]):
             report["embedding_cost"] = {"provider": "google", "required_key": "GOOGLE_API_KEY",
@@ -414,6 +429,11 @@ def _execute_steps(report: dict[str, Any], papers: Path, *, timeout: float, allo
             if step["builder"] == "metadata":
                 _sync_review_metadata(papers, step["slug"])
                 step["status"] = "completed"
+                continue
+            if step["builder"] == "offline" and any(
+                    previous["topic"] == step["topic"] and previous["builder"] in {"search", "cross"}
+                    and previous["status"] == "failed" for previous in report["steps"]):
+                step.update(status="skipped", reason="published search index refresh failed")
                 continue
             if step["builder"] == "search" and step["settings"]["mode"] == "hybrid" and not allow_paid:
                 raise ValueError("review budget does not cover unpriced Google embedding cache misses; retry views separately")
