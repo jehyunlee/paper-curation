@@ -61,7 +61,13 @@ ARMS = {
     "neon-low": {"provider": "google", "model": "gemini-4-neon", "in": 3.0, "out": 15.0, "thinking": "low"},
     # oMLX on this machine: no API charge (electricity not counted).
     "flash-next": {"provider": "local", "model": LOCAL_LLM_MODEL, "in": 0.0, "out": 0.0},
+    # Same model reasoning before it answers (production local calls turn it off).
+    "flash-next-think": {"provider": "local", "model": LOCAL_LLM_MODEL, "in": 0.0, "out": 0.0, "thinking": "on"},
 }
+# oMLX applies a response_format grammar from the first token, so under it the
+# model never opens its reasoning block (reasoning_tokens stayed 0). The thinking
+# arm drops the grammar, keeps the schema in the prompt, and adds room to reason.
+LOCAL_REASONING_ALLOWANCE = 16384
 # oMLX shares the GPU with whatever else runs locally; keep its load bounded.
 _LOCAL_SLOTS = threading.Semaphore(2)
 JUDGE_MODEL = "gpt-5.5"
@@ -91,6 +97,22 @@ def _install_thinking_level() -> None:
             kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=level)
         return real(**kwargs)
     types.GenerateContentConfig = config
+
+
+def _install_local_thinking() -> None:
+    """Experiment-only: let a local arm reason before answering."""
+    from lib import local_llm
+    real = local_llm.chat_request
+
+    def request(system, user, max_tokens, stream, json_schema=None):
+        if getattr(_local, "thinking", None) != "on":
+            return real(system, user, max_tokens, stream, json_schema)
+        req = real(system, user, max_tokens + LOCAL_REASONING_ALLOWANCE, stream)
+        body = json.loads(req.data)
+        body["chat_template_kwargs"]["enable_thinking"] = True
+        req.data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        return req
+    local_llm.chat_request = request
 
 
 def _recording_generate(*args, **kwargs):
@@ -230,11 +252,11 @@ def _judge(slug_dir: Path, results: list[dict], seed: int) -> dict:
             "judge_tokens": {"input": resp.usage.prompt_tokens, "output": resp.usage.completion_tokens}}
 
 
-def _table(records: list[dict], judgements: dict) -> str:
-    lines = ["| 항목 | " + " | ".join(ARMS) + " |", "|---|" + "---|" * len(ARMS)]
+def _table(records: list[dict], judgements: dict, arms: dict) -> str:
+    lines = ["| 항목 | " + " | ".join(arms) + " |", "|---|" + "---|" * len(arms)]
 
     def row(label, fn):
-        lines.append(f"| {label} | " + " | ".join(fn(arm) for arm in ARMS) + " |")
+        lines.append(f"| {label} | " + " | ".join(fn(arm) for arm in arms) + " |")
 
     def runs(arm):
         return [r for r in records if r["arm"] == arm]
@@ -275,15 +297,17 @@ def main() -> None:
     parser.add_argument("--arms", default=",".join(ARMS))
     parser.add_argument("--from", dest="saved", type=Path,
                         help="reuse a previous run's papers and reviews; generate only the --arms it lacks, "
-                             "then score every review together")
+                             "then score every review together (saved arms no longer in ARMS, e.g. a "
+                             "deleted local model, are scored from their saved reviews)")
     args = parser.parse_args()
     arms = [a for a in args.arms.split(",") if a in ARMS]
     if args.saved:
         saved = json.loads(args.saved.read_text(encoding="utf-8"))
         papers = [PAPERS_DIR / s for s in saved["papers"]]
-        records = [r for r in saved["records"] if r["arm"] in ARMS]
+        records = saved["records"]
+        specs = {**ARMS, **{k: v for k, v in saved["arms"].items() if k not in ARMS}}
     else:
-        papers, records = _eligible_papers(args.papers, args.seed), []
+        papers, records, specs = _eligible_papers(args.papers, args.seed), [], ARMS
     done = {(r["arm"], r["slug"]) for r in records}
     todo = [(arm, p) for p in papers for arm in arms if (arm, p.name) not in done]
     print(f"[eval] {len(papers)} papers, {len(records)} saved reviews, {len(todo)} to generate: "
@@ -291,6 +315,7 @@ def main() -> None:
     text_providers._validate_selection = _validate_arm_model
     text_providers.generate_structured = _recording_generate
     _install_thinking_level()
+    _install_local_thinking()
     scratch = Path(tempfile.mkdtemp(prefix="review-eval-"))
     with ThreadPoolExecutor(max_workers=10) as pool:
         futures = [pool.submit(_run_arm, arm, p, scratch) for arm, p in todo]
@@ -299,11 +324,11 @@ def main() -> None:
             records.append(r)
             print(f"[eval] {r['arm']:9s} {r['slug'][:40]:40s} ok={r['ok']} {r['seconds']}s "
                   f"in={r['input_tokens']} out={r['output_tokens']} ${r['usd']}", flush=True)
-    _report(papers, records, args.seed, time.strftime("%Y%m%d-%H%M%S"))
+    _report(papers, records, args.seed, time.strftime("%Y%m%d-%H%M%S"), specs)
     print(f"[eval] scratch reviews in {scratch}")
 
 
-def _report(papers: list[Path], records: list[dict], seed: int, stamp: str) -> None:
+def _report(papers: list[Path], records: list[dict], seed: int, stamp: str, arms: dict) -> None:
     judgements = {}
     for p in papers:
         try:
@@ -312,10 +337,10 @@ def _report(papers: list[Path], records: list[dict], seed: int, stamp: str) -> N
         except Exception as exc:  # a judge failure must not lose the generated reviews
             print(f"[eval] judge failed for {p.name}: {exc}", flush=True)
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    (OUT_DIR / f"{stamp}.json").write_text(json.dumps({"arms": ARMS, "judge": JUDGE_MODEL, "papers": [p.name for p in papers],
+    (OUT_DIR / f"{stamp}.json").write_text(json.dumps({"arms": arms, "judge": JUDGE_MODEL, "papers": [p.name for p in papers],
                                                      "records": records, "judgements": judgements},
                                                     ensure_ascii=False, indent=1), encoding="utf-8")
-    table = _table(records, judgements)
+    table = _table(records, judgements, arms)
     (OUT_DIR / f"{stamp}.md").write_text(table + "\n", encoding="utf-8")
     print(table)
     print(f"[eval] wrote {OUT_DIR / stamp}.json/.md")
