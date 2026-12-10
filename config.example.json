@@ -34,16 +34,6 @@
       ]
     }
   },
-  "_comment_local_model": "local_model 은 선택사항입니다. topic_modeling 연결 단계가 한국망↔Anthropic 으로 끝까지 막혀 max retry round 를 다 돌고도 남는 papers 가 있으면, 로컬에서 도는 OpenAI 호환 모델로 마저 연결하는 opt-in fallback(--local-fallback)의 엔드포인트입니다. base_url+model 만 있으면 동작하고, 안 쓰면 이 블록을 삭제하세요. 환경변수 LOCAL_MODEL_BASE_URL/LOCAL_MODEL_NAME/LOCAL_MODEL_API_KEY 가 우선합니다. 예) Ollama=http://localhost:11434/v1, LM Studio=http://localhost:1234/v1, llama.cpp=http://localhost:8080/v1, vLLM=http://localhost:8000/v1. reasoning_effort 는 thinking 모델(EXAONE-4.5, Qwen3 등) 전용 — \"none\" 이면 think OFF (Ollama 가 매핑; 없으면 content 가 빈 채 thinking 토큰만 채우는 모델이 있음). 비-thinking 모델이면 키 자체를 빼세요.",
-  "local_model": {
-    "base_url": "http://localhost:11434/v1",
-    "model": "hf.co/LGAI-EXAONE/EXAONE-4.5-33B-GGUF:Q5_K_M",
-    "api_key": "ollama",
-    "reasoning_effort": "none",
-    "json_mode": true,
-    "batch_size": 8,
-    "timeout": 300
-  },
   "_comment_github": "github 섹션은 선택사항입니다. GitHub Pages 배포가 필요 없으면 삭제하세요.",
   "github": {
     "repo": "your-username/paper-curation",
