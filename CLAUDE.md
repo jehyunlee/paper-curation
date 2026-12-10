@@ -109,7 +109,7 @@ deployment, publication, or email.
 
 Review defaults to Anthropic Sonnet 5.5 (`REVIEW_MODELS`) without automatic fallback. OpenAI and Google
 are explicit review-provider choices using the reviewed schema. The `local`
-provider (oMLX `Qwen4-35B-A3B-oQ4e-mtp` on loopback) supports summary and chat only, never reviews.
+provider (oMLX `Qwen3.8-Flash-Next-oQ4e-mtp` on loopback) supports summary and chat only, never reviews.
 
 Credentials are environment overrides first, then OS keyring service
 `paper-curation` via `credential:<provider>` references. Plaintext, null, failed,
@@ -764,7 +764,7 @@ DOI 보유 논문에 대해 저자별 기관(ROR)·교신저자 플래그·OpenA
 소스: `/Users/jehyunlee/Documents/내노트북/01_Work/01_Devs/AX/paper-curio` (TypeScript, Zotero 플러그인).
 Curio의 모듈 패널은 공통 feature registry 요청을 만들고, CLI와 같은 계획 → 비용/전송
 확인 → 명시적 실행 순서를 사용한다. 리뷰 기본값은 Anthropic Sonnet 5.5이며 OpenAI/Google은
-명시 선택이다. `local` 제공자(oMLX `Qwen4-35B-A3B-oQ4e-mtp`)는 요약·대화 전용이다. 공유 코퍼스 writer는
+명시 선택이다. `local` 제공자(oMLX `Qwen3.8-Flash-Next-oQ4e-mtp`)는 요약·대화 전용이다. 공유 코퍼스 writer는
 reserve/register/cancel 트랜잭션과 공통 잠금으로 조정하고 Curio 목록을 갱신한다.
 분류·연결·검색·타임라인·게시·이메일은 이 작업의 자동 후속 단계가 아니다.
 게시와 이메일은 명시 요청 및 별도 cloud authorization, recipient, export-rights 확인이 필요하다.

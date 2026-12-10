@@ -105,7 +105,7 @@ Run the second command only after the first reports `ready`. `completed` means c
 
 ## What to do next
 
-- **Local chat and summaries:** In **(adv.) run Paper Curation modules → Paper AI**, prepare selected PDF text, then run summaries or questions using the running local oMLX model `Qwen4-35B-A3B-oQ4e-mtp`. It has no cloud API charge but uses local compute. This is distinct from the existing **AI Chat — single** menu; reviews and comparisons use cloud-provider features.
+- **Local chat and summaries:** In **(adv.) run Paper Curation modules → Paper AI**, prepare selected PDF text, then run summaries or questions using the running local oMLX model `Qwen3.8-Flash-Next-oQ4e-mtp`. It has no cloud API charge but uses local compute. This is distinct from the existing **AI Chat — single** menu; reviews and comparisons use cloud-provider features.
 - **Evidence-grounded summary, question answering, and comparison:** Open a card in **(adv.) run Paper Curation modules**, inspect **Review execution plan**, then choose **Run selected task**. Changing input requires a new plan.
 - For search indexes, bibliography updates, collection-wide processing, deployment, and email, inspect plans, confirmations, and permissions in the [advanced guide](advanced.en.md).
 

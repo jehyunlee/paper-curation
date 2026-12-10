@@ -125,7 +125,7 @@ python pipeline/refresh_paper_connections.py --slug SLUG --execute
 1. 근거로 쓸 논문(1편 이상, 비교는 2편 이상)을 선택한 상태에서 우클릭 메뉴 맨 아래 → **(adv.) run Paper Curation modules** → **논문 AI** 탭.
    (우클릭 **paper-curation Comparison**은 같은 화면의 *근거 기반 비교* 카드를 바로 엽니다.)
 2. 카드에서 **선택한 PDF 본문 사용**을 누르면 선택 논문의 본문이 `sources`에 채워집니다.
-3. 제공자를 고릅니다. 요약·질의는 **local** 제공자(oMLX `Qwen4-35B-A3B-oQ4e-mtp`)도 선택할 수 있습니다(무료, 로컬). 비교와 리뷰는 클라우드 제공자만 지원합니다.
+3. 제공자를 고릅니다. 요약·질의는 **local** 제공자(oMLX `Qwen3.8-Flash-Next-oQ4e-mtp`)도 선택할 수 있습니다(무료, 로컬). 비교와 리뷰는 클라우드 제공자만 지원합니다.
 4. `question`(질의는 필수)과 필요하면 비용 상한·단가를 적습니다.
 5. **실행 계획 확인** → 계획 JSON에서 제공자·전송 대상·비용을 읽습니다 → **선택 작업 실행** → 확인 대화상자에서 OK.
 6. 결과는 **원문 인용이 붙은 주장 목록**입니다. 인용을 원문에서 찾을 수 없는 답변은 거부되며, 근거가 부족하면 `insufficient-data`로 끝납니다.

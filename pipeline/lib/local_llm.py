@@ -1,8 +1,8 @@
-"""Local answer model for offline Deep Research: Qwen4 served by oMLX.
+"""Local answer model for offline Deep Research: Qwen3.8-Flash-Next served by oMLX.
 
 oMLX exposes an OpenAI-compatible API on loopback and requires a bearer key.
 The key stays in this process (env ``OMLX_API_KEY`` or the ``omlx-local``
-keychain item that the ``qwen4`` CLI also reads); the browser talks only to
+keychain item that the ``flashnext`` CLI also reads); the browser talks only to
 ``serve_local``'s same-origin ``/api/local-llm`` route.
 """
 from __future__ import annotations
@@ -16,10 +16,10 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 from lib.credentials import os_keyring_secret
 
-LOCAL_LLM_MODEL = "Qwen4-35B-A3B-oQ4e-mtp"
+LOCAL_LLM_MODEL = "Qwen3.8-Flash-Next-oQ4e-mtp"
 KEYCHAIN_SERVICE = "omlx-local"
 
-# Proxies must never see loopback traffic (the qwen4 CLI does the same).
+# Proxies must never see loopback traffic (the flashnext CLI does the same).
 _OPENER = build_opener(ProxyHandler({}))
 
 
@@ -89,7 +89,7 @@ def chat_request(system: str, user: str, max_tokens: int, stream: bool,
                  json_schema: dict | None = None) -> Request:
     """Chat completion for the fixed local model with thinking disabled.
 
-    Qwen4 reasons by default; Deep Research prompts already plan explicitly,
+    The model reasons by default; Deep Research prompts already plan explicitly,
     and hidden reasoning tokens would consume the output budget.
     ``json_schema`` asks oMLX for strict structured output.
     """

@@ -127,7 +127,7 @@ python pipeline/refresh_paper_connections.py --slug SLUG --execute
 1. With the evidence papers selected (one or more; comparison needs two or more), use the last Paper Curio right-click entry → **(adv.) run Paper Curation modules** → **Paper AI** tab.
    (Right-click **paper-curation Comparison** opens the *Grounded comparison* card of the same panel directly.)
 2. Press **Use selected PDF texts** to fill `sources` with the selected papers' text.
-3. Choose a provider. Summary and chat also accept the **local** provider (oMLX `Qwen4-35B-A3B-oQ4e-mtp`; free, on-device). Comparison and review support cloud providers only.
+3. Choose a provider. Summary and chat also accept the **local** provider (oMLX `Qwen3.8-Flash-Next-oQ4e-mtp`; free, on-device). Comparison and review support cloud providers only.
 4. Fill `question` (required for chat) and, optionally, the cost ceiling and rates.
 5. **Inspect plan** → read provider, destination and cost in the plan JSON → **Execute selected task** → OK in the confirmation dialog.
 6. The result is a **list of claims with verbatim quotations**. Answers whose quotations cannot be found in the sources are rejected; weak evidence ends as `insufficient-data`.

@@ -177,7 +177,7 @@ env의 키를 config로 복사하지 않습니다. setup이 config를 저장할 
 
 리뷰 기본 제공자는 Anthropic Sonnet 5.5이고 자동 fallback은 없습니다. OpenAI와
 Google은 명시적으로 선택하는 제공자이며 같은 검토 스키마를 사용합니다. `local`
-제공자(oMLX `Qwen4-35B-A3B-oQ4e-mtp`)는 요약·대화 전용이고 리뷰를 대신하지 않습니다. Curio 모듈
+제공자(oMLX `Qwen3.8-Flash-Next-oQ4e-mtp`)는 요약·대화 전용이고 리뷰를 대신하지 않습니다. Curio 모듈
 패널은 이 요청을 만들며, CLI와 동일한 credential reference와 예산 규칙을 적용합니다.
 
 `request.json` 경로는 상대/절대 경로 모두 허용됩니다. 요청 스키마는 정확히

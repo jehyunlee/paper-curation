@@ -835,7 +835,7 @@ console.log("[13] loopback pages prefer the offline index and embed with its mod
   assert(!h.stats.calls.some((call) => call.url === "_search_index.offline.json" || call.url === "/api/health"), "a deployed (non-loopback) page never requests the offline index or the local health route");
 }
 
-const LOCAL_INFO = { model: "Qwen4-test", context_window: 32768 };
+const LOCAL_INFO = { model: "Flash-Next-test", context_window: 32768 };
 
 async function localHarness(options = {}) {
   const h = makeHarness([sparseFixture()], { hostname: "localhost", localToggle: true, key: "", localInfo: LOCAL_INFO, ...options });
@@ -843,7 +843,7 @@ async function localHarness(options = {}) {
   return h;
 }
 
-console.log("[14] local Qwen4 toggle answers through the serve_local oMLX proxy without a key");
+console.log("[14] local model toggle answers through the serve_local oMLX proxy without a key");
 {
   const h = await localHarness();
   await h.api.runDeepResearch("protein catalyst");
@@ -871,7 +871,7 @@ console.log("[14] local Qwen4 toggle answers through the serve_local oMLX proxy 
   h.document.getElementById("deep-deeper").checked = true;
   await h.api.runDeepResearch("protein climate");
   const planners = h.stats.localBodies.filter((b) => !b.stream);
-  assert(h.stats.providerBodies.length === 0 && h.stats.prompts.length === 0, "Deeper with local Qwen4 never contacts a cloud provider or asks for a key");
+  assert(h.stats.providerBodies.length === 0 && h.stats.prompts.length === 0, "Deeper with the local model never contacts a cloud provider or asks for a key");
   assert(planners.length >= 4, "Deeper planners and both section writers run on the local model");
   assert(h.api.state().answer === "로컬 종합 리포트 [ref:1][ref:2].", "the local assembler output becomes the Deeper report");
 }

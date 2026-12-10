@@ -15,7 +15,7 @@ DEFAULT_MODELS = {
     "anthropic": "claude-sonnet-5",
     "openai": "gpt-5",
     "google": "gemini-4-neon",
-    # Qwen4 on this machine's oMLX (lib.local_llm); summary and chat only.
+    # Qwen3.8-Flash-Next on this machine's oMLX (lib.local_llm); summary and chat only.
     "local": LOCAL_LLM_MODEL,
 }
 CLOUD_PROVIDERS = frozenset(("anthropic", "openai", "google"))
@@ -190,7 +190,7 @@ def _call_local(system, prompt, schema, max_output_tokens):
     """Structured output from oMLX on loopback; its key never leaves lib.local_llm."""
     from lib import local_llm
     # The grammar alone does not tell the model what the fields mean: with only
-    # the constraint, Qwen4 answered status=insufficient-data above supported
+    # the constraint, the earlier local model (Qwen4) answered status=insufficient-data above supported
     # claims. State the same contract in the prompt as well.
     system = (system + "\nReturn ONLY a JSON object matching this JSON Schema:\n"
               + json.dumps(schema, ensure_ascii=False))

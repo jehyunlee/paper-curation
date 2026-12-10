@@ -174,7 +174,7 @@ When changing provider, change the top-level `credential_ref` to that provider t
 
 The loopback `local` model needs no cloud API key; serve-side code reads the oMLX key from `OMLX_API_KEY` or the `omlx-local` keychain item. For a cloud provider, add top-level `credential_ref` and, when required, `budget`. `max_input_chars` ranges from 1 to 1,000,000 and `max_output_tokens` from 1 to 32,000. A text task does not report success when the model cannot provide source-grounded citations.
 
-Save it as `chat.request.json`, then plan and execute. For a summary, change `feature` to `summary` and adjust the question to a summary request. The oMLX server with `Qwen4-35B-A3B-oQ4e-mtp` must be running.
+Save it as `chat.request.json`, then plan and execute. For a summary, change `feature` to `summary` and adjust the question to a summary request. The oMLX server with `Qwen3.8-Flash-Next-oQ4e-mtp` must be running.
 
 ```bash
 python pipeline/run_feature.py --request chat.request.json

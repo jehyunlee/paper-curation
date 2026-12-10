@@ -204,7 +204,7 @@ python pipeline/refresh_paper_connections.py --slug SLUG --execute
 `text.md`와 Anthropic 자격증명이 필요하며, 설명 캐시 미스 시 유료 호출이 발생합니다.
 
 기본 리뷰는 Anthropic Sonnet 5.5이며 자동 fallback이 없습니다. OpenAI와 Google은
-명시적으로 고르는 provider입니다. `local` 제공자(oMLX `Qwen4-35B-A3B-oQ4e-mtp`)는 요약·대화 전용이며
+명시적으로 고르는 provider입니다. `local` 제공자(oMLX `Qwen3.8-Flash-Next-oQ4e-mtp`)는 요약·대화 전용이며
 리뷰 대체가 아닙니다. `provider`, `credential_ref`, `budget`은 요청에서 선택할
 수 있고, 예산의 알 수 없는 요율 또는 상한 초과는 실행을 막습니다. 요청 계획을
 먼저 확인한 뒤에만 `--execute`를 붙이세요.
@@ -375,8 +375,8 @@ python pipeline/serve_local.py --topic ai4s       # http://127.0.0.1:8000/ai4s/
   `qwen3-embedding:4b-q8_0`, 768차원). 토픽 페이지를 `127.0.0.1`/`localhost`로 열면 이 인덱스를 먼저
   읽고 `serve_local`이 질의를 같은 모델로 임베딩합니다. 오프라인 색인이 없거나 Ollama 모델을 쓸 수 없으면
   게시 인덱스(Gemini)를 씁니다. `open*.command`는 예전 코드로 떠 있는 로컬 서버를 자동으로 다시 띄웁니다.
-- **답변** — Deep 패널의 **💻 local model**을 체크한 동안만 oMLX `Qwen4-35B-A3B-oQ4e-mtp`
-  (`127.0.0.1:8001`, 컨텍스트 512K)가 Deep·Deeper Research 답변을 만듭니다. API 키가 필요 없고 웹
+- **답변** — Deep 패널의 **💻 local model**을 체크한 동안만 oMLX `Qwen3.8-Flash-Next-oQ4e-mtp`
+  (`127.0.0.1:8001`, 컨텍스트 256K)가 Deep·Deeper Research 답변을 만듭니다. API 키가 필요 없고 웹
   검색과 재정렬은 꺼집니다. 체크하지 않으면 평소처럼 입력한 API 키의 클라우드 모델이 답합니다.
   체크박스는 oMLX가 떠 있을 때 loopback으로 연 페이지에만 보이며 배포본에는 없습니다. oMLX 키는
   `serve_local`이 `OMLX_API_KEY` 또는 키체인 `omlx-local`에서 읽어 `/api/local-llm`으로 중계합니다.

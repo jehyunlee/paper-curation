@@ -77,7 +77,7 @@ class TextProviderTests(unittest.TestCase):
             result = self._generate("local")
         args, kwargs = open_chat.call_args
         self.assertEqual(args[1:3], ("prompt", 7))
-        # The grammar alone left Qwen4 guessing field meanings; the prompt states the schema too.
+        # The grammar alone left the earlier local model (Qwen4) guessing field meanings; the prompt states the schema too.
         self.assertTrue(args[0].startswith("system\nReturn ONLY a JSON object"))
         self.assertIn(json.dumps(kwargs["json_schema"]), args[0])
         self.assertIs(kwargs["stream"], False)

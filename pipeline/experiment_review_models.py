@@ -60,7 +60,7 @@ ARMS = {
     # thinking tokens on one Data Artifacts call in the first run.
     "neon-low": {"provider": "google", "model": "gemini-4-neon", "in": 3.0, "out": 15.0, "thinking": "low"},
     # oMLX on this machine: no API charge (electricity not counted).
-    "qwen4": {"provider": "local", "model": LOCAL_LLM_MODEL, "in": 0.0, "out": 0.0},
+    "flash-next": {"provider": "local", "model": LOCAL_LLM_MODEL, "in": 0.0, "out": 0.0},
 }
 # oMLX shares the GPU with whatever else runs locally; keep its load bounded.
 _LOCAL_SLOTS = threading.Semaphore(2)

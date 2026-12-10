@@ -106,7 +106,7 @@ python pipeline/local_review.py --request request.json --execute
 
 ## 다음으로 할 수 있는 일
 
-- **로컬 대화·요약:** **(adv.) run Paper Curation modules → 논문 AI**에서 선택 PDF 본문을 준비한 뒤, 실행 중인 로컬 oMLX 모델 `Qwen4-35B-A3B-oQ4e-mtp`로 요약·질의를 실행할 수 있습니다. 클라우드 API 요금은 없지만 로컬 연산 자원을 사용합니다. 기존 **AI Chat — single** 메뉴와는 다른 경로이며, 리뷰와 비교는 클라우드 제공자 기능입니다.
+- **로컬 대화·요약:** **(adv.) run Paper Curation modules → 논문 AI**에서 선택 PDF 본문을 준비한 뒤, 실행 중인 로컬 oMLX 모델 `Qwen3.8-Flash-Next-oQ4e-mtp`로 요약·질의를 실행할 수 있습니다. 클라우드 API 요금은 없지만 로컬 연산 자원을 사용합니다. 기존 **AI Chat — single** 메뉴와는 다른 경로이며, 리뷰와 비교는 클라우드 제공자 기능입니다.
 - **근거 기반 요약·질의·비교:** 우클릭 메뉴 맨 아래의 **(adv.) run Paper Curation modules**에서 카드를 열고 **실행 계획 확인** 후 **선택 작업 실행**을 누릅니다. 입력을 바꾸면 계획을 다시 만듭니다.
 - 검색 색인, 서지 갱신, 컬렉션 전체 처리, 배포와 이메일은 [고급 안내](advanced.md)에서 계획·확인·권한을 먼저 확인하세요.
 

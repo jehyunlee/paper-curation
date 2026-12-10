@@ -94,7 +94,7 @@ def call_anthropic(client, model, window):
 
 
 def call_local(window, timeout=900.0):
-    """oMLX Qwen4 on loopback (lib.local_llm), thinking off."""
+    """oMLX local model on loopback (lib.local_llm), thinking off."""
     from lib import local_llm
     with local_llm.open_chat("", PROMPT.format(text=window), 400, stream=False, timeout=timeout) as fh:
         choice = (json.load(fh).get("choices") or [{}])[0]

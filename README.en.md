@@ -234,7 +234,7 @@ safe credential input.
 
 For AI work, Anthropic Sonnet 5.5 is the default review provider with no automatic
 fallback; OpenAI and Google are explicit provider choices. The `local`
-provider (oMLX `Qwen4-35B-A3B-oQ4e-mtp`) is for summary and chat only, not reviews. A request may include
+provider (oMLX `Qwen3.8-Flash-Next-oQ4e-mtp`) is for summary and chat only, not reviews. A request may include
 `provider`, `credential_ref`, and `budget`; unknown rates or a cap breach block
 execution.
 
@@ -274,7 +274,7 @@ Per-screen settings and status messages are explained in the **[User Guide](docs
 
 Anthropic Sonnet 5.5 is the default review provider with no automatic fallback.
 OpenAI and Google are explicit review-provider choices under the reviewed
-schema. The `local` provider (oMLX `Qwen4-35B-A3B-oQ4e-mtp`) supports summary and chat only, not review.
+schema. The `local` provider (oMLX `Qwen3.8-Flash-Next-oQ4e-mtp`) supports summary and chat only, not review.
 Curio's module panel sends the same registry request as the CLI; use
 credential references, never a secret in the request or config.
 
@@ -451,7 +451,7 @@ python pipeline/serve_local.py --topic ai4s       # http://127.0.0.1:8000/ai4s/
   model is unavailable, the page uses the published (Gemini) index. The `open*.command` launchers
   restart a local server still running older code.
 - **Answers** — only while the Deep panel's **💻 local model** box is checked does oMLX
-  `Qwen4-35B-A3B-oQ4e-mtp` (`127.0.0.1:8001`, 512K context) write Deep and Deeper Research answers.
+  `Qwen3.8-Flash-Next-oQ4e-mtp` (`127.0.0.1:8001`, 256K context) write Deep and Deeper Research answers.
   It needs no API key, and web search and rerank are off. Unchecked, the cloud model of the entered
   API key answers as usual. The box appears only on loopback pages while oMLX is running and never
   in the deployed build. `serve_local` reads the oMLX key from `OMLX_API_KEY` or the keychain item
@@ -702,7 +702,7 @@ Deep Research query -> Obsidian note -> re-index -> your notes cited in next que
 | **Explicit full curate workflow** | Zotero collection + PDFs and its Zotero/Anthropic/Google credentials |
 | **Option-specific APIs** | Resend is needed only for explicit email/deploy work; OpenAI and Google are explicit choices for supported registry features |
 | **Python** | `pip install -r requirements.txt` — anthropic, openai (>=3.35, Decision API), google-genai, pymupdf, Pillow, requests, pyzotero, opendataloader-pdf, numpy, scikit-learn, joblib, umap-learn, hdbscan, sentence-transformers |
-| **Optional** | Obsidian (notes/Graph View), PaperBanana (timeline images), Zotero Desktop (one-click PDF), Ollama `qwen3-embedding:4b-q8_0` + oMLX Qwen4 (offline Deep Research) |
+| **Optional** | Obsidian (notes/Graph View), PaperBanana (timeline images), Zotero Desktop (one-click PDF), Ollama `qwen3-embedding:4b-q8_0` + oMLX Qwen3.8-Flash-Next (offline Deep Research) |
 
 ---
 

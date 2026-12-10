@@ -223,7 +223,7 @@ OpenAI, Google 또는 로컬 loopback `local` 모델(oMLX)을 지원한다. `com
 1–32,000 범위다. 모델이 원문 근거 인용을 만들지 못하면 텍스트 작업은 답변을 성공으로 가장하지 않는다.
 
 위 JSON을 `chat.request.json`으로 저장하고 아래처럼 실행한다. `summary`는 `feature`를 `summary`로
-바꾸고 질문을 요약 요청으로 수정하면 된다. oMLX 서버에 `Qwen4-35B-A3B-oQ4e-mtp`이 떠 있어야 한다.
+바꾸고 질문을 요약 요청으로 수정하면 된다. oMLX 서버에 `Qwen3.8-Flash-Next-oQ4e-mtp`이 떠 있어야 한다.
 
 ```bash
 python pipeline/run_feature.py --request chat.request.json
