@@ -1808,9 +1808,10 @@ def _run_topic_index(topic=None, cross=None):
     }
 
     // ── LLM re-rank ──────────────────────────────────────────────────
-    // RRF top-20 을 답변 백엔드의 FAST tier 모델(Anthropic→Sonnet, Google→Flash,
-    // OpenAI→소형)로 재정렬. 단발성 non-stream 호출. 어떤 실패든(파싱/타임아웃/
-    // 인증) RRF 상위 topK 로 조용히 폴백한다 — 답변 경로는 그대로.
+    // RRF top-20 을 답변 백엔드의 FAST tier 모델(Sonnet 5.5 / GPT-5.5 / Gemini 4 Neon)로
+    // 재정렬. 단발성 non-stream 호출. 어떤 실패든(파싱/타임아웃/인증) RRF 상위 topK 로
+    // 조용히 폴백한다 — 답변 경로는 그대로. 6 초 안에 들어오도록 사고를 줄인다: 실측
+    // GPT-5.5 는 기본 9.2 초·low 6.2 초·none 3.5 초, Sonnet 5.5 effort=low 는 2.9 초.
     async function rerankCall(backend, apiKey, model, sys, user) {
       if (backend === 'anthropic') {
         const resp = await deepFetch('https://api.anthropic.com/v1/messages', {
@@ -1823,24 +1824,30 @@ def _run_topic_index(topic=None, cross=None):
           },
           body: JSON.stringify({
             model: model,
-            max_tokens: 512,
+            max_tokens: anthropicMaxTokens(model, 512),
+            output_config: { effort: 'low' },
             system: sys,
             messages: [{ role: 'user', content: user }],
           }),
         });
         if (!resp.ok) throw new Error('Anthropic rerank ' + resp.status);
         const data = await resp.json();
-        return (data.content && data.content[0] && data.content[0].text) || '';
+        // An adaptive-thinking reply can open with a thinking block, so read
+        // every text block, not content[0].
+        let t = '';
+        if (data.content) for (const b of data.content) if (b.type === 'text' && b.text) t += b.text;
+        return t;
       }
       if (backend === 'openai') {
         const resp = await deepFetch('https://api.openai.com/v1/chat/completions', {
           method: 'POST',
           headers: { 'content-type': 'application/json', 'authorization': 'Bearer ' + apiKey },
-          body: JSON.stringify({
+          // GPT-5.x accepts reasoning_effort 'none'; GPT-6 rejects it.
+          body: JSON.stringify(Object.assign({
             model: model,
             messages: [{ role: 'system', content: sys }, { role: 'user', content: user }],
-            max_completion_tokens: 512,
-          }),
+            max_completion_tokens: openaiMaxTokens(model, 512),
+          }, /^gpt-5/.test(model) ? { reasoning_effort: 'none' } : {})),
         });
         if (!resp.ok) throw new Error('OpenAI rerank ' + resp.status);
         const data = await resp.json();
@@ -2137,8 +2144,8 @@ def _run_topic_index(topic=None, cross=None):
     }
 
     const MODEL_MAP = {
-      anthropic: { fast: 'claude-sonnet-5', smart: 'claude-opus-5-5', top: 'claude-opus-5-5' },
-      openai:    { fast: 'gpt-4.1',          smart: 'gpt-6.2-astra',     top: 'gpt-6.2-astra' },
+      anthropic: { fast: 'claude-sonnet-5-5', smart: 'claude-opus-5-5', top: 'claude-opus-5-5' },
+      openai:    { fast: 'gpt-5.5',           smart: 'gpt-6.2-astra',   top: 'gpt-6.2-astra' },
       google:    { fast: 'gemini-4-neon', smart: 'gemini-4-neon', top: 'gemini-4-neon' },
     };
 
@@ -2179,8 +2186,8 @@ def _run_topic_index(topic=None, cross=None):
     // the user sees what they're picking. Keyed by the same backend
     // names detectBackend() returns.
     const MODEL_LABEL = {
-      anthropic: { fast: 'Sonnet 5', smart: 'Opus 5.5', top: 'Opus 5.5' },
-      openai:    { fast: 'GPT-4.1',   smart: 'GPT-6.2 Astra', top: 'GPT-6.2 Astra' },
+      anthropic: { fast: 'Sonnet 5.5', smart: 'Opus 5.5', top: 'Opus 5.5' },
+      openai:    { fast: 'GPT-5.5',    smart: 'GPT-6.2 Astra', top: 'GPT-6.2 Astra' },
       google:    { fast: 'Gemini 4 Neon', smart: 'Gemini 4 Neon', top: 'Gemini 4 Neon' },
       local:     { fast: 'local model', smart: 'local model', top: 'local model' },
     };
@@ -2200,7 +2207,7 @@ def _run_topic_index(topic=None, cross=None):
     function updateDeepModelLabels() {
       // Refresh the Fast/Smart dropdown labels based on whatever key is
       // currently cached. Called on page load and after any key prompt
-      // so the user sees concrete model names like "Fast (cost: Sonnet 5)".
+      // so the user sees concrete model names like "Fast (cost: Sonnet 5.5)".
       const sel = document.getElementById('deep-model');
       if (!sel) return;
       const backend = detectBackend(deepActiveKey());
@@ -2240,7 +2247,7 @@ def _run_topic_index(topic=None, cross=None):
         stream: true,
       };
       if (deepWebSearchOn()) {
-        // Sonnet 5 / Opus 5.5 는 dynamic-filtering 신형(web_search_20260209) 지원.
+        // Sonnet 5.5 / Opus 5.5 는 dynamic-filtering 신형(web_search_20260209) 지원.
         // (구 Haiku 4.5 만 web_search_20250305 — 현재 매핑엔 없음.) 서버 툴이라 브라우저
         // BYOK 에서 그대로 동작하고, 스트림 파서는 text_delta 외 블록을 무시한다.
         body.tools = [{
@@ -2250,7 +2257,7 @@ def _run_topic_index(topic=None, cross=None):
         }];
         body.system = prompt.system + WEB_SEARCH_ADDENDUM;
       }
-      // Adaptive-thinking models (Opus 5.5, Sonnet 5, Fable 5) REJECT the
+      // Adaptive-thinking models (Opus 5.5, Sonnet 5.5, Fable 5) REJECT the
       // legacy budget-based thinking.type.enabled (HTTP 400). Send it ONLY to
       // models known to take the explicit budget form — whitelist, so any
       // future model defaults to no thinking param (safe on both kinds).
@@ -4481,7 +4488,7 @@ def _run_topic_index(topic=None, cross=None):
         '          <option value="medium">Medium (2x)</option>\n'
         '          <option value="long">Long (5x)</option>\n'
         '        </select>\n'
-        '        <select id="deep-model" class="deep-model" title="모델 등급. 키에 따라 Fast는 Anthropic Sonnet 5 / OpenAI GPT-4.1 / Google Gemini 4 Neon, Smart는 Anthropic Opus 5.5 / OpenAI GPT-6.2 Astra / Google Gemini 4 Neon 으로 자동 매핑">\n'
+        '        <select id="deep-model" class="deep-model" title="모델 등급. 키에 따라 Fast는 Anthropic Sonnet 5.5 / OpenAI GPT-5.5 / Google Gemini 4 Neon, Smart는 Anthropic Opus 5.5 / OpenAI GPT-6.2 Astra / Google Gemini 4 Neon 으로 자동 매핑">\n'
         '          <option value="fast">Fast (cheap)</option>\n'
         '          <option value="smart">Smart (best)</option>\n'
         '        </select>\n'

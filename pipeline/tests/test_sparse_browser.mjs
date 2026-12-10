@@ -412,6 +412,7 @@ function makeHarness(indices, options = {}) {
       deepLoadLocalLLM,
       fitLocalUser,
       resolveModel,
+      rerankCandidates,
       state: () => ({
         index: DEEP.index,
         mode: DEEP.retrievalMode || '',
@@ -650,8 +651,33 @@ console.log("[9b] Anthropic Deeper plans, writes and assembles on Opus 5.5");
   const tiers = makeHarness([sparseFixture()]).api;
   assert(["anthropic", "openai", "google"].every((b) => tiers.resolveModel(b, "smart") === tiers.resolveModel(b, "top")),
     "Smart is the top model for every backend, so the locked Deeper dropdown can show Smart");
-  assert(tiers.resolveModel("anthropic", "fast") === "claude-sonnet-5" && tiers.resolveModel("openai", "fast") === "gpt-4.1",
-    "the Fast tier (plain Deep Research and re-rank) is unchanged");
+  assert(tiers.resolveModel("anthropic", "fast") === "claude-sonnet-5-5" && tiers.resolveModel("openai", "fast") === "gpt-5.5",
+    "the Fast tier (plain Deep Research and re-rank) is Sonnet 5.5 / GPT-5.5");
+}
+
+console.log("[9c] the Fast-tier re-rank keeps thinking low and reads past a thinking block");
+{
+  const candidates = ["a", "b", "c", "d", "e", "f"].map((slug) => ({ chunk: { slug, section: "Essence", text: slug + " passage" } }));
+  const anthropic = makeHarness([sparseFixture()], {
+    key: "sk-ant-test",
+    providerResponse: () => jsonResponse({ content: [
+      { type: "thinking", thinking: "순위 사고 과정" }, { type: "text", text: "[4,1,5]" },
+    ] }),
+  });
+  const picked = await anthropic.api.rerankCandidates("query", candidates, 3);
+  assert(picked.map((c) => c.chunk.slug).join() === "e,b,f",
+    "a reply that opens with a thinking block still re-ranks (no silent RRF fallback)");
+  const [abody] = anthropic.stats.providerBodies;
+  assert(abody.model === "claude-sonnet-5-5" && abody.output_config && abody.output_config.effort === "low",
+    "the Anthropic re-rank runs Sonnet 5.5 at low effort to stay inside its 6 s budget");
+  const openai = makeHarness([sparseFixture()], {
+    providerResponse: () => completionResponse("[2,0,3]"),
+  });
+  const opicked = await openai.api.rerankCandidates("query", candidates, 3);
+  assert(opicked.map((c) => c.chunk.slug).join() === "c,a,d", "the OpenAI re-rank order is applied");
+  const [obody] = openai.stats.providerBodies;
+  assert(obody.model === "gpt-5.5" && obody.reasoning_effort === "none",
+    "the OpenAI re-rank runs GPT-5.5 without reasoning to stay inside its 6 s budget");
 }
 {
   const anthropicText = (text) => jsonResponse({ content: [
