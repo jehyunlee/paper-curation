@@ -3492,8 +3492,11 @@ def main():
         else:
             run_step("review_to_html",
                      ["python", "pipeline/review_to_html.py", "--all"], 600)
+        # After writing index.html it refreshes the Zotero key cache with the
+        # same two library scans as inject_frontmatter (the index just changed,
+        # so the cache is always stale here); 600s cut that refresh off.
         run_step("build_topic_index",
-                 ["python", "pipeline/build_topic_index.py", topic], 600)
+                 ["python", "pipeline/build_topic_index.py", topic], 1800)
 
         # Atom 피드(feed.xml) — build_topic_index 가 심은 autodiscovery <link> 의 대상.
         run_step("build_rss",
