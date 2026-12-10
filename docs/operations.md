@@ -468,6 +468,10 @@ brew install --cask temurin   # Java for opendataloader-pdf
   Views (including `_cross`), pages, `review.md` Related Papers blocks, and
   networks are rebuilt, and the existing bibliography DB is synchronized.
   `--recompute --dry-run` only reports the plan; it does not extract or embed.
+  A single-topic run (`topic_modeling` / `extract_insights`) updates the global
+  store and then re-derives every other topic's view from it, because topics
+  share papers: a view left as it was would carry an older copy of a re-explained
+  pair, and the import below refuses conflicting copies.
   `sync_paper_connections.py --import` imports only embedding edges and refuses
   incomplete inputs before replacing data. Generated `paper_connections` rows
   retain their explanation model, quotes, reverse reasons, and numeric cosine;

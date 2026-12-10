@@ -300,7 +300,8 @@ def filter_for_topic(global_conns, topic_slugs):
 
 
 def sync_topic_connections(new_connections, topic, topic_slugs, topic_dir, log=print):
-    """Full workflow: merge to global → filter for topic → save topic file.
+    """Full workflow: merge to global → filter for topic → save topic file,
+    then re-derive every other topic's view from the same global store.
 
     Args:
         new_connections: newly computed connections dict {slug: [{slug, relation, reason}]}
@@ -332,4 +333,25 @@ def sync_topic_connections(new_connections, topic, topic_slugs, topic_dir, log=p
         json.dump(topic_conns, f, ensure_ascii=False, indent=2)
     log(f"  Topic connections: {len(topic_conns)} papers, {topic_total} links → {conn_path}")
 
+    _resync_other_topic_views(global_conns, topic)
     return topic_conns
+
+
+def _resync_other_topic_views(global_conns, topic):
+    """Re-derive the other topics' views so no two views disagree on a pair.
+
+    Topics share papers, so a run of one topic changes connections that other
+    topics also show. Left as they were, two views carry different copies of the
+    same claim and ``sync_paper_connections --import`` refuses the whole import.
+    ``_cross`` is merged from these views later by ``build_cross_index``.
+    """
+    from rebuild_connections import (authoritative_view, discover_topics, load_index,
+                                      rebuild_data, topic_path)
+    index = load_index()
+    others = [t for t in discover_topics(index)
+              if t not in (topic, "_cross")
+              and (topic_path(t) / "_paper_connections.json").exists()]
+    if others:
+        rebuild_data(others, index=index, global_connections=global_conns,
+                     previous_sources=set(),
+                     connections=authoritative_view(global_conns, index))

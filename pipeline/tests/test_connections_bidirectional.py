@@ -14,6 +14,7 @@ PIPELINE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PIPELINE not in sys.path:
     sys.path.insert(0, PIPELINE)
 
+import lib.connections as connections  # noqa: E402
 from lib.connections import (  # noqa: E402
     filter_for_topic,
     make_bidirectional_deduped,
@@ -21,15 +22,17 @@ from lib.connections import (  # noqa: E402
 )
 from lib.related import build_connections  # noqa: E402
 import build_bibliography_db as bib  # noqa: E402
+import rebuild_connections  # noqa: E402
 import sync_paper_connections as sync  # noqa: E402
 
 PAPERS = [{"slug": "A"}, {"slug": "B"}, {"slug": "C"}]
 
 
-def _edge(target, cosine):
+def _edge(target, cosine, reason="A는 실험 계획을 고정하며 B는 관측 결과에 따라 계획을 갱신한다.",
+          source="A", papers=PAPERS):
     explanation = {
         "relation": "alternative",
-        "reason": "A는 실험 계획을 고정하며 B는 관측 결과에 따라 계획을 갱신한다.",
+        "reason": reason,
         "model": "claude-sonnet-5",
         "evidence": {"source_quote": "A uses fixed experimental plans.",
                      "target_quote": "B updates plans using observations."},
@@ -41,7 +44,7 @@ def _edge(target, cosine):
         },
     }
     with patch("lib.related.explain_pair", return_value=explanation):
-        return build_connections({"A": [(target, cosine)]}, PAPERS)["A"][0]
+        return build_connections({source: [(target, cosine)]}, papers)[source][0]
 
 
 class BidirectionalConnectionTests(unittest.TestCase):
@@ -133,6 +136,49 @@ class BidirectionalConnectionTests(unittest.TestCase):
             self.assertIn("source_quote", restored[source][0]["evidence"])
             self.assertIn("target_quote", restored[source][0]["evidence"])
             self.assertIsInstance(restored[source][0]["evidence"]["cosine"], float)
+
+
+class SharedPaperViewTests(unittest.TestCase):
+    def test_topic_run_rederives_other_topic_views_of_shared_papers(self):
+        # A and B belong to t1 and t2. Re-running t2 re-explains A→B; t1 must not
+        # keep the old copy, or the DB import sees two versions of one claim.
+        new_reason = "A의 고정 계획과 B의 관측 기반 갱신은 같은 실험 설계 문제를 다르게 푼다."
+        a, b, c = "001_A", "002_B", "003_C"
+        index = [{"slug": a, "topics": ["t1", "t2"]}, {"slug": b, "topics": ["t1", "t2"]},
+                 {"slug": c, "topics": ["t2"]}]
+
+        def edge(**kw):
+            return _edge(b, .8, source=a, papers=index, **kw)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            docs = Path(tmp) / "docs"
+            papers = docs / "papers"
+            papers.mkdir(parents=True)
+            (papers / "_papers_index.json").write_text(json.dumps(index), encoding="utf-8")
+            old_global = {a: [{**edge(), "source_topic": "t1"}]}
+            (papers / "_global_connections.json").write_text(
+                json.dumps(old_global, ensure_ascii=False), encoding="utf-8")
+            old_view = make_bidirectional_deduped(old_global)
+            for topic, members in (("t1", {a, b}), ("t2", {a, b, c})):
+                (docs / topic).mkdir()
+                view = {slug: old_view.get(slug, []) for slug in members}
+                (docs / topic / "_paper_connections.json").write_text(
+                    json.dumps(filter_for_topic(view, members), ensure_ascii=False), encoding="utf-8")
+            with patch.object(connections, "PAPERS_DIR", str(papers)), \
+                 patch.object(connections, "GLOBAL_CONN_PATH", str(papers / "_global_connections.json")), \
+                 patch.object(rebuild_connections, "DOCS", str(docs)), \
+                 patch.object(rebuild_connections, "PAPERS", str(papers)), \
+                 patch.object(rebuild_connections, "INDEX", str(papers / "_papers_index.json")), \
+                 patch.object(sync, "DOCS", docs), patch("builtins.print"):
+                # build_connections returns every processed source, linked or not.
+                connections.sync_topic_connections({a: [edge(reason=new_reason)], c: []},
+                                                   "t2", [a, b, c], str(docs / "t2"),
+                                                   log=lambda *_: None)
+                claims, per_topic = sync.load_json_connections()
+            t1 = json.loads((docs / "t1" / "_paper_connections.json").read_text(encoding="utf-8"))
+        self.assertEqual(t1[a][0]["reason"], new_reason)
+        self.assertEqual(claims[(a, b, "alternative")]["topics"], {"t1", "t2"})
+        self.assertEqual(per_topic, {"t1": 2, "t2": 2})
 
 
 class ProcessedEmptyTests(unittest.TestCase):
