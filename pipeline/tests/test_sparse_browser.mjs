@@ -302,6 +302,13 @@ function denseFixture(marker) {
   return value;
 }
 
+// OpenAI GPT-5/6 calls carry REASONING_ALLOWANCE on top of the visible
+// budget; planner stubs are keyed on the visible part.
+const REASONING_ALLOWANCE = 16384;
+function visibleBudget(body) {
+  return /^gpt-[56]/.test(body.model) ? body.max_completion_tokens - REASONING_ALLOWANCE : body.max_completion_tokens;
+}
+
 function makeHarness(indices, options = {}) {
   const queue = indices.slice();
   let loadedIndex;
@@ -404,6 +411,7 @@ function makeHarness(indices, options = {}) {
       deepRequestStop,
       deepLoadLocalLLM,
       fitLocalUser,
+      resolveModel,
       state: () => ({
         index: DEEP.index,
         mode: DEEP.retrievalMode || '',
@@ -596,8 +604,8 @@ console.log("[9] parallel Deeper drafts keep section order and one assembly stre
     providerResponse: (body) => {
       if (body.stream) return ++assemblies === 1 ? output.response :
         streamResponse("중복 취합기의 답변 [ref:1].");
-      if (body.max_completion_tokens === 800) return completionResponse('["protein catalyst"]');
-      if (body.max_completion_tokens === 1500) return completionResponse(JSON.stringify([
+      if (visibleBudget(body) === 800) return completionResponse('["protein catalyst"]');
+      if (visibleBudget(body) === 1500) return completionResponse(JSON.stringify([
         { title: "첫 단락", refs: [1] }, { title: "둘째 단락", refs: [1] },
       ]));
       if (writers.length >= 2) return completionResponse("중복 실행의 단락 [ref:1].");
@@ -625,6 +633,51 @@ console.log("[9] parallel Deeper drafts keep section order and one assembly stre
   output.end();
   await pending;
   assert(h.api.state().answer === "취합한 한국어 보고서 [ref:1].", "Deeper streams one intact report with the original citations");
+  const planners = h.stats.providerBodies.filter((body) => !body.stream && [800, 1500].includes(visibleBudget(body)));
+  assert(planners.length === 2 && planners.every((body) => body.model === "gpt-6.2-astra"),
+    "both Deeper planners run on the top OpenAI model, not the Fast tier");
+  assert(planners.map((body) => body.max_completion_tokens).join() === [800 + REASONING_ALLOWANCE, 1500 + REASONING_ALLOWANCE].join(),
+    "planner caps add the reasoning allowance, so reasoning cannot consume the plan");
+  const assembled = h.stats.providerBodies.find((body) => body.stream);
+  assert(assembled.model === "gpt-6.2-astra" && assembled.reasoning_effort === "high",
+    "the assembler streams on GPT-6.2 Astra at high reasoning effort");
+  assert(h.stats.statuses.some((s) => s.includes("조사 계획 수립 중 (GPT-6.2 Astra)")),
+    "the planning status names the top model");
+}
+
+console.log("[9b] Anthropic Deeper plans, writes and assembles on Opus 5.5");
+{
+  const tiers = makeHarness([sparseFixture()]).api;
+  assert(["anthropic", "openai", "google"].every((b) => tiers.resolveModel(b, "smart") === tiers.resolveModel(b, "top")),
+    "Smart is the top model for every backend, so the locked Deeper dropdown can show Smart");
+  assert(tiers.resolveModel("anthropic", "fast") === "claude-sonnet-5" && tiers.resolveModel("openai", "fast") === "gpt-4.1",
+    "the Fast tier (plain Deep Research and re-rank) is unchanged");
+}
+{
+  const anthropicText = (text) => jsonResponse({ content: [
+    { type: "thinking", thinking: "계획 전 사고 과정" }, { type: "text", text },
+  ] });
+  const h = makeHarness([sparseFixture()], {
+    key: "sk-ant-test",
+    providerResponse: (body) => {
+      if (body.stream) return streamResponse("Opus 취합 보고서 [ref:1].", "anthropic");
+      if (body.max_tokens === 800 + REASONING_ALLOWANCE) return anthropicText('["protein catalyst"]');
+      if (body.max_tokens === 1500 + REASONING_ALLOWANCE) return anthropicText(JSON.stringify([{ title: "단락", refs: [1] }]));
+      return anthropicText("Opus 단락 [ref:1].");
+    },
+  });
+  h.document.getElementById("deep-deeper").checked = true;
+  await h.api.runDeepResearch("protein catalyst");
+  const bodies = h.stats.providerBodies;
+  assert(bodies.length === 4 && bodies.every((body) => body.model === "claude-opus-5-5"),
+    "investigation plan, outline, section writer and assembler all use Opus 5.5");
+  assert(bodies.every((body) => body.thinking === undefined),
+    "adaptive-thinking Opus 5.5 never receives the legacy thinking budget");
+  assert(bodies.some((body) => body.max_tokens === 1500 + REASONING_ALLOWANCE),
+    "the outline cap leaves room for default thinking");
+  assert(h.api.state().answer === "Opus 취합 보고서 [ref:1].", "the Opus plan reaches a full report (no silent outline fallback)");
+  assert(h.stats.statuses.some((s) => s.includes("리포트 구조 설계 중") && s.includes("Opus 5.5")),
+    "the outline status names Opus 5.5");
 }
 
 console.log("[10] stop rejects late deltas, then permits a clean new report");
@@ -692,8 +745,8 @@ console.log("[12] retired Deeper workers cannot join a retry or overwrite its ca
     },
     providerResponse: (body) => {
       if (body.stream) return output.response;
-      if (body.max_completion_tokens === 800) return completionResponse('["protein climate"]');
-      if (body.max_completion_tokens === 1500) return completionResponse(JSON.stringify([
+      if (visibleBudget(body) === 800) return completionResponse('["protein climate"]');
+      if (visibleBudget(body) === 1500) return completionResponse(JSON.stringify([
         { title: "첫 단락", refs: [1] }, { title: "둘째 단락", refs: [2] },
       ]));
       if (!failedWriter) { failedWriter = true; return jsonResponse({ error: "invalid_api_key" }, 401); }

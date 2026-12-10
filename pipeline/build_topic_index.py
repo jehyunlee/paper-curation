@@ -2137,8 +2137,8 @@ def _run_topic_index(topic=None, cross=None):
     }
 
     const MODEL_MAP = {
-      anthropic: { fast: 'claude-sonnet-5', smart: 'claude-opus-5', top: 'claude-opus-5' },
-      openai:    { fast: 'gpt-4.1',          smart: 'gpt-5.5',           top: 'gpt-5.5' },
+      anthropic: { fast: 'claude-sonnet-5', smart: 'claude-opus-5-5', top: 'claude-opus-5-5' },
+      openai:    { fast: 'gpt-4.1',          smart: 'gpt-6.2-astra',     top: 'gpt-6.2-astra' },
       google:    { fast: 'gemini-4-neon', smart: 'gemini-4-neon', top: 'gemini-4-neon' },
     };
 
@@ -2148,6 +2148,23 @@ def _run_topic_index(topic=None, cross=None):
     const GOOGLE_THINKING_ALLOWANCE = 16384;
     function googleGenConfig(maxTokens, extra) {
       return Object.assign({ maxOutputTokens: maxTokens + GOOGLE_THINKING_ALLOWANCE }, extra || {});
+    }
+
+    // Anthropic adaptive-thinking models (Opus 5.5 thinks by default) and the
+    // GPT-5/6 reasoning models also spend thinking inside the output cap: an
+    // Opus 5.5 report plan used 2,252 output tokens against a 1,500 cap, and
+    // GPT-6.2 Astra at reasoning_effort=high spent a 1,500 cap on reasoning
+    // alone, leaving no answer. Those calls get this allowance on top of the
+    // visible budget; only tokens actually produced are billed.
+    const REASONING_ALLOWANCE = 16384;
+    // Older Anthropic models that take the explicit thinking budget instead.
+    const ANTHROPIC_BUDGET_THINKING = /sonnet-4-6|haiku-4-5/;
+    const OPENAI_REASONING = /^gpt-[56]/;
+    function anthropicMaxTokens(model, visible) {
+      return ANTHROPIC_BUDGET_THINKING.test(model) ? visible : visible + REASONING_ALLOWANCE;
+    }
+    function openaiMaxTokens(model, visible) {
+      return OPENAI_REASONING.test(model) ? visible + REASONING_ALLOWANCE : visible;
     }
 
     function resolveModel(backend, tier) {
@@ -2162,8 +2179,8 @@ def _run_topic_index(topic=None, cross=None):
     // the user sees what they're picking. Keyed by the same backend
     // names detectBackend() returns.
     const MODEL_LABEL = {
-      anthropic: { fast: 'Sonnet 5', smart: 'Opus 5', top: 'Opus 5' },
-      openai:    { fast: 'GPT-4.1',   smart: 'GPT-5.5',    top: 'GPT-5.5' },
+      anthropic: { fast: 'Sonnet 5', smart: 'Opus 5.5', top: 'Opus 5.5' },
+      openai:    { fast: 'GPT-4.1',   smart: 'GPT-6.2 Astra', top: 'GPT-6.2 Astra' },
       google:    { fast: 'Gemini 4 Neon', smart: 'Gemini 4 Neon', top: 'Gemini 4 Neon' },
       local:     { fast: 'local model', smart: 'local model', top: 'local model' },
     };
@@ -2217,13 +2234,13 @@ def _run_topic_index(topic=None, cross=None):
       }
       const body = {
         model: model,
-        max_tokens: maxTokens,
+        max_tokens: anthropicMaxTokens(model, maxTokens),
         system: prompt.system,
         messages: [{ role: 'user', content: prompt.user }],
         stream: true,
       };
       if (deepWebSearchOn()) {
-        // Sonnet 5 / Opus 5 는 dynamic-filtering 신형(web_search_20260209) 지원.
+        // Sonnet 5 / Opus 5.5 는 dynamic-filtering 신형(web_search_20260209) 지원.
         // (구 Haiku 4.5 만 web_search_20250305 — 현재 매핑엔 없음.) 서버 툴이라 브라우저
         // BYOK 에서 그대로 동작하고, 스트림 파서는 text_delta 외 블록을 무시한다.
         body.tools = [{
@@ -2233,11 +2250,11 @@ def _run_topic_index(topic=None, cross=None):
         }];
         body.system = prompt.system + WEB_SEARCH_ADDENDUM;
       }
-      // Adaptive-thinking models (Opus 5, Sonnet 5, Fable 5) REJECT the
+      // Adaptive-thinking models (Opus 5.5, Sonnet 5, Fable 5) REJECT the
       // legacy budget-based thinking.type.enabled (HTTP 400). Send it ONLY to
       // models known to take the explicit budget form — whitelist, so any
       // future model defaults to no thinking param (safe on both kinds).
-      if (/sonnet-4-6|haiku-4-5/.test(model)) {
+      if (ANTHROPIC_BUDGET_THINKING.test(model)) {
         body.thinking = { type: 'enabled', budget_tokens: thinkingBudget };
       }
       const resp = await deepFetch('https://api.anthropic.com/v1/messages', {
@@ -2291,10 +2308,10 @@ def _run_topic_index(topic=None, cross=None):
           { role: 'system', content: prompt.system },
           { role: 'user', content: prompt.user },
         ],
-        max_completion_tokens: spec.max_tokens,
+        max_completion_tokens: openaiMaxTokens(model, spec.max_tokens),
         stream: true,
       };
-      if (model.indexOf('gpt-5') === 0) {
+      if (OPENAI_REASONING.test(model)) {
         body.reasoning_effort = 'high';
       }
       deepSetStatus('\u270D\uFE0F 답변 작성 중...');
@@ -3022,7 +3039,7 @@ def _run_topic_index(topic=None, cross=None):
       // OpenAI 는 web_search 미지원이라 코퍼스 전용 유지 (일반 Deep 과 동일).
       const useWeb = !!web && deepWebSearchOn();
       if (backend === 'anthropic') {
-        const abody = { model: model, max_tokens: mt, system: useWeb ? (sys + WEB_SEARCH_ADDENDUM) : sys, messages: [{ role: 'user', content: user }] };
+        const abody = { model: model, max_tokens: anthropicMaxTokens(model, mt), system: useWeb ? (sys + WEB_SEARCH_ADDENDUM) : sys, messages: [{ role: 'user', content: user }] };
         if (useWeb) abody.tools = [{ type: /haiku-4-5/.test(model) ? 'web_search_20250305' : 'web_search_20260209', name: 'web_search', max_uses: 3 }];
         const resp = await deepFetch('https://api.anthropic.com/v1/messages', {
           method: 'POST',
@@ -3040,7 +3057,7 @@ def _run_topic_index(topic=None, cross=None):
         const resp = await deepFetch('https://api.openai.com/v1/chat/completions', {
           method: 'POST',
           headers: { 'content-type': 'application/json', 'authorization': 'Bearer ' + apiKey },
-          body: JSON.stringify({ model: model, messages: [{ role: 'system', content: sys }, { role: 'user', content: user }], max_completion_tokens: mt }),
+          body: JSON.stringify({ model: model, messages: [{ role: 'system', content: sys }, { role: 'user', content: user }], max_completion_tokens: openaiMaxTokens(model, mt) }),
         });
         if (!resp.ok) { const eb = await resp.text().catch(function(){ return ''; }); throw new Error('OpenAI complete ' + resp.status + ': ' + eb.slice(0, 300)); }
         const data = await resp.json();
@@ -3070,8 +3087,11 @@ def _run_topic_index(topic=None, cross=None):
       throw new Error('Unsupported backend: ' + backend);
     }
 
-    // Planner budgets were sized for cloud latency. A local planner shares
-    // one GPU with queued requests and decodes at ~25 tok/s, so it gets minutes.
+    // Planners run on the top model. Measured cloud latency: Opus 5.5 and
+    // GPT-6.2 Astra took ~10 s for the investigation plan and ~21 s for a
+    // 30-paper report outline, so cloud budgets leave room for 100-paper
+    // outlines. A local planner shares one GPU with queued requests and
+    // decodes at ~25 tok/s, so it gets minutes.
     function planTimeoutMs(backend, cloudMs) {
       return backend === 'local' ? 600000 : cloudMs;
     }
@@ -3092,11 +3112,11 @@ def _run_topic_index(topic=None, cross=None):
       return secs;
     }
 
-    // Orchestrator: plan 3-5 report sections (fast model, JSON). Falls back to
+    // Orchestrator: plan 4-8 report sections (top model, JSON). Falls back to
     // a neutral comparison outline on any failure.
     async function planReportSections(query, all, aspects, lang, backend, apiKey) {
       const fallback = defaultSections(all, lang);
-      const model = resolveModel(backend, 'fast');
+      const model = resolveModel(backend, 'top');
       if (!model) return fallback;
       const lst = all.map(function(s, i) {
         const tag = s.isSeed ? '핵심' : RELATION_KO.alternative;
@@ -3115,7 +3135,7 @@ def _run_topic_index(topic=None, cross=None):
       try {
         text = await Promise.race([
           llmComplete(backend, apiKey, model, sys, user, 1500),
-          new Promise(function(_, rej) { setTimeout(function() { rej(new Error('plan-timeout')); }, planTimeoutMs(backend, 20000)); }),
+          new Promise(function(_, rej) { setTimeout(function() { rej(new Error('plan-timeout')); }, planTimeoutMs(backend, 90000)); }),
         ]);
       } catch (e) { return fallback; }
       let arr = null;
@@ -3244,14 +3264,14 @@ def _run_topic_index(topic=None, cross=None):
 
     async function planInvestigation(query, lang, backend, apiKey) {
       const fallback = [query];
-      const model = resolveModel(backend, 'fast');
+      const model = resolveModel(backend, 'top');
       if (!model) return fallback;
       const pp = buildInvestigationPrompt(query, lang);
       let text = '';
       try {
         text = await Promise.race([
           llmComplete(backend, apiKey, model, pp.system, pp.user, 800),
-          new Promise(function(_, rej) { setTimeout(function() { rej(new Error('plan-timeout')); }, planTimeoutMs(backend, 15000)); }),
+          new Promise(function(_, rej) { setTimeout(function() { rej(new Error('plan-timeout')); }, planTimeoutMs(backend, 60000)); }),
         ]);
       } catch (e) { return fallback; }
       let arr = null;
@@ -3349,7 +3369,7 @@ def _run_topic_index(topic=None, cross=None):
         }
       }
       // PLAN 1 — investigation plan (pre-search): what aspects to research.
-      deepSetStatus('\U0001F52D 조사 계획 수립 중...');
+      deepSetStatus('\U0001F52D 조사 계획 수립 중 (' + topLabel + ')...');
       let aspects = await planInvestigation(query, lang, backend, apiKey);
       if (deepIsSparse(index) && aspects.indexOf(query) === -1) {
         aspects = [query].concat(aspects).slice(0, 6);
@@ -3411,7 +3431,7 @@ def _run_topic_index(topic=None, cross=None):
           doi: s.paper.doi || '', arxiv: s.paper.arxiv || '', figures: s.paper.figures || [] };
       });
       // PLAN 2 — connection/report-structure plan (post-expansion, fine-grained).
-      deepSetStatus('\U0001F9E9 리포트 구조 설계 중 (' + all.length + '편 연결)...');
+      deepSetStatus('\U0001F9E9 리포트 구조 설계 중 (' + all.length + '편 연결 · ' + topLabel + ')...');
       const sections = await planReportSections(query, all, aspects, lang, backend, apiKey);
       deepThrowIfAborted();
       deepRenderSections(sections);
@@ -3446,9 +3466,8 @@ def _run_topic_index(topic=None, cross=None):
       // partial stream and let the ref-integrity guard below rebuild from the
       // section drafts (which already carry correct [ref:N]).
       try {
-        // 취합기는 smart tier 로 — anthropic 도 이제 smart=top=Opus 5 이고 openai/google 도
-        // smart=top 이라 사실상 top 과 동일. 출력 상한 초과 시 아래 가드가 섹션 draft 로 폴백.
-        await assembleReport(query, drafts, lang, backend, apiKey, resolveModel(backend, 'smart') || topModel);
+        // 계획·단락 작성과 같은 top 모델로 취합한다. 출력 상한 초과 시 아래 가드가 섹션 draft 로 폴백.
+        await assembleReport(query, drafts, lang, backend, apiKey, topModel);
       } catch (e) {
         if (deepIsAbort(e)) throw e;  // user 중단 → bubble to outer handler
         if (isAuthError(e)) throw e;  // bad key → outer re-prompt/retry
@@ -4076,17 +4095,25 @@ def _run_topic_index(topic=None, cross=None):
       // length/model dropdowns (the multi-agent report ignores them anyway).
       const deeperCb = document.getElementById('deep-deeper');
       if (deeperCb) {
+        // Deeper runs on the top model, which is the Smart tier for every
+        // backend, so the locked dropdown shows Smart instead of a stale Fast
+        // label; the reader's own choice comes back when Deeper is unticked.
+        let modelBeforeDeeper = null;
         const applyDeeper = function() {
           const on = deeperCb.checked;
           const lenSel = document.getElementById('deep-length');
           const modSel = document.getElementById('deep-model');
           if (lenSel) { if (on) lenSel.value = 'long'; lenSel.disabled = on; }
-          if (modSel) modSel.disabled = on;
+          if (modSel) {
+            if (on && modelBeforeDeeper === null) { modelBeforeDeeper = modSel.value; modSel.value = 'smart'; }
+            if (!on && modelBeforeDeeper !== null) { modSel.value = modelBeforeDeeper; modelBeforeDeeper = null; }
+            modSel.disabled = on;
+          }
           const note = document.getElementById('deep-deeper-note');
           if (note) {
             if (on) {
               const lbl = (MODEL_LABEL[detectBackend(deepActiveKey())] || {}).top || '최상위 모델';
-              note.textContent = '→ Long · ' + lbl + ' · 단락별 에이전트';
+              note.textContent = '→ Long · 계획·작성 ' + lbl + ' · 단락별 에이전트';
             } else { note.textContent = ''; }
           }
         };
@@ -4454,14 +4481,14 @@ def _run_topic_index(topic=None, cross=None):
         '          <option value="medium">Medium (2x)</option>\n'
         '          <option value="long">Long (5x)</option>\n'
         '        </select>\n'
-        '        <select id="deep-model" class="deep-model" title="모델 등급. 키에 따라 Anthropic Sonnet/Opus, OpenAI GPT-4.1/GPT-5.5, Google Gemini 4 Neon 으로 자동 매핑">\n'
+        '        <select id="deep-model" class="deep-model" title="모델 등급. 키에 따라 Fast는 Anthropic Sonnet 5 / OpenAI GPT-4.1 / Google Gemini 4 Neon, Smart는 Anthropic Opus 5.5 / OpenAI GPT-6.2 Astra / Google Gemini 4 Neon 으로 자동 매핑">\n'
         '          <option value="fast">Fast (cheap)</option>\n'
         '          <option value="smart">Smart (best)</option>\n'
         '        </select>\n'
         '        <label class="deep-deeper-lbl" title="체크 시: 답변 생성에 웹 검색을 허용합니다 — 관련 뉴스·빅테크 블로그·코퍼스 밖 최신 논문 참조. Anthropic/Gemini 키에서 동작 (OpenAI 키는 미지원). 검색 호출 비용이 소액 추가됩니다. 기본 OFF = 코퍼스 발췌만 사용.">\n'
         '          <input type="checkbox" id="deep-websearch"> &#x1F310; web\n'
         '        </label>\n'
-        '        <label class="deep-deeper-lbl" title="체크 시: 핵심 논문의 임베딩 유사 연구를 추가 검색하고, 단락별 에이전트가 발췌 근거로 작성한 뒤 오케스트레이터가 취합합니다. 유사도가 논문 간 관계를 검증하지는 않습니다. 분량 Long·최상위 모델이 자동 적용 (LLM 호출·시간·비용 증가).">\n'
+        '        <label class="deep-deeper-lbl" title="체크 시: 핵심 논문의 임베딩 유사 연구를 추가 검색하고, 단락별 에이전트가 발췌 근거로 작성한 뒤 오케스트레이터가 취합합니다. 유사도가 논문 간 관계를 검증하지는 않습니다. 분량 Long이 자동 적용되고, 조사 계획·단락 구성·단락 작성·최종 취합을 모두 최상위 모델(Anthropic Opus 5.5 / OpenAI GPT-6.2 Astra / Google Gemini 4 Neon)이 맡습니다 (LLM 호출·시간·비용 증가).">\n'
         '          <input type="checkbox" id="deep-deeper"> Deeper\n'
         '        </label>\n'
         + _local_model_toggle_html()
