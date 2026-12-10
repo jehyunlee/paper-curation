@@ -88,10 +88,11 @@ class CitedbyRouteTests(unittest.TestCase):
                 f"http://127.0.0.1:{self.port}/api/health", timeout=5) as resp:
             self.assertEqual(resp.status, 200)
             body = json.loads(resp.read().decode("utf-8"))
-        self.assertEqual(body, {
+        self.assertEqual({key: body[key] for key in ("ok", "service")}, {
             "ok": True,
             "service": "paper-curation-serve-local",
         })
+        self.assertNotIn("error", body)
     # ── 정상 경로 ────────────────────────────────────────────────────────
     def test_streams_progress_then_done(self):
         def fake(doi, **kw):

@@ -1310,6 +1310,15 @@ def _run_topic_index(topic=None, cross=None):
       catch (e) { return false; }
     }
 
+    async function deepOfflineEmbedReady() {
+      try {
+        const r = await fetch('/api/health');
+        if (!r.ok) return false;
+        const health = await r.json();
+        return !!(health && health.offline_embed_model);
+      } catch (e) { return false; }
+    }
+
     async function deepLoadIndex() {
       if (DEEP.index) return DEEP.index;
       if (DEEP.loading) {
@@ -1322,8 +1331,10 @@ def _run_topic_index(topic=None, cross=None):
       try {
         // build_offline_index 가 만든 로컬 임베딩 인덱스가 있으면 그것을 쓴다 —
         // 질의 임베딩도 serve_local 이 로컬 Ollama 로 처리해 인터넷이 필요 없다.
+        // serve_local 이 그 질의 모델을 쓸 수 있다고 답할 때만 고른다: Ollama 가
+        // 꺼져 있거나 구버전 서버면 게시 인덱스(Gemini)로 검색한다.
         let resp = null;
-        if (deepIsLoopback()) {
+        if (deepIsLoopback() && await deepOfflineEmbedReady()) {
           const offline = await fetch('_search_index.offline.json');
           if (offline.ok) resp = offline;
         }

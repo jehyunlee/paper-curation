@@ -7,6 +7,10 @@
 Gemini 키로 프록시해 로컬 미리보기에서도 검색이 동작하게 한다.
 
 - GET                 → docs/ 정적 파일 (mime 자동, 디렉토리는 index.html)
+- GET /api/health     → {"ok", "code_version", "offline_embed_model"}. 토픽 페이지는
+                        offline_embed_model 이 있을 때만 오프라인 인덱스를 쓰고,
+                        open*.command 는 code_version 이 체크아웃과 다르면 서버를
+                        다시 띄운다 (오래 떠 있던 구버전 서버 방지).
 - POST /api/embed     → {"text": ...} → gemini-embedding-001 (768d,
                         taskType RETRIEVAL_QUERY) → L2 정규화 후
                         {"embedding": [...], "model": ..., "dim": 768}.
@@ -31,6 +35,7 @@ import argparse
 import base64
 import datetime
 import functools
+import hashlib
 import json
 import math
 import os
@@ -53,8 +58,28 @@ except Exception:
     load_config = None
 from lib.credentials import CredentialsError, resolve_credential
 from lib import local_llm
-from lib.local_embed import LOCAL_EMBED_MODEL
+from lib.local_embed import LOCAL_EMBED_MODEL, local_model_available
 from lib.local_embed import embed_query as local_embed_query
+
+@functools.lru_cache(maxsize=1)
+def code_version() -> str:
+    """Fingerprint of the pipeline sources as of this process's startup.
+
+    The open*.command launchers compare a running server's value with
+    ``--code-version`` from the checkout and restart a server still running
+    older code: one left up since before /api/local-llm existed hid the local
+    model box and answered offline-index queries with Gemini vectors. Every
+    pipeline source counts, not only the modules imported so far, so the
+    value does not depend on what a process happened to import.
+    """
+    files = sorted(path for path in PIPELINE_DIR.rglob("*.py")
+                   if not {"tests", "__pycache__"} & set(path.relative_to(PIPELINE_DIR).parts))
+    digest = hashlib.sha256()
+    for path in files:
+        digest.update(str(path.relative_to(PIPELINE_DIR)).encode("utf-8") + b"\0")
+        digest.update(path.read_bytes() + b"\0")
+    return digest.hexdigest()[:16]
+
 
 # Gemini 임베딩 설정 (인덱스 빌드와 동일 — RETRIEVAL_QUERY 만 다르다).
 GEMINI_MODEL = "gemini-embedding-001"
@@ -231,6 +256,10 @@ class LocalHandler(SimpleHTTPRequestHandler):
             self._send_json(200, {
                 "ok": True,
                 "service": "paper-curation-serve-local",
+                "code_version": code_version(),
+                # Pages use their offline index only while its query model
+                # answers; otherwise they fall back to the published index.
+                "offline_embed_model": LOCAL_EMBED_MODEL if local_model_available() else None,
             })
             return
         if route == "/api/local-llm":
@@ -680,7 +709,13 @@ def main():
     parser.add_argument("--bind", default="127.0.0.1",
                         help="리슨 주소 (기본 127.0.0.1). 이 서버는 운영자 키로 Gemini·Opus를 "
                              "대신 호출하므로 다른 기기에 열려면 명시적으로 지정한다.")
+    parser.add_argument("--code-version", action="store_true",
+                        help="체크아웃 코드의 버전을 출력하고 종료 (실행 중 서버의 /api/health 와 비교용)")
     args = parser.parse_args()
+    if args.code_version:
+        print(code_version())
+        return
+    code_version()  # fix the fingerprint to the code loaded at startup
 
     if not DOCS_DIR.exists():
         print(f"ERROR: docs 디렉토리를 찾을 수 없습니다: {DOCS_DIR}", file=sys.stderr)

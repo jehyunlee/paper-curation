@@ -447,8 +447,9 @@ python pipeline/serve_local.py --topic ai4s       # http://127.0.0.1:8000/ai4s/
 
 - **Retrieval** — `_search_index.offline.json` + `_search_index_offline_emb.bin` (Ollama
   `qwen3-embedding:4b-q8_0`, 768d). A topic page opened on `127.0.0.1`/`localhost` loads this index
-  first and `serve_local` embeds the query with the same model; without it the page uses the
-  published (Gemini) index.
+  first and `serve_local` embeds the query with the same model; without it, or while the Ollama
+  model is unavailable, the page uses the published (Gemini) index. The `open*.command` launchers
+  restart a local server still running older code.
 - **Answers** — only while the Deep panel's **💻 local model** box is checked does oMLX
   `Qwen4-35B-A3B-oQ4e-mtp` (`127.0.0.1:8001`, 512K context) write Deep and Deeper Research answers.
   It needs no API key, and web search and rerank are off. Unchecked, the cloud model of the entered

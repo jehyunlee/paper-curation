@@ -373,7 +373,8 @@ python pipeline/serve_local.py --topic ai4s       # http://127.0.0.1:8000/ai4s/
 ```
 - **검색** — `_search_index.offline.json` + `_search_index_offline_emb.bin`(Ollama
   `qwen3-embedding:4b-q8_0`, 768차원). 토픽 페이지를 `127.0.0.1`/`localhost`로 열면 이 인덱스를 먼저
-  읽고 `serve_local`이 질의를 같은 모델로 임베딩합니다. 없으면 게시 인덱스(Gemini)를 씁니다.
+  읽고 `serve_local`이 질의를 같은 모델로 임베딩합니다. 오프라인 색인이 없거나 Ollama 모델을 쓸 수 없으면
+  게시 인덱스(Gemini)를 씁니다. `open*.command`는 예전 코드로 떠 있는 로컬 서버를 자동으로 다시 띄웁니다.
 - **답변** — Deep 패널의 **💻 local model**을 체크한 동안만 oMLX `Qwen4-35B-A3B-oQ4e-mtp`
   (`127.0.0.1:8001`, 컨텍스트 512K)가 Deep·Deeper Research 답변을 만듭니다. API 키가 필요 없고 웹
   검색과 재정렬은 꺼집니다. 체크하지 않으면 평소처럼 입력한 API 키의 클라우드 모델이 답합니다.

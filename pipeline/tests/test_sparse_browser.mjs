@@ -311,6 +311,10 @@ function makeHarness(indices, options = {}) {
   const fetchImpl = async (url, init = {}) => {
     const target = String(url);
     stats.calls.push({ url: target, init });
+    if (target === "/api/health") {
+      const model = options.offlineEmbedModel === undefined ? "qwen3-embedding:test" : options.offlineEmbedModel;
+      return jsonResponse({ ok: true, offline_embed_model: model });
+    }
     if (target === "_search_index.offline.json") {
       if (!options.offlineIndex) return jsonResponse({ error: "not found" }, 404);
       loadedIndex = options.offlineIndex;
@@ -722,7 +726,7 @@ console.log("[13] loopback pages prefer the offline index and embed with its mod
 {
   const h = makeHarness([denseFixture("hybrid")], { hostname: "localhost", offlineIndex: offlineFixture() });
   await h.api.runDeepResearch("vector retrieval");
-  const urls = h.stats.calls.map((call) => call.url);
+  const urls = h.stats.calls.map((call) => call.url).filter((url) => url !== "/api/health");
   const embed = h.stats.calls.find((call) => call.url === "/api/embed");
   assert(urls[0] === "_search_index.offline.json" && !urls.includes("_search_index.json"), "loopback loads the offline index instead of the published one");
   assert(urls.includes("offline-index.bin") && !urls.includes("legacy-index.bin"), "the offline sidecar named by the offline index is loaded");
@@ -732,14 +736,24 @@ console.log("[13] loopback pages prefer the offline index and embed with its mod
 {
   const h = makeHarness([denseFixture("hybrid")], { hostname: "localhost" });
   await h.api.runDeepResearch("vector retrieval");
-  const urls = h.stats.calls.map((call) => call.url);
+  const urls = h.stats.calls.map((call) => call.url).filter((url) => url !== "/api/health");
   assert(urls[0] === "_search_index.offline.json" && urls[1] === "_search_index.json", "missing offline index falls back to the published index");
   assert(h.api.state().answer.includes("Grounded result"), "fallback index still answers");
 }
 {
+  // Ollama down, or a server older than the offline route: its /api/embed
+  // would return Gemini vectors, so the page must not pick the offline index.
+  const h = makeHarness([denseFixture("hybrid")], { hostname: "localhost", offlineIndex: offlineFixture(), offlineEmbedModel: null });
+  await h.api.runDeepResearch("vector retrieval");
+  const urls = h.stats.calls.map((call) => call.url);
+  assert(urls.includes("/api/health") && !urls.includes("_search_index.offline.json"), "without a local query model the offline index is not requested");
+  assert(urls.includes("_search_index.json"), "the published index is used instead");
+  assert(h.api.state().answer.includes("Grounded result"), "the published index still answers");
+}
+{
   const h = makeHarness([denseFixture("hybrid")], { offlineIndex: offlineFixture() });
   await h.api.runDeepResearch("vector retrieval");
-  assert(!h.stats.calls.some((call) => call.url === "_search_index.offline.json"), "a deployed (non-loopback) page never requests the offline index");
+  assert(!h.stats.calls.some((call) => call.url === "_search_index.offline.json" || call.url === "/api/health"), "a deployed (non-loopback) page never requests the offline index or the local health route");
 }
 
 const LOCAL_INFO = { model: "Qwen4-test", context_window: 32768 };

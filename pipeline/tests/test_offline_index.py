@@ -253,6 +253,30 @@ class _ServeLocalCase(unittest.TestCase):
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
 
+class HealthRouteTests(_ServeLocalCase):
+    def _health(self):
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/api/health", timeout=10) as resp:
+            return json.loads(resp.read())
+
+    def test_reports_the_local_query_model_only_while_it_answers(self):
+        for available, expected in ((True, local_embed.LOCAL_EMBED_MODEL), (False, None)):
+            with self.subTest(available=available), \
+                 patch.object(serve_local, "local_model_available", return_value=available):
+                self.assertEqual(self._health()["offline_embed_model"], expected)
+
+    def test_code_version_tracks_the_loaded_repo_sources(self):
+        version = self._health()["code_version"]
+        self.assertRegex(version, r"^[0-9a-f]{16}$")
+        serve_local.code_version.cache_clear()
+        self.addCleanup(serve_local.code_version.cache_clear)
+        self.assertEqual(serve_local.code_version(), version)
+        source = Path(serve_local.__file__).read_bytes()
+        with patch.object(Path, "read_bytes", lambda path: (source + b"# edited") if path.name == "serve_local.py"
+                          else open(path, "rb").read()):
+            serve_local.code_version.cache_clear()
+            self.assertNotEqual(serve_local.code_version(), version)
+
+
 class EmbedRouteTests(_ServeLocalCase):
     def _post(self, payload):
         req = urllib.request.Request(
