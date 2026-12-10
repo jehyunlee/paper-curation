@@ -86,20 +86,28 @@ def model_info(timeout: float = 5) -> dict:
 
 
 def chat_request(system: str, user: str, max_tokens: int, stream: bool,
-                 json_schema: dict | None = None) -> Request:
-    """Chat completion for the fixed local model with thinking disabled.
+                 json_schema: dict | None = None, thinking_budget: int = 0) -> Request:
+    """Chat completion for the fixed local model.
 
-    The model reasons by default; Deep Research prompts already plan explicitly,
-    and hidden reasoning tokens would consume the output budget.
-    ``json_schema`` asks oMLX for strict structured output.
+    ``max_tokens`` sizes the visible answer. A positive ``thinking_budget``
+    lets the model reason first: oMLX closes the reasoning after that many
+    tokens (it arrives as ``reasoning_content``, apart from ``content``), and
+    the cap grows by the budget. Without it thinking is off. Reasoning made
+    the local reviews far better (2.50 to 3.93 of 5, eval 2026-12-11) at about
+    ten times the latency. ``json_schema`` asks oMLX for strict structured
+    output; its grammar suppresses reasoning, so the two are not combined.
     """
+    if thinking_budget and json_schema is not None:
+        raise ValueError("oMLX's json_schema grammar suppresses thinking")
     body = {
         "model": LOCAL_LLM_MODEL,
         "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
-        "max_tokens": max_tokens,
+        "max_tokens": max_tokens + thinking_budget,
         "stream": stream,
-        "chat_template_kwargs": {"enable_thinking": False},
+        "chat_template_kwargs": {"enable_thinking": thinking_budget > 0},
     }
+    if thinking_budget:
+        body["thinking_budget"] = thinking_budget
     if json_schema is not None:
         body["response_format"] = {"type": "json_schema", "json_schema": {
             "name": "response", "strict": True, "schema": json_schema}}
@@ -107,10 +115,11 @@ def chat_request(system: str, user: str, max_tokens: int, stream: bool,
 
 
 def open_chat(system: str, user: str, max_tokens: int, stream: bool, timeout: float = 1800,
-              json_schema: dict | None = None):
+              json_schema: dict | None = None, thinking_budget: int = 0):
     """Open the oMLX response. HTTP errors propagate as ``urllib.error.HTTPError``."""
     try:
-        return _OPENER.open(chat_request(system, user, max_tokens, stream, json_schema), timeout=timeout)
+        return _OPENER.open(chat_request(system, user, max_tokens, stream, json_schema, thinking_budget),
+                            timeout=timeout)
     except HTTPError as exc:
         _forget_key_on_401(exc)
         raise

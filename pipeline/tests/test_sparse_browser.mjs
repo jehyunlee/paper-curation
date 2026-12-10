@@ -240,10 +240,15 @@ function controlledProviderStream(backend) {
 
 // serve_local /api/local-llm relays oMLX's OpenAI-compatible responses:
 // SSE chunks (split mid-event on purpose) when streaming, JSON otherwise.
-function localChatResponse(body, text) {
-  if (!body.stream) return completionResponse(text);
+// With thinking on, the reasoning streams first as reasoning_content (and
+// sits beside content in a JSON reply).
+function localChatResponse(body, text, reasoning = "") {
+  if (!body.stream) {
+    return jsonResponse({ choices: [{ message: { content: text, ...(reasoning && { reasoning_content: reasoning }) } }] });
+  }
   const half = Math.ceil(text.length / 2);
   return eventStreamResponse([
+    ...(reasoning ? [{ choices: [{ index: 0, delta: { reasoning_content: reasoning } }] }] : []),
     providerDelta("openai", text.slice(0, half)),
     providerDelta("openai", text.slice(half)),
     { choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
@@ -853,7 +858,8 @@ console.log("[14] local model toggle answers through the serve_local oMLX proxy 
   assert(!h.stats.calls.some((c) => c.url.includes("11434") || c.url.includes("8001")), "the page talks only to the same-origin proxy, never to a model server");
   assert(body && body.stream === true && typeof body.system === "string" && !("model" in body) && !("api_key" in body),
     "basic Deep streams through the proxy and sends neither model nor key");
-  assert(body.max_tokens <= LOCAL_INFO.context_window / 2, "output is capped to half the reported context window");
+  assert(body.thinking_budget === LOCAL_INFO.context_window / 4, "a 32K window caps the reasoning at a quarter of it");
+  assert(body.max_tokens + body.thinking_budget <= LOCAL_INFO.context_window / 2, "reasoning plus answer are capped to half the reported context window");
   assert(body.user.includes("Protein folding catalyst discovery"), "local answer is grounded with the matched chunk");
   assert(h.api.state().answer === "로컬 근거 답변 [ref:1]", "fragmented SSE deltas are assembled into the answer");
 }
@@ -873,6 +879,7 @@ console.log("[14] local model toggle answers through the serve_local oMLX proxy 
   const planners = h.stats.localBodies.filter((b) => !b.stream);
   assert(h.stats.providerBodies.length === 0 && h.stats.prompts.length === 0, "Deeper with the local model never contacts a cloud provider or asks for a key");
   assert(planners.length >= 4, "Deeper planners and both section writers run on the local model");
+  assert(h.stats.localBodies.every((b) => b.thinking_budget > 0), "planners, writers and the assembler all reason first");
   assert(h.api.state().answer === "로컬 종합 리포트 [ref:1][ref:2].", "the local assembler output becomes the Deeper report");
 }
 {
@@ -963,7 +970,7 @@ console.log("[15] local prompts are fitted to the context window");
         const blocks = body.user.split("\n\n---\n\n");
         const keep = body.user.length - blocks[blocks.length - 1].length;
         const tailLen = body.user.length - body.user.lastIndexOf("\n\n---\n");
-        const tokens = Math.ceil((body.system.length + body.user.length) * (32768 - body.max_tokens - 512) / (body.system.length + keep + tailLen) * 0.95);
+        const tokens = Math.ceil((body.system.length + body.user.length) * (32768 - body.max_tokens - body.thinking_budget - 512) / (body.system.length + keep + tailLen) * 0.95);
         return jsonResponse({ error: { message: "Prompt is too long: " + tokens + " tokens > 32768 maximum context length", code: "context_length_exceeded" } }, 400);
       }
       return localChatResponse(body, "줄인 근거 답변 [ref:1]");
@@ -973,6 +980,36 @@ console.log("[15] local prompts are fitted to the context window");
   assert(sent.length === 2 && sent[1].length < sent[0].length, "a context-length rejection is retried once with less evidence");
   assert(sent[1].endsWith("Question: protein catalyst climate"), "the retried prompt still ends with the question");
   assert(h.api.state().answer === "줄인 근거 답변 [ref:1]", "the refitted request produces the answer");
+}
+
+console.log("[16] local reasoning is shown as progress, never as the answer");
+{
+  const h = await localHarness({ localInfo: { model: "Flash-Next-test", context_window: 262144 } });
+  await h.api.runDeepResearch("protein catalyst");
+  assert(h.stats.localBodies[0].thinking_budget === REASONING_ALLOWANCE, "the 256K window reasons with the full shared allowance");
+}
+{
+  const h = await localHarness({
+    localResponse: (body) => localChatResponse(body, "생각 뒤 답변 [ref:1]", "먼저 근거를 비교한다"),
+  });
+  await h.api.runDeepResearch("protein catalyst");
+  assert(h.api.state().answer === "생각 뒤 답변 [ref:1]", "reasoning_content never enters the streamed answer");
+  assert(h.stats.statuses.some((s) => s.includes("생각하는 중") && s.includes("(" + "먼저 근거를 비교한다".length + "자)")), "the status line counts the streamed reasoning");
+}
+{
+  const h = await localHarness({
+    localResponse: (body) => {
+      if (body.stream) return localChatResponse(body, "종합 [ref:1][ref:2].", "종합 계획");
+      if (body.max_tokens === 800) return localChatResponse(body, '["protein climate"]', "질의를 나눈다");
+      if (body.max_tokens === 1500) return localChatResponse(body, JSON.stringify([
+        { title: "첫 단락", refs: [1] }, { title: "둘째 단락", refs: [2] },
+      ]), "목차를 짠다 [\"가짜\"]");
+      return localChatResponse(body, "단락 [ref:1][ref:2].", "단락을 쓴다");
+    },
+  });
+  h.document.getElementById("deep-deeper").checked = true;
+  await h.api.runDeepResearch("protein climate");
+  assert(h.api.state().answer === "종합 [ref:1][ref:2].", "non-streamed planners and writers read only content, not the reasoning beside it");
 }
 
 if (failures) {

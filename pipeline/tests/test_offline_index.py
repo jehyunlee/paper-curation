@@ -358,6 +358,21 @@ class LocalLLMClientTests(unittest.TestCase):
         self.assertEqual(body["messages"], [{"role": "system", "content": "sys"},
                                             {"role": "user", "content": "user"}])
         self.assertEqual((body["max_tokens"], body["stream"]), (512, True))
+        self.assertNotIn("thinking_budget", body)
+
+    def test_thinking_budget_turns_thinking_on_and_extends_the_cap(self):
+        # oMLX closes the reasoning after thinking_budget tokens; the visible
+        # answer keeps its own max_tokens on top.
+        with patch.dict(os.environ, {"OMLX_API_KEY": "k-test"}):
+            body = json.loads(local_llm.chat_request("sys", "user", 512, True, thinking_budget=2048).data)
+        self.assertEqual(body["chat_template_kwargs"], {"enable_thinking": True})
+        self.assertEqual((body["thinking_budget"], body["max_tokens"]), (2048, 512 + 2048))
+
+    def test_thinking_is_refused_with_a_json_schema(self):
+        # oMLX's grammar suppresses reasoning, so the combination would bill
+        # nothing and silently answer without thinking.
+        with patch.dict(os.environ, {"OMLX_API_KEY": "k-test"}), self.assertRaises(ValueError):
+            local_llm.chat_request("sys", "user", 512, False, {"type": "object"}, thinking_budget=64)
 
     def test_key_falls_back_to_the_omlx_keychain_item(self):
         with patch.dict(os.environ, {"OMLX_API_KEY": ""}), \
@@ -420,33 +435,40 @@ class LocalLLMRouteTests(_ServeLocalCase):
         chunks = [b'data: {"choices":[{"delta":{"content":"\xec\x95\x88"}}]}\n\n', b"data: [DONE]\n\n"]
         upstream = _FakeUpstream(chunks)
         with patch.object(local_llm, "open_chat", return_value=upstream) as opened:
-            status, ctype, body = self._call("POST", {"system": "s", "user": "u", "max_tokens": 64, "stream": True})
+            status, ctype, body = self._call("POST", {"system": "s", "user": "u", "max_tokens": 64, "stream": True,
+                                                      "thinking_budget": 4096})
         self.assertEqual((status, ctype), (200, "text/event-stream"))
         self.assertEqual(body, b"".join(chunks))
-        opened.assert_called_once_with("s", "u", 64, True)
+        opened.assert_called_once_with("s", "u", 64, True, thinking_budget=4096)
         self.assertTrue(upstream.closed)
 
     def test_post_relays_omlx_errors_with_status(self):
         error = urllib.error.HTTPError("u", 400, "Bad", {"Content-Type": "application/json"},
                                        __import__("io").BytesIO(b'{"error":{"message":"Prompt is too long: 5 tokens > 4 maximum"}}'))
         with patch.object(local_llm, "open_chat", side_effect=error):
-            status, _, body = self._call("POST", {"system": "s", "user": "u", "max_tokens": 64, "stream": False})
+            status, _, body = self._call("POST", {"system": "s", "user": "u", "max_tokens": 64, "stream": False,
+                                                  "thinking_budget": 0})
         self.assertEqual(status, 400)
         self.assertIn(b"5 tokens > 4", body)
 
     def test_post_is_503_when_omlx_is_unreachable(self):
         with patch.object(local_llm, "open_chat", side_effect=local_llm.LocalLLMError("no key")):
-            status, _, body = self._call("POST", {"system": "s", "user": "u", "max_tokens": 64, "stream": False})
+            status, _, body = self._call("POST", {"system": "s", "user": "u", "max_tokens": 64, "stream": False,
+                                                  "thinking_budget": 0})
         self.assertEqual(status, 503)
         self.assertIn("oMLX", json.loads(body)["error"])
 
     def test_post_rejects_malformed_requests_before_calling_omlx(self):
         with patch.object(local_llm, "open_chat") as opened:
-            for bad in ({"user": "u", "max_tokens": 1, "stream": True},
-                        {"system": "s", "user": " ", "max_tokens": 1, "stream": True},
-                        {"system": "s", "user": "u", "max_tokens": True, "stream": True},
-                        {"system": "s", "user": "u", "max_tokens": 0, "stream": True},
-                        {"system": "s", "user": "u", "max_tokens": 1, "stream": "yes"}):
+            ok = {"system": "s", "user": "u", "max_tokens": 1, "stream": True, "thinking_budget": 0}
+            for bad in ({**ok, "system": None},
+                        {**ok, "user": " "},
+                        {**ok, "max_tokens": True},
+                        {**ok, "max_tokens": 0},
+                        {**ok, "stream": "yes"},
+                        {k: v for k, v in ok.items() if k != "thinking_budget"},
+                        {**ok, "thinking_budget": True},
+                        {**ok, "thinking_budget": -1}):
                 status, _, _ = self._call("POST", bad)
                 self.assertEqual(status, 400, bad)
         opened.assert_not_called()

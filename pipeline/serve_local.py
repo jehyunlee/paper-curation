@@ -555,7 +555,9 @@ class LocalHandler(SimpleHTTPRequestHandler):
     # oMLX 는 bearer 키를 요구한다. 키를 브라우저로 내리지 않고 여기서 붙여
     # 중계한다. 스트림은 OpenAI SSE 바이트를 그대로 흘려보내고, oMLX 의 HTTP
     # 오류(예: 400 context_length_exceeded)는 상태코드와 본문을 그대로 전달해
-    # 클라이언트가 근거를 줄여 다시 보낼 수 있게 한다.
+    # 클라이언트가 근거를 줄여 다시 보낼 수 있게 한다. thinking_budget 은
+    # 클라이언트가 정한다(0 이면 thinking off). 컨텍스트에 맞출 때 그만큼을
+    # 비워 두는 쪽도 클라이언트이기 때문이다.
     def _handle_local_llm(self):
         try:
             req = json.loads(self._read_body() or b"{}")
@@ -564,13 +566,16 @@ class LocalHandler(SimpleHTTPRequestHandler):
             return
         system, user = req.get("system"), req.get("user")
         max_tokens, stream = req.get("max_tokens"), req.get("stream")
+        thinking_budget = req.get("thinking_budget")
         if (not isinstance(system, str) or not isinstance(user, str) or not user.strip()
                 or not isinstance(max_tokens, int) or isinstance(max_tokens, bool)
-                or max_tokens < 1 or not isinstance(stream, bool)):
-            self._send_json(400, {"error": "system, user, max_tokens, stream 이 필요합니다"})
+                or max_tokens < 1 or not isinstance(stream, bool)
+                or not isinstance(thinking_budget, int) or isinstance(thinking_budget, bool)
+                or thinking_budget < 0):
+            self._send_json(400, {"error": "system, user, max_tokens, stream, thinking_budget 이 필요합니다"})
             return
         try:
-            upstream = local_llm.open_chat(system, user, max_tokens, stream)
+            upstream = local_llm.open_chat(system, user, max_tokens, stream, thinking_budget=thinking_budget)
         except urllib.error.HTTPError as e:
             body = e.read()
             self.send_response(e.code)

@@ -105,7 +105,7 @@ def _call_google(key: str, model: str, prompt: str, max_tokens: int,
         contents=(f"{system}\n\n{prompt}" if system else prompt),
         config=types.GenerateContentConfig(
             temperature=0,
-            max_output_tokens=output_token_bound("google", max_tokens),
+            max_output_tokens=output_token_bound("google", model, max_tokens),
             response_mime_type=("application/json"
                                 if system == _JSON_SYSTEM else "text/plain"),
         ),
@@ -565,7 +565,7 @@ def _stream_google(key, model, prompt, max_tokens, on_delta, web_search,
     config = {
         "system_instruction": _STREAM_SYSTEM,
         "temperature": 0.4,
-        "max_output_tokens": output_token_bound("google", max_tokens),
+        "max_output_tokens": output_token_bound("google", model, max_tokens),
     }
     if web_search:
         config["tools"] = [types.Tool(google_search=types.GoogleSearch())]

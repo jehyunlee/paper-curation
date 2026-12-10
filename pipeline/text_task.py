@@ -70,7 +70,7 @@ def _estimate(request):
     inp, out = rates.get("input"), rates.get("output")
     if not all(not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(v) and v >= 0 for v in (inp, out)): return None, "max_cost_usd requires input and output per-million rates"
     estimate = (request["input_token_bound"] / 1_000_000 * inp
-                + output_token_bound(request["provider"], request["max_output_tokens"]) / 1_000_000 * out)
+                + output_token_bound(request["provider"], request["model"], request["max_output_tokens"]) / 1_000_000 * out)
     return estimate, "estimated cost exceeds max_cost_usd" if estimate > cap else None
 
 

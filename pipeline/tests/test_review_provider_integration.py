@@ -1,6 +1,7 @@
 """Canonical review writer provider integration without network calls."""
 from __future__ import annotations
 
+import contextlib
 import json
 import sys
 import tempfile
@@ -135,6 +136,14 @@ class PdfMatchSanityTests(unittest.TestCase):
                       "collaborations A.L. Barabasi, H. Jeong"))
 
 
+def _streaming_messages(sent, reply):
+    """Fake ``client.messages`` whose ``stream(...)`` context yields ``reply``."""
+    def stream(**kwargs):
+        sent.append(kwargs)
+        return contextlib.nullcontext(types.SimpleNamespace(get_final_message=lambda: reply))
+    return types.SimpleNamespace(stream=stream)
+
+
 class ReviewProviderIntegrationTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -200,9 +209,7 @@ class ReviewProviderIntegrationTests(unittest.TestCase):
         class Anthropic:
             def __init__(self, **kwargs):
                 created.append(kwargs)
-                self.messages = types.SimpleNamespace(
-                    create=lambda **kw: sent.append(kw) or types.SimpleNamespace(content=[text], usage={})
-                )
+                self.messages = _streaming_messages(sent, types.SimpleNamespace(content=[text], usage={}))
 
         sdk = types.SimpleNamespace(Anthropic=Anthropic, transform_schema=lambda value: value)
         with (
@@ -217,6 +224,8 @@ class ReviewProviderIntegrationTests(unittest.TestCase):
         self.assertEqual(result["model"], "claude-sonnet-5-5")
         self.assertEqual(created, [{"api_key": "secret", "max_retries": 0}])
         self.assertEqual(sent[0]["model"], "claude-sonnet-5-5")
+        # Sonnet 5.5 thinks inside the cap, so the allowance rides on top.
+        self.assertEqual(sent[0]["max_tokens"], 4000 + providers.REASONING_ALLOWANCE)
         # The review tool's Korean/jargon instruction travels in the system prompt.
         self.assertIn("Korean review", sent[0]["system"])
 
@@ -238,7 +247,7 @@ class ReviewProviderIntegrationTests(unittest.TestCase):
 
         class Anthropic:
             def __init__(self, **kwargs):
-                self.messages = types.SimpleNamespace(create=lambda **kw: sent.append(kw) or types.SimpleNamespace(
+                self.messages = _streaming_messages(sent, types.SimpleNamespace(
                     stop_reason="end_turn", usage={},
                     content=[types.SimpleNamespace(type="text", text='{"novelty": 9}')]))
 

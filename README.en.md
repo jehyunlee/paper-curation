@@ -455,7 +455,9 @@ python pipeline/serve_local.py --topic ai4s       # http://127.0.0.1:8000/ai4s/
   It needs no API key, and web search and rerank are off. Unchecked, the cloud model of the entered
   API key answers as usual. The box appears only on loopback pages while oMLX is running and never
   in the deployed build. `serve_local` reads the oMLX key from `OMLX_API_KEY` or the keychain item
-  `omlx-local` and relays requests through `/api/local-llm`.
+  `omlx-local` and relays requests through `/api/local-llm`. Every call thinks first, for at most
+  16,384 tokens; the status line counts the reasoning as it streams. That adds up to a few minutes
+  per call and cuts stray foreign-script fragments and unsupported claims.
 - The first embedding of all of `_cross` (about 70k chunks) takes hours, so run it in `tmux`.
   Vectors are committed per batch to `.cache/offline_embeddings.sqlite`, so an interrupted build
   resumes and later builds embed only new chunks. Once built, every review's view refresh also

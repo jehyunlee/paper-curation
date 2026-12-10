@@ -380,6 +380,8 @@ python pipeline/serve_local.py --topic ai4s       # http://127.0.0.1:8000/ai4s/
   검색과 재정렬은 꺼집니다. 체크하지 않으면 평소처럼 입력한 API 키의 클라우드 모델이 답합니다.
   체크박스는 oMLX가 떠 있을 때 loopback으로 연 페이지에만 보이며 배포본에는 없습니다. oMLX 키는
   `serve_local`이 `OMLX_API_KEY` 또는 키체인 `omlx-local`에서 읽어 `/api/local-llm`으로 중계합니다.
+  모델은 매 호출마다 최대 16,384 토큰을 먼저 생각(thinking)한 뒤 답합니다. 생각하는 동안 상태줄에
+  진행 글자 수가 보이고, 호출당 최대 몇 분이 더 걸리는 대신 외국 문자 혼입과 근거 없는 주장이 줄어듭니다.
 - `_cross` 전체(약 7만 chunk)의 첫 임베딩은 수 시간 걸리므로 `tmux`에서 돌립니다. 벡터는
   `.cache/offline_embeddings.sqlite`에 배치마다 저장돼 중단해도 이어지고, 이후에는 새 chunk만
   임베딩합니다. 한 번 만든 뒤에는 리뷰를 만들 때마다 화면 갱신 단계가 해당 토픽과 `_cross`의 오프라인

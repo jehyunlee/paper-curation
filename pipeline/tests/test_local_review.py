@@ -1127,7 +1127,7 @@ class RealPrimitiveIntegrationTests(unittest.TestCase):
                 patch.object(engine, "get_google_key", side_effect=AssertionError("Google forbidden")) as google,
                 patch("anthropic.Anthropic") as client_factory,
             ):
-                create = client_factory.return_value.messages.create
+                create = client_factory.return_value.messages.stream
                 artifacts = {"data_artifacts": [{
                     "id": "selection", "rel": 2, "evidence": "단일 실험실 데이터만 썼다.",
                     "note": "다른 환경에서도 같은지 확인한다."}]}
@@ -1137,8 +1137,9 @@ class RealPrimitiveIntegrationTests(unittest.TestCase):
                     self.assertNotIn("tool_choice", kwargs)
                     props = kwargs["output_config"]["format"]["schema"]["properties"]
                     body = artifacts if "data_artifacts" in props else payload
-                    return SimpleNamespace(stop_reason="end_turn", content=[SimpleNamespace(
+                    reply = SimpleNamespace(stop_reason="end_turn", content=[SimpleNamespace(
                         type="text", text=json.dumps(body, ensure_ascii=False))])
+                    return contextlib.nullcontext(SimpleNamespace(get_final_message=lambda: reply))
 
                 create.side_effect = json_reply
                 first = local.run_request(request, execute=True)

@@ -412,11 +412,19 @@ def _budget_bound(request: dict[str, Any], pdf_bytes: int) -> dict[str, Any] | N
     budget = request["budget"]
     if budget is None or "max_cost_usd" not in budget:
         return None
+    from lib import data_artifacts
+    from lib.text_providers import output_token_bound
     item_bytes = len(json.dumps(
         request["item"], ensure_ascii=False, separators=(",", ":")
     ).encode("utf-8"))
-    input_tokens = REVIEW_TEXT_CHARACTER_LIMIT * 4 + item_bytes + pdf_bytes + 16_384
-    output_tokens = int(budget.get("max_output_tokens", REVIEW_MAX_OUTPUT_TOKENS))
+    # Two paid calls: the review fields, then the Data Artifacts list.
+    input_tokens = (REVIEW_TEXT_CHARACTER_LIMIT * 4 + item_bytes + pdf_bytes + 16_384
+                    + data_artifacts.TEXT_CHARACTER_LIMIT * 4 + item_bytes
+                    + len(data_artifacts.system_prompt().encode("utf-8")))
+    provider, model = request["provider"], request["model"]
+    output_tokens = (
+        output_token_bound(provider, model, int(budget.get("max_output_tokens", REVIEW_MAX_OUTPUT_TOKENS)))
+        + output_token_bound(provider, model, data_artifacts.MAX_OUTPUT_TOKENS))
     cost = (input_tokens * float(budget["input_per_million_usd"])
             + output_tokens * float(budget["output_per_million_usd"])) / 1_000_000
     return {
@@ -425,8 +433,10 @@ def _budget_bound(request: dict[str, Any], pdf_bytes: int) -> dict[str, Any] | N
         "estimated_cost_usd": cost,
         "max_cost_usd": budget["max_cost_usd"],
         "token_estimate_method": (
-            "12,000 Unicode source characters at four UTF-8 bytes each, full "
-            "serialized item, PDF-byte figure allowance, and 16,384-token prompt/schema allowance"
+            "review call: 12,000 Unicode source characters at four UTF-8 bytes each, full "
+            "serialized item, PDF-byte figure allowance, and 16,384-token prompt/schema allowance; "
+            "Data Artifacts call: 18,000 source characters at four bytes, item and catalog prompt; "
+            "output caps of both calls including the provider's reasoning allowance"
         ),
         "attempts": 1,
     }

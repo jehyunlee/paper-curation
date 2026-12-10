@@ -2149,21 +2149,17 @@ def _run_topic_index(topic=None, cross=None):
       google:    { fast: 'gemini-4-neon', smart: 'gemini-4-neon', top: 'gemini-4-neon' },
     };
 
-    // Gemini counts thinking tokens against maxOutputTokens, so the visible
-    // budget rides on top of a fixed thinking allowance (mirrors
-    // lib.text_providers.GOOGLE_THINKING_ALLOWANCE).
-    const GOOGLE_THINKING_ALLOWANCE = 16384;
-    function googleGenConfig(maxTokens, extra) {
-      return Object.assign({ maxOutputTokens: maxTokens + GOOGLE_THINKING_ALLOWANCE }, extra || {});
-    }
-
-    // Anthropic adaptive-thinking models (Opus 5.5 thinks by default) and the
-    // GPT-5/6 reasoning models also spend thinking inside the output cap: an
-    // Opus 5.5 report plan used 2,252 output tokens against a 1,500 cap, and
-    // GPT-6.2 Astra at reasoning_effort=high spent a 1,500 cap on reasoning
-    // alone, leaving no answer. Those calls get this allowance on top of the
-    // visible budget; only tokens actually produced are billed.
+    // Thinking models spend reasoning inside the output cap: an Opus 5.5
+    // report plan used 2,252 output tokens against a 1,500 cap, and GPT-6.2
+    // Astra at reasoning_effort=high spent a 1,500 cap on reasoning alone,
+    // leaving no answer. Gemini, Anthropic adaptive-thinking and GPT-5/6 calls
+    // get this allowance on top of the visible budget; only tokens actually
+    // produced are billed. The local model reasons within the same budget.
+    // Mirrors lib.text_providers.REASONING_ALLOWANCE.
     const REASONING_ALLOWANCE = 16384;
+    function googleGenConfig(maxTokens, extra) {
+      return Object.assign({ maxOutputTokens: maxTokens + REASONING_ALLOWANCE }, extra || {});
+    }
     // Older Anthropic models that take the explicit thinking budget instead.
     const ANTHROPIC_BUDGET_THINKING = /sonnet-4-6|haiku-4-5/;
     const OPENAI_REASONING = /^gpt-[56]/;
@@ -2436,11 +2432,15 @@ def _run_topic_index(topic=None, cross=None):
 
     // ── Local Qwen via oMLX (offline) ──────────────────────────────────────
     // serve_local proxies /api/local-llm to oMLX on loopback and attaches the
-    // oMLX key server-side, so the page never holds it; thinking is disabled
-    // there. GET reports the model and its context window. oMLX rejects a
-    // prompt longer than the window, so each local prompt is fitted first:
-    // trailing evidence blocks are dropped, never the task or the question.
-    // No web search tool exists offline.
+    // oMLX key server-side, so the page never holds it. GET reports the model
+    // and its context window. Every call reasons first: oMLX closes the
+    // reasoning after localThinkingTokens() tokens and streams it as
+    // reasoning_content, apart from the answer. Without it Flash-Next wrote
+    // stray Chinese/Arabic fragments and unsupported claims (review eval
+    // 2026-12-11: 2.50 vs 3.93 of 5). oMLX rejects a prompt longer than the
+    // window, so each local prompt is fitted first, leaving room for the
+    // reasoning and the answer: trailing evidence blocks are dropped, never
+    // the task or the question. No web search tool exists offline.
     const LOCAL_LLM_URL = '/api/local-llm';
     const LOCAL_CHARS_PER_TOKEN = 2.0;  // conservative; review chunks measure ~2.5
     const LOCAL_MARGIN_TOKENS = 512;
@@ -2468,14 +2468,24 @@ def _run_topic_index(topic=None, cross=None):
       return DEEP.localLLMReady;
     }
 
-    // Output tokens for one local call: never more than half the window.
-    function localOutputTokens(maxTokens) {
-      return Math.max(256, Math.min(maxTokens || 2048, Math.floor(DEEP.localLLM.context_window / 2)));
+    // Reasoning tokens for one local call: the shared allowance, but at most
+    // a quarter of the window (Flash-Next serves 256K; the window is an oMLX
+    // setting).
+    function localThinkingTokens() {
+      return Math.min(REASONING_ALLOWANCE, Math.floor(DEEP.localLLM.context_window / 4));
     }
 
-    // User-prompt characters that fit beside the system prompt and the output.
+    // Answer tokens for one local call: reasoning plus answer never take more
+    // than half the window, so evidence keeps the other half.
+    function localOutputTokens(maxTokens) {
+      return Math.max(256, Math.min(maxTokens || 2048,
+        Math.floor(DEEP.localLLM.context_window / 2) - localThinkingTokens()));
+    }
+
+    // User-prompt characters that fit beside the system prompt, the reasoning
+    // and the answer.
     function localUserBudgetChars(system, outTokens, charsPerToken) {
-      const tokens = DEEP.localLLM.context_window - outTokens - LOCAL_MARGIN_TOKENS;
+      const tokens = DEEP.localLLM.context_window - outTokens - localThinkingTokens() - LOCAL_MARGIN_TOKENS;
       return Math.floor(tokens * charsPerToken) - String(system || '').length;
     }
 
@@ -2510,7 +2520,8 @@ def _run_topic_index(topic=None, cross=None):
           resp = await deepFetch(LOCAL_LLM_URL, {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ system: system, user: fitted, max_tokens: out, stream: stream }),
+            body: JSON.stringify({ system: system, user: fitted, max_tokens: out, stream: stream,
+                                   thinking_budget: localThinkingTokens() }),
           });
         } catch (e) {
           if (deepIsAbort(e)) throw e;
@@ -2541,6 +2552,7 @@ def _run_topic_index(topic=None, cross=None):
       const decoder = new TextDecoder();
       let buffer = '';
       let writing = false;
+      let reasoned = 0;
       const parseBlock = (block) => {
         for (const line of block.split('\\n')) {
           if (!line.startsWith('data:')) continue;
@@ -2551,6 +2563,11 @@ def _run_topic_index(topic=None, cross=None):
           if (ev.error) throw new Error('Local stream error: ' + (ev.error.message || JSON.stringify(ev.error)));
           const ch = ev.choices && ev.choices[0];
           if (!ch) continue;
+          const thought = ch.delta && ch.delta.reasoning_content;
+          if (thought && !writing) {
+            reasoned += thought.length;
+            deepSetStatus('\U0001F914 local model 이 생각하는 중... (' + reasoned.toLocaleString() + '자)');
+          }
           const txt = ch.delta && ch.delta.content;
           if (txt) {
             if (!writing) { writing = true; deepSetStatus('\u270D\uFE0F 답변 작성 중...'); }
@@ -3098,9 +3115,10 @@ def _run_topic_index(topic=None, cross=None):
     // GPT-6.2 Astra took ~10 s for the investigation plan and ~21 s for a
     // 30-paper report outline, so cloud budgets leave room for 100-paper
     // outlines. A local planner shares one GPU with queued requests and
-    // decodes at ~25 tok/s, so it gets minutes.
+    // decodes at ~25 tok/s, so it gets ten minutes plus the time a full
+    // reasoning budget takes at that rate.
     function planTimeoutMs(backend, cloudMs) {
-      return backend === 'local' ? 600000 : cloudMs;
+      return backend === 'local' ? 600000 + localThinkingTokens() * 40 : cloudMs;
     }
 
     // Fallback report outline: compare neighbours without inventing relations.

@@ -34,22 +34,31 @@ REVIEW_MODELS = {
     "google": DEFAULT_MODELS["google"],
 }
 
-# Gemini counts thinking tokens against max_output_tokens. Callers size
-# max_output_tokens for the visible answer; gemini-4-neon's default thinking
-# spent 4,668 tokens before a 1,402-token review, so a 6,000 cap truncated it.
-# Google calls get this allowance on top, and it is billed as output.
-GOOGLE_THINKING_ALLOWANCE = 16_384
-
-
 # These models answer a forced tool_choice with HTTP 400 ("tool_choice: type
 # 'tool' and 'any' are not supported for this model"); they get the schema
 # through structured outputs (output_config.format) instead of emit_* tools.
 ANTHROPIC_JSON_OUTPUT_MODELS = frozenset(("claude-sonnet-5-5", "claude-opus-5-5"))
 
+# Thinking models count their reasoning against the output cap. Callers size
+# max_output_tokens for the visible answer, so these calls get the allowance on
+# top; only tokens actually produced are billed. gemini-4-neon spent 4,668
+# thinking tokens before a 1,402-token review (a 6,000 cap truncated it), and
+# Sonnet 5.5 spent 1,291 of the 2,500-token Data Artifacts cap on adaptive
+# thinking, truncating the breast-pathology review 14066 (2026-12-11). Forced
+# tool use (the other Anthropic models) does not think. Mirrors the browser's
+# REASONING_ALLOWANCE in build_topic_index.py.
+REASONING_ALLOWANCE = 16_384
 
-def output_token_bound(provider: str, max_output_tokens: int) -> int:
+
+def reasoning_allowance(provider: str, model: str) -> int:
+    if provider == "google" or (provider == "anthropic" and model in ANTHROPIC_JSON_OUTPUT_MODELS):
+        return REASONING_ALLOWANCE
+    return 0
+
+
+def output_token_bound(provider: str, model: str, max_output_tokens: int) -> int:
     """Billed output-token cap of one call, as sent to the provider."""
-    return max_output_tokens + (GOOGLE_THINKING_ALLOWANCE if provider == "google" else 0)
+    return max_output_tokens + reasoning_allowance(provider, model)
 
 
 class TextProviderError(RuntimeError):
@@ -233,9 +242,13 @@ def generate_structured(provider, model, system, prompt, schema, *, capability, 
             # transform_schema moves keywords the grammar rejects (integer
             # minimum/maximum, maxItems) into descriptions; the original schema
             # is still enforced by _validate_schema_shape below.
-            response = Anthropic(api_key=key, max_retries=0).messages.create(model=chosen, max_tokens=max_output_tokens,
-                system=(system + "\n" + tool.get("description", "")).strip(), messages=[{"role": "user", "content": prompt}],
-                output_config={"format": {"type": "json_schema", "schema": transform_schema(provider_schema)}})
+            # Streamed: the SDK refuses a non-streaming call whose cap could
+            # run past 10 minutes, and the reasoning allowance crosses that.
+            with Anthropic(api_key=key, max_retries=0).messages.stream(model=chosen,
+                    max_tokens=output_token_bound(provider, chosen, max_output_tokens),
+                    system=(system + "\n" + tool.get("description", "")).strip(), messages=[{"role": "user", "content": prompt}],
+                    output_config={"format": {"type": "json_schema", "schema": transform_schema(provider_schema)}}) as stream:
+                response = stream.get_final_message()
             if getattr(response, "stop_reason", None) == "max_tokens": raise ProviderTruncatedError("provider response was truncated")
             text = next((b.text for b in getattr(response, "content", []) if getattr(b, "type", "") == "text"), None)
             data, usage = _parse_json(text), _usage(getattr(response, "usage", None))
@@ -263,7 +276,7 @@ def generate_structured(provider, model, system, prompt, schema, *, capability, 
             client = genai.Client(api_key=key, http_options=types.HttpOptions(
                 retryOptions=types.HttpRetryOptions(attempts=1)))
             response = client.models.generate_content(model=chosen, contents=prompt,
-                config=types.GenerateContentConfig(system_instruction=system, response_mime_type="application/json", response_json_schema=provider_schema, max_output_tokens=output_token_bound(provider, max_output_tokens)))
+                config=types.GenerateContentConfig(system_instruction=system, response_mime_type="application/json", response_json_schema=provider_schema, max_output_tokens=output_token_bound(provider, chosen, max_output_tokens)))
             candidates = getattr(response, "candidates", []) or []
             finish_reason = getattr(response, "finish_reason", None)
             if candidates:

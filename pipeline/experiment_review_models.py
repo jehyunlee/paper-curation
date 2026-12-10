@@ -104,9 +104,9 @@ def _install_local_thinking() -> None:
     from lib import local_llm
     real = local_llm.chat_request
 
-    def request(system, user, max_tokens, stream, json_schema=None):
+    def request(system, user, max_tokens, stream, json_schema=None, thinking_budget=0):
         if getattr(_local, "thinking", None) != "on":
-            return real(system, user, max_tokens, stream, json_schema)
+            return real(system, user, max_tokens, stream, json_schema, thinking_budget)
         req = real(system, user, max_tokens + LOCAL_REASONING_ALLOWANCE, stream)
         body = json.loads(req.data)
         body["chat_template_kwargs"]["enable_thinking"] = True
