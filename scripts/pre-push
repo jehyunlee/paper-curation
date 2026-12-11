@@ -29,16 +29,25 @@ echo "[pre-push] scanning raw pushed git objects for credential material…"
 python3 "$SCANNER"
 
 # ── 2. validate_papers (ADVISORY — never blocks the push) ───────────────────
-TOPIC="${PAPER_CURATION_TOPIC:-ai4s}"
+# Checks the topics the site publishes: configured topics minus the local-only
+# ones docs/.assetsignore keeps off Cloudflare (ai4s, scisci, ...).
 if [ -f pipeline/validate_papers.py ]; then
-    echo "[pre-push] validate_papers --topic $TOPIC --strict (advisory)"
-    if ! PYTHONUTF8=1 python pipeline/validate_papers.py --topic "$TOPIC" --strict >/tmp/_pp_validate.log 2>&1; then
-        echo "[pre-push] ⚠ validate_papers reported issues (not blocking push):"
-        tail -12 /tmp/_pp_validate.log
-        echo "[pre-push] ⚠ fix before deploy — CI and prepare_deploy enforce this hard."
-    else
-        echo "[pre-push] ✓ validate_papers passed"
-    fi
+    TOPICS="${PAPER_CURATION_TOPIC:-$(cd pipeline && PYTHONUTF8=1 python -c '
+from config_loader import get_collections
+local = {l.strip().rstrip("/") for l in open("../docs/.assetsignore")
+         if l.strip().endswith("/") and not l.startswith("#")}
+print(" ".join(t for t in get_collections() if t not in local))
+' 2>/dev/null)}"
+    for TOPIC in $TOPICS; do
+        echo "[pre-push] validate_papers --topic $TOPIC --strict (advisory)"
+        if ! PYTHONUTF8=1 python pipeline/validate_papers.py --topic "$TOPIC" --strict >/tmp/_pp_validate.log 2>&1; then
+            echo "[pre-push] ⚠ validate_papers reported issues (not blocking push):"
+            tail -12 /tmp/_pp_validate.log
+            echo "[pre-push] ⚠ fix before deploy — CI and prepare_deploy enforce this hard."
+        else
+            echo "[pre-push] ✓ validate_papers passed"
+        fi
+    done
 fi
 
 exit 0
