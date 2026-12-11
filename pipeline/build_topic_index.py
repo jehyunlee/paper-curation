@@ -698,8 +698,11 @@ def _run_topic_index(topic=None, cross=None):
             # [NNN] 리터럴 체크
             if "[NNN]" in text:
                 issues.append(f"{label}: [NNN] 리터럴 남아있음")
-            # 논문 제목 인라인 체크 (영문 20자 이상 따옴표)
-            quoted = re.findall(r"['\"][A-Z][^'\"]{20,}['\"]", text)
+            # 논문 제목 인라인 체크 (영문 20자 이상 따옴표). 카테고리·sub-theme
+            # 자기 이름을 따옴표로 부르는 것은 논문 제목이 아니다.
+            own_names = {cat_name, sub_name}
+            quoted = [q for q in re.findall(r"['\"][A-Z][^'\"]{20,}['\"]", text)
+                      if q[1:-1] not in own_names]
             if quoted:
                 issues.append(f"{label}: 논문 제목 인라인 ({quoted[0][:40]}...)")
             # 한국어 비율 체크
