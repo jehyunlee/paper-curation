@@ -23,7 +23,7 @@ from datetime import datetime
 from config_loader import PAPERS_DIR as _PAPERS_DIR
 PAPERS_DIR = str(_PAPERS_DIR)
 
-from config_loader import get_zotero_api_key, get_zotero_user_id, get_collections, _ssl_ctx
+from config_loader import get_zotero_api_key, get_zotero_user_id, get_collections, get_topic_dir, _ssl_ctx
 
 # Zotero 자격증명은 호출 지점에서 해석한다 (import 시 키 요구·네트워크 왕복 없음).
 COLLECTIONS = get_collections()
@@ -286,6 +286,21 @@ def _run_sync(topic, *, dry_run=False, force_delete=False):
     # Save
     with open(index_path, "w", encoding="utf-8") as f:
         json.dump(papers, f, ensure_ascii=False, indent=2)
+
+    # The topic's classifier output still lists papers that just left it, and
+    # validate_papers then reports each as "classified but has no connections".
+    gone = {p["slug"] for p, _ in to_remove_topic} | {p["slug"] for p, _ in to_delete_dir}
+    cls_path = os.path.join(str(get_topic_dir(topic)), "_new_classification.json")
+    if gone and os.path.exists(cls_path):
+        with open(cls_path, encoding="utf-8") as f:
+            cls_data = json.load(f)
+        before = len(cls_data.get("assignments", []))
+        cls_data["assignments"] = [a for a in cls_data.get("assignments", [])
+                                   if a.get("slug") not in gone]
+        if len(cls_data["assignments"]) != before:
+            with open(cls_path, "w", encoding="utf-8") as f:
+                json.dump(cls_data, f, ensure_ascii=False, indent=2)
+            log(f"  Dropped {before - len(cls_data['assignments'])} assignments from {cls_path}")
 
     log(f"\nDone. {changes} changes applied. {len(papers)} papers remaining.")
 

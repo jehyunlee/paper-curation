@@ -48,5 +48,40 @@ class MatchPaperTest(unittest.TestCase):
         self.assertIs(match_paper(PAPER, items, *maps(items)), items[0])
 
 
+class RunSyncPrunesAssignmentsTest(unittest.TestCase):
+    def test_a_paper_leaving_the_topic_leaves_its_classifier_output(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+
+        import sync_zotero
+
+        with tempfile.TemporaryDirectory() as tmp:
+            papers, topic_dir = Path(tmp, "papers"), Path(tmp, "scisci")
+            papers.mkdir(), topic_dir.mkdir()
+            index = [
+                {"slug": "1_kept", "title": "Kept paper about science", "doi": "10.1/kept",
+                 "topics": ["scisci"], "primary_topic": "scisci"},
+                {"slug": "2_left", "title": "Left paper about agents", "doi": "10.1/left",
+                 "topics": ["scisci", "ai4s"], "primary_topic": "scisci",
+                 "classifications": {"scisci": {}, "ai4s": {}}},
+            ]
+            (papers / "_papers_index.json").write_text(json.dumps(index))
+            cls = {"categories": [], "assignments": [{"slug": "1_kept"}, {"slug": "2_left"}]}
+            (topic_dir / "_new_classification.json").write_text(json.dumps(cls))
+            zotero = [item("K", "Kept paper about science", "10.1/kept")]
+            with mock.patch.object(sync_zotero, "PAPERS_DIR", str(papers)), \
+                    mock.patch.object(sync_zotero, "COLLECTIONS", {"scisci": "C"}), \
+                    mock.patch.object(sync_zotero, "get_topic_dir", lambda t: topic_dir), \
+                    mock.patch.object(sync_zotero, "fetch_zotero_items", lambda key: zotero):
+                sync_zotero._run_sync("scisci")
+            left = [a["slug"] for a in json.loads(
+                (topic_dir / "_new_classification.json").read_text())["assignments"]]
+            self.assertEqual(left, ["1_kept"])
+            moved = json.loads((papers / "_papers_index.json").read_text())[1]
+            self.assertEqual((moved["topics"], moved["primary_topic"]), (["ai4s"], "ai4s"))
+
+
 if __name__ == "__main__":
     unittest.main()
