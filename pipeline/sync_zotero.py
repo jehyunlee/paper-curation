@@ -95,10 +95,19 @@ def fetch_zotero_items(collection_key):
 
 def match_paper(index_paper, zotero_items, zotero_doi_map, zotero_title_map):
     """Index 논문을 Zotero 아이템과 매칭. 매칭된 Zotero 아이템 반환, 없으면 None."""
-    # 1차: DOI 매칭
+    # 1차: DOI 매칭. Zotero 에서 다른 논문이 같은 DOI 를 잘못 달고 있는 경우가
+    # 있다(2026-12-11 scisci 10건). 그때 아무 쪽이나 고르면 sync 가 제목을 엉뚱한
+    # 논문 제목으로 덮어쓰므로, 겹치는 DOI 는 제목이 맞는 아이템만 인정한다.
     idx_doi = normalize_doi(index_paper.get("doi", ""))
-    if idx_doi and idx_doi in zotero_doi_map:
-        return zotero_doi_map[idx_doi]
+    idx_title_norm = normalize_title(index_paper.get("title", ""))
+    # DOI 가 하나뿐이어도 그 아이템 제목이 다르고 제목이 정확히 같은 아이템이 따로
+    # 있으면 DOI 쪽이 틀린 것이다(1021: 남의 DOI 를 단 아이템이 유일했다).
+    candidates = zotero_doi_map.get(idx_doi, []) if idx_doi else []
+    for zi in candidates:
+        if zi["title_norm"][:30] == idx_title_norm[:30]:
+            return zi
+    if len(candidates) == 1 and idx_title_norm not in zotero_title_map:
+        return candidates[0]
 
     # 2차: arXiv ID 매칭 (doi 필드에 arXiv: 형태로 저장된 경우)
     idx_doi_raw = index_paper.get("doi", "")
@@ -109,7 +118,6 @@ def match_paper(index_paper, zotero_items, zotero_doi_map, zotero_title_map):
                 return zi
 
     # 3차: 제목 정규화 매칭
-    idx_title_norm = normalize_title(index_paper.get("title", ""))
     if idx_title_norm and idx_title_norm in zotero_title_map:
         return zotero_title_map[idx_title_norm]
 
@@ -152,7 +160,7 @@ def _run_sync(topic, *, dry_run=False, force_delete=False):
     zotero_title_map = {}
     for zi in zotero_items:
         if zi["doi"]:
-            zotero_doi_map[zi["doi"]] = zi
+            zotero_doi_map.setdefault(zi["doi"], []).append(zi)
         if zi["title_norm"]:
             zotero_title_map[zi["title_norm"]] = zi
 
