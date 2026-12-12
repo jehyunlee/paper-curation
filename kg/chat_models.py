@@ -59,9 +59,8 @@ def settings(provider, *, codex_levels=(), codex_default="medium"):
         effort = {"options": _options(("low", "medium", "high")), "default": "medium"}
     else:
         token.update({"description": "표시 답변 한도; 선택한 추론 예산은 별도로 추가됩니다."})
-        # Without a thinking budget this model restates the JSON source instead of copying it,
-        # so every quote fails verbatim verification; measured on the real overview snapshot.
-        effort = {"options": _options(("low", "medium", "high")), "default": "low"}
+        # **없음** is thinking off: the model answers straight away, at a fraction of the time.
+        effort = {"options": _options(("none", "low", "medium", "high")), "default": "low"}
     return {"max_output_tokens": token, "effort": effort}
 
 
@@ -183,8 +182,12 @@ def _local(request, system, user, schema):
     from lib.local_llm import open_chat
     options = request["settings"]
     thinking = THINKING_BUDGETS[options["effort"]]
-    with open_chat(system, user, options["max_output_tokens"], stream=False, timeout=570,
-                   json_schema=None if thinking else schema, thinking_budget=thinking) as response:
+    # The strict grammar is never asked of this model: it suppresses thinking, and combined with
+    # thinking off it made the model rewrite the sources instead of copying them, so no quote
+    # survived verbatim verification. Untrusted output is checked by _parse_json and by the
+    # server's own quote check in ChatService.answer instead.
+    with open_chat(system, user, options["max_output_tokens"], stream=False, timeout=1770,
+                   json_schema=None, thinking_budget=thinking) as response:
         raw = response.read(MAX_REPLY_BYTES + 1)
     if len(raw) > MAX_REPLY_BYTES:
         raise ModelError("모델 답변이 너무 큽니다.")

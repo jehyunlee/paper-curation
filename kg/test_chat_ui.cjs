@@ -13,7 +13,12 @@ const live=process.argv.includes('--live-local');
   let citation={id:'G2',node_id:null,label:'검증 출처',kind:'paper',excerpt:'검증용 근거'};
   page.on('pageerror',error=>errors.push(error.message));
   const json=(route,value,status=200)=>route.fulfill({status,contentType:'application/json',body:JSON.stringify(value)});
-  const answer=()=>({answer:'선택한 논문의 확인된 근거입니다. [G2]\n\n<script>window.__unsafe=true</script>',citations:[citation],provider:'local',model:'test-model'});
+  // Echoes back what the browser asked for, the way the server's response reports the settings it used.
+  const answer=(body={})=>({answer:'선택한 논문의 확인된 근거입니다. [G2]\n\n<script>window.__unsafe=true</script>',citations:[citation],
+    provider:body.provider||'local',model:'test-model',settings:{max_output_tokens:body.max_output_tokens ?? null,effort:body.effort ?? null}});
+  const levels=(...ids)=>ids.map(id=>({none:{id:'none',label:'없음'},low:{id:'low',label:'낮음'},medium:{id:'medium',label:'보통'},
+    high:{id:'high',label:'높음'},xhigh:{id:'xhigh',label:'매우 높음'},max:{id:'max',label:'최대'}}[id]));
+  const tokens=(extra={})=>({min:512,max:16384,step:256,default:4096,supported:true,...extra});
   await context.route('**/api/**',async route=>{
     const request=route.request(),url=new URL(request.url());
     if (live) {
@@ -27,19 +32,25 @@ const live=process.argv.includes('--live-local');
     if (url.pathname==='/api/chat/config') {
       // The same four providers the server publishes; which ones run is the server's answer alone.
       const offline=mode==='offline';
+      // Settings are published per provider exactly as the server publishes them: Codex has no output-limit knob.
       return json(route,{available:!offline,default_provider:offline?null:'local',providers:[
-        {id:'local',label:'Qwen3.8 Flash Next',model:'test-model',available:!offline,execution:'local',reason:offline?'로컬 모델 연결을 확인해 주세요.':undefined},
-        {id:'codex',label:'Codex CLI',model:'gpt-test',available:!offline,execution:'installed-cli',reason:offline?'Codex CLI에서 먼저 로그인해 주세요.':undefined},
-        {id:'anthropic',label:'Claude',model:'claude-test',available:false,execution:'cloud-api',reason:'선택한 모델의 서버 인증 정보가 없습니다.'},
-        {id:'google',label:'Gemini',model:'gemini-test',available:!offline,execution:'cloud-api',cost:{cap_usd:2,rates_source:'https://example.invalid/pricing'},reason:offline?'선택한 모델의 서버 인증 정보가 없습니다.':undefined},
+        {id:'local',label:'Qwen3.8 Flash Next',model:'test-model',available:!offline,execution:'local',reason:offline?'로컬 모델 연결을 확인해 주세요.':undefined,
+          settings:{max_output_tokens:tokens({description:'표시 답변 한도; 선택한 추론 예산은 별도로 추가됩니다.'}),effort:{options:levels('none','low','medium','high'),default:'low'}}},
+        {id:'codex',label:'Codex CLI',model:'gpt-test',available:!offline,execution:'installed-cli',reason:offline?'Codex CLI에서 먼저 로그인해 주세요.':undefined,
+          settings:{max_output_tokens:tokens({default:null,supported:false,reason:'설치된 Codex CLI는 답변의 최대 출력 토큰을 직접 지정하는 옵션을 제공하지 않습니다.'}),effort:{options:levels('low','medium','high'),default:'medium'}}},
+        {id:'anthropic',label:'Claude',model:'claude-test',available:false,execution:'cloud-api',reason:'선택한 모델의 서버 인증 정보가 없습니다.',
+          settings:{max_output_tokens:tokens({default:8192,description:'추론과 답변을 합친 API 출력 한도'}),effort:{options:levels('low','medium','high','xhigh','max'),default:'medium'}}},
+        {id:'google',label:'Gemini',model:'gemini-test',available:!offline,execution:'cloud-api',cost:{cap_usd:2,rates_source:'https://example.invalid/pricing'},reason:offline?'선택한 모델의 서버 인증 정보가 없습니다.':undefined,
+          settings:{max_output_tokens:tokens({default:8192,description:'추론과 답변을 합친 API 출력 한도'}),effort:{options:levels('low','medium','high'),default:'medium'}}},
       ]});
     }
     if (url.pathname==='/api/chat' && request.method()==='POST') {
-      requests.push(request.postDataJSON());
+      const body=request.postDataJSON();
+      requests.push(body);
       if (holdNext) {holdNext=false;held=route;return;}
       if (mode==='error') return json(route,{error:'모델 응답에 실패했습니다. 잠시 후 다시 시도해 주세요.'},502);
       if (mode==='insufficient') return json(route,{answer:'현재 그래프에서 답할 근거가 충분하지 않습니다.',citations:[],status:'insufficient-data'});
-      return json(route,answer());
+      return json(route,answer(body));
     }
     if (request.method()!=='GET') throw new Error('Unexpected mutation in browser test');
     return route.continue();
@@ -51,7 +62,8 @@ const live=process.argv.includes('--live-local');
     await page.waitForFunction(()=>!document.querySelector('#chatSend').disabled);
     await page.click('#chatSend');
   };
-  const done=()=>page.waitForFunction(()=>document.querySelector('#chatPending').hidden,null,{timeout:180000});
+  // Longer than the page's own wait, so a slow real answer is reported by the page, not by the test.
+  const done=()=>page.waitForFunction(()=>document.querySelector('#chatPending').hidden,null,{timeout:990000});
   try {
     await page.goto(base,{waitUntil:'domcontentloaded'});await ready();
     await page.waitForFunction(()=>document.querySelector('#chatModel').textContent.includes('로컬'));
@@ -86,8 +98,11 @@ const live=process.argv.includes('--live-local');
       assert.equal(requests.length,1);
       assert.equal(requests[0].scope.selected_id,selected.selected_id);
       assert.equal(requests[0].scope.mode,'overview');
+      // The dials the server published for this provider are already in the first request.
+      assert.equal(requests[0].effort,'low');
+      assert.equal(requests[0].max_output_tokens,4096);
       assert.equal(await page.locator('#chatQuestion').isDisabled(),true);
-      await json(held,answer());held=null;await done();
+      await json(held,answer(requests.at(-1)));held=null;await done();
       assert.equal(await page.locator('.chat-message.assistant').count(),1);
       assert.equal(await page.locator('.chat-message script,.chat-message img').count(),0);
       assert.equal(await page.evaluate(()=>window.__unsafe),undefined);
@@ -102,7 +117,7 @@ const live=process.argv.includes('--live-local');
       holdNext=true;await ask('연결도 설명해 줘.');
       await page.click('[data-mode="geography"]');await ready();
       assert.equal(await page.locator('.chat-message').count(),0);
-      await json(held,answer());held=null;await done();
+      await json(held,answer(requests.at(-1)));held=null;await done();
       assert.equal(await page.locator('.chat-message').count(),0,'Late answer cannot leak across graph scopes');
       await page.click('[data-mode="overview"]');await ready();
       assert.equal(await page.locator('.chat-message.assistant').count(),3);
@@ -119,7 +134,7 @@ const live=process.argv.includes('--live-local');
       await page.click('#chatStop');await done();
       assert.equal(await page.locator('#chatQuestion').inputValue(),'대기 중지 테스트');
       await waitText('#chatError','대기를 중지');
-      await json(held,answer()).catch(()=>{});held=null;
+      await json(held,answer(requests.at(-1))).catch(()=>{});held=null;
       assert.equal(await page.locator('.chat-message.assistant').count(),4);
       await page.click('#chatNew');assert.equal(await page.locator('.chat-message').count(),0);
       assert.equal(await page.locator('#chatQuestion').inputValue(),'');
@@ -138,13 +153,67 @@ const live=process.argv.includes('--live-local');
       await page.locator('.right-sidebar').screenshot({path:path.join(__dirname,'chat-provider-verified.png')});
       await ask('클라우드 provider 선택 테스트');await done();
       assert.equal(requests.at(-1).provider,'google');
-      // The browser names a provider and nothing else: no path, model name, credential or invented limit.
-      assert.deepEqual(Object.keys(requests.at(-1)).sort(),['history','provider','question','scope']);
+      // The browser names a provider, its published dials and nothing else: no path, model name or credential.
+      assert.deepEqual(Object.keys(requests.at(-1)).sort(),['effort','history','max_output_tokens','provider','question','scope']);
+      assert.equal(requests.at(-1).effort,'medium','Gemini ladder default');
+      assert.equal(requests.at(-1).max_output_tokens,8192,'Gemini output default comes from the server');
       // The choice is this tab's preference and survives a reload.
       await page.reload();await ready();
       assert.equal(await page.inputValue('#chatProvider'),'google');
+      assert.equal(await page.inputValue('#chatEffort'),'medium');
+      assert.equal(await page.inputValue('#chatTokens'),'8192');
       await page.selectOption('#chatProvider','local');
       await waitText('#chatAvailability','현재 페이지에서만 유지');
+      // Each provider publishes its own ladder and range; the screen shows exactly those.
+      // The local ladder carries thinking off as **없음**, which the server publishes by label.
+      assert.deepEqual(await page.locator('#chatEffort option').evaluateAll(options=>options.map(o=>`${o.value}:${o.textContent}`)),
+        ['none:없음','low:낮음','medium:보통','high:높음']);
+      assert.equal(await page.inputValue('#chatEffort'),'low');
+      assert.deepEqual(await page.locator('#chatTokens').evaluate(el=>[el.min,el.max,el.step,el.value,el.title]),
+        ['512','16384','256','4096','표시 답변 한도; 선택한 추론 예산은 별도로 추가됩니다.']);
+      assert.equal(await page.locator('#chatTokensValue').textContent(),'4,096');
+      // Turning both dials sends them, and the answer reports the settings the server used.
+      await page.selectOption('#chatEffort','high');
+      await page.evaluate(()=>{const slider=document.querySelector('#chatTokens');slider.value='8192';
+        slider.dispatchEvent(new Event('input',{bubbles:true}));slider.dispatchEvent(new Event('change',{bubbles:true}));});
+      assert.equal(await page.locator('#chatTokensValue').textContent(),'8,192');
+      await ask('설정 변경 테스트');await done();
+      assert.equal(await page.locator('#chatPending').isVisible(),false,'The waiting row disappears with the answer');
+      assert.equal(requests.at(-1).effort,'high');
+      assert.equal(requests.at(-1).max_output_tokens,8192);
+      assert.equal(await page.locator('.chat-message.assistant .chat-message-settings').last().textContent(),
+        '이 답변 설정 · 추론 높음 · 출력 8,192 토큰','The answer reports the dials the server used');
+      await page.locator('.right-sidebar').screenshot({path:path.join(__dirname,'chat-settings-verified.png')});
+      // A provider without the output knob shows why, and is never sent one.
+      await page.selectOption('#chatProvider','codex');
+      assert.equal(await page.locator('#chatTokens').isVisible(),false);
+      assert.equal(await page.locator('#chatTokensUnsupported').isVisible(),true,'The screen states the setting is not adjustable');
+      assert.equal(await page.locator('#chatTokensUnsupported').getAttribute('title'),'설치된 Codex CLI는 답변의 최대 출력 토큰을 직접 지정하는 옵션을 제공하지 않습니다.');
+      assert.equal(await page.inputValue('#chatEffort'),'medium','Codex ladder default');
+      await ask('Codex 설정 테스트');await done();
+      assert.deepEqual(Object.keys(requests.at(-1)).sort(),['effort','history','provider','question','scope']);
+      assert.equal(requests.at(-1).effort,'medium');
+      assert.equal(await page.locator('.chat-message.assistant .chat-message-settings').last().textContent(),
+        '이 답변 설정 · 추론 보통','An answer without an output limit reports only the ladder');
+      await page.locator('.right-sidebar').screenshot({path:path.join(__dirname,'chat-settings-unavailable-verified.png')});
+      // Dialed settings stay with the provider they were set for, across reloads.
+      await page.selectOption('#chatProvider','local');
+      assert.equal(await page.inputValue('#chatEffort'),'high');
+      assert.equal(await page.inputValue('#chatTokens'),'8192');
+      assert.equal(await page.locator('#chatTokensUnsupported').isVisible(),false,'A provider with the knob shows no refusal');
+      // Thinking off is an ordinary rung of the local ladder: it is sent and reported like any other.
+      await page.selectOption('#chatEffort','none');
+      await ask('사고 없이 답변 테스트');await done();
+      assert.equal(requests.at(-1).effort,'none','Thinking off is sent as effort none');
+      assert.equal(requests.at(-1).max_output_tokens,8192);
+      assert.equal(await page.locator('.chat-message.assistant .chat-message-settings').last().textContent(),
+        '이 답변 설정 · 추론 없음 · 출력 8,192 토큰','An answer without thinking reports thinking off');
+      await page.locator('.right-sidebar').screenshot({path:path.join(__dirname,'chat-thinking-off-verified.png')});
+      // The switch is remembered for its own provider like the other dials.
+      await page.reload();await ready();
+      assert.equal(await page.inputValue('#chatProvider'),'local');
+      assert.equal(await page.inputValue('#chatEffort'),'none');
+      assert.equal(await page.inputValue('#chatTokens'),'8192');
       await page.screenshot({path:path.join(__dirname,'chat-mock-verified.png'),fullPage:true});
       await page.setViewportSize({width:390,height:844});
       assert.equal(await page.locator('.right-sidebar').evaluate(el=>el.scrollWidth<=el.clientWidth+1),true);

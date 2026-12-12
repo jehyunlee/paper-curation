@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import re
 import subprocess
 import tempfile
 import threading
@@ -24,10 +25,31 @@ def fake_config(available=True):
                       "effort": {"options": [{"id": "low", "label": "낮음"}], "default": "low"}}}]}
 
 
-def shared_runtime(timeout=600):
+def shared_runtime(timeout=1800):
     runtime = SharedRuntime(timeout=timeout)
     runtime.cached, runtime.cached_at = fake_config(), time.monotonic()
     return runtime
+
+
+class RecordingChat:
+    """Stands in for the local model connection: records each request, returns a canned reply."""
+
+    def __init__(self, payload):
+        self.payload = payload
+        self.calls = []
+
+    def __call__(self, *args, **kwargs):
+        self.calls.append((args, kwargs))
+        return self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def read(self, _limit):
+        return self.payload
 
 
 class FakeRuntime:
@@ -221,6 +243,21 @@ class ChatTests(unittest.TestCase):
             self.assertTrue(popen.call_args.kwargs["start_new_session"])
             self.assertTrue(killpg.called)
 
+    def test_the_page_gives_up_before_the_server_stops_the_request(self):
+        # The page's wait is JavaScript and the worker deadline is Python, so only this test keeps
+        # them ordered: raising one can never leave the page waiting on a request the server gave up.
+        page = (Path(__file__).resolve().parent / "chat.js").read_text()
+        page_wait = int(re.search(r"controller\.abort\('timeout'\),(\d+)\)", page).group(1))
+        self.assertEqual(page_wait, 900_000)
+        self.assertLess(page_wait, SharedRuntime().timeout * 1000)
+
+    def test_the_local_connection_gives_up_before_the_worker_deadline(self):
+        # The worker kills its whole process group at the deadline, so the model connection has to
+        # stop short of it: otherwise a slow local answer ends as an abrupt kill, not a readable error.
+        adapters = (Path(__file__).resolve().parent / "chat_models.py").read_text()
+        local_wait = int(re.search(r"open_chat\([^)]*?timeout=(\d+)", adapters, re.DOTALL).group(1))
+        self.assertLess(local_wait, SharedRuntime().timeout)
+
     def test_selected_provider_is_used_and_only_published_providers_are_offered(self):
         result = self.service.answer({"question": "chemistry", "provider": "local", "effort": "low", "max_output_tokens": 2048})
         self.assertEqual((result["provider"], result["model"]), ("local", "test-model"))
@@ -257,14 +294,32 @@ class ChatTests(unittest.TestCase):
 
     def test_local_ladder_and_server_cost_gate(self):
         effort = chat_models.settings("local")["effort"]
-        # An unthought reply restates the source JSON instead of quoting it, so grounding cannot verify it.
+        # Thinking is a switch the user can throw: **없음** runs the model with no reasoning budget.
+        self.assertEqual([option["id"] for option in effort["options"]], ["none", "low", "medium", "high"])
         self.assertEqual(effort["default"], "low")
-        self.assertNotIn("none", {option["id"] for option in effort["options"]})
         with self.assertRaises(chat_models.ModelError):
             chat_models._check_cost("local", "system", "user", 100)
         chat_models._check_cost("anthropic", "system", "user", 100)
         with self.assertRaises(chat_models.ModelError):
             chat_models._check_cost("anthropic", "system", "user " * 4_000_000, 16384)
+
+    def test_local_thinking_switch_sends_only_its_own_budget(self):
+        chat_models._pipeline()
+        import lib.local_llm
+        reply = {"choices": [{"finish_reason": "stop", "message": {"content": '{"status":"completed","claims":[]}',
+                                                                   "reasoning_content": "private"}}]}
+        for effort, budget in (("none", 0), ("medium", 4096)):
+            opened = RecordingChat(json.dumps(reply).encode())
+            with patch.object(lib.local_llm, "open_chat", opened):
+                self.assertEqual(chat_models._local({"settings": {"max_output_tokens": 2048, "effort": effort}},
+                                                    "system", "user", {"type": "object"}),
+                                 {"status": "completed", "claims": []})
+            args, kwargs = opened.calls[-1]
+            self.assertEqual(kwargs["thinking_budget"], budget)
+            # The strict grammar suppresses thinking and made the model rewrite the sources instead
+            # of copying them, so no quote verified; it is therefore never asked of this model.
+            self.assertIsNone(kwargs["json_schema"])
+            self.assertEqual(args[2], 2048, "Only the visible answer limit sizes the request")
 
 
 class ChatHTTPTests(ChatTests):

@@ -6,7 +6,7 @@
   <title>Paper Curation Knowledge Graph</title>
   <link rel="stylesheet" href="style.css?v=2">
   <link rel="stylesheet" href="reports.css?v=1">
-  <link rel="stylesheet" href="chat.css?v=2">
+  <link rel="stylesheet" href="chat.css?v=3">
 </head>
 <body>
   <header class="top">
@@ -57,7 +57,7 @@
         <div id="chatMessages" class="chat-messages" role="log" aria-label="KG 대화 내용" aria-live="polite" aria-relevant="additions"></div>
         <div id="chatPending" class="chat-pending" role="status" hidden><span class="chat-spinner" aria-hidden="true"></span><span>그래프 근거를 확인하고 답변을 작성하고 있습니다…</span><button id="chatStop" type="button">대기 중지</button></div>
         <div id="chatError" class="chat-error" role="alert" hidden></div>
-        <form id="chatForm" class="chat-form"><label for="chatQuestion" class="chat-input-label">KG에 질문하기</label><textarea id="chatQuestion" rows="2" maxlength="2000" placeholder="이 연구들과 연결된 핵심 주제는 무엇인가요?" required></textarea><div class="chat-provider"><label for="chatProvider">답변 모델</label><select id="chatProvider" disabled aria-describedby="chatAvailability"></select></div><div class="chat-compose-row"><span>Enter 전송 · Shift+Enter 줄바꿈</span><button id="chatSend" type="submit" disabled>보내기 ↑</button></div><p id="chatAvailability" class="chat-availability" role="status"></p><button id="chatReconnect" class="chat-reconnect" type="button" hidden>모델 연결 다시 확인</button></form>
+        <form id="chatForm" class="chat-form"><label for="chatQuestion" class="chat-input-label">KG에 질문하기</label><textarea id="chatQuestion" rows="2" maxlength="2000" placeholder="이 연구들과 연결된 핵심 주제는 무엇인가요?" required></textarea><div class="chat-provider"><label for="chatProvider">답변 모델</label><select id="chatProvider" disabled aria-describedby="chatAvailability"></select></div><div class="chat-settings"><div class="chat-setting"><label for="chatEffort">추론 단계</label><select id="chatEffort" disabled aria-describedby="chatAvailability"></select></div><div class="chat-setting"><label for="chatTokens">최대 출력 토큰</label><span class="chat-token-control"><input id="chatTokens" type="range" min="512" max="16384" step="256" value="512" disabled aria-describedby="chatTokensValue"><output id="chatTokensValue" for="chatTokens"></output></span><span id="chatTokensUnsupported" class="chat-unsupported" hidden></span></div></div><div class="chat-compose-row"><span>Enter 전송 · Shift+Enter 줄바꿈</span><button id="chatSend" type="submit" disabled>보내기 ↑</button></div><p id="chatAvailability" class="chat-availability" role="status"></p><button id="chatReconnect" class="chat-reconnect" type="button" hidden>모델 연결 다시 확인</button></form>
       </section>
       <div id="detail" class="detail" role="tabpanel" aria-labelledby="detailTab" hidden><div class="detail-empty"><span aria-hidden="true">⌖</span><h2>연결의 시작점을 골라보세요</h2><p>노드를 누르면 논문과 연결 정보를 봅니다.<br>두 번 누르면 이웃 노드를 중심으로 탐색합니다.</p><div class="detail-guide"><b>세 가지 시선, 하나의 논문 컬렉션</b><p>전체 관계에서 연구자를 찾고,<br>국가·기관에서 소속을 살펴보고,<br>토픽에서 연구 흐름을 따라가세요.</p></div></div></div>
     </aside>
@@ -83,6 +83,6 @@
   <script src="graph-model.js?v=2"></script>
   <script src="app.js?v=2"></script>
   <script src="reports.js?v=1"></script>
-  <script src="chat.js?v=2"></script>
+  <script src="chat.js?v=4"></script>
 </body>
 </html>

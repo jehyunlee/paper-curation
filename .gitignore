@@ -66,6 +66,18 @@ pipeline/eval/results/
 !open.command
 !open_*.command
 
+# Independent local knowledge graph: code only; corpus snapshots stay local.
+!start_knowledge_graph.command
+!kg/
+!kg/*.py
+!kg/*.js
+!kg/*.cjs
+!kg/*.css
+!kg/*.html
+!kg/README.md
+!kg/vendor/
+!kg/vendor/*.js
+
 # Operations: tracked policy/legal pages and reproducible cost-analysis sources.
 # Generated price binaries, backups, figures, and local state remain ignored.
 !operations/

@@ -4,9 +4,12 @@
   const $ = selector => document.querySelector(selector);
   const EXECUTION_LABELS = {'installed-cli':'CLI', local:'로컬', 'cloud-api':'클라우드'};
   const PROVIDER_STORAGE_KEY = 'paperKG.chatProvider';
+  const SETTINGS_STORAGE_KEY = 'paperKG.chatSettings';
   const threads = new Map();
   // Where a model runs is server-declared; the browser only ever names a published provider id.
   let preference = (() => { try { return sessionStorage.getItem(PROVIDER_STORAGE_KEY); } catch (_) { return null; } })();
+  // What the user dialled in per provider, kept for this tab only. The server re-checks every value.
+  let settingsMemory = (() => { try { return JSON.parse(sessionStorage.getItem(SETTINGS_STORAGE_KEY)) || {}; } catch (_) { return {}; } })();
   let context = window.PaperKG?.getContext() || {mode:'overview',topic:null,ready:false,label:'전체 관계'};
   let activeKey = keyFor(context);
   let configuration = null;
@@ -54,6 +57,64 @@
     }
     if (selected) select.value = selected.id;
   }
+  function tokenSpec(provider) { return provider?.settings?.max_output_tokens || {}; }
+  function effortSpec(provider) { return provider?.settings?.effort || {}; }
+  function formatTokens(value) { return new Intl.NumberFormat('ko-KR').format(Number(value)); }
+  function snapToken(raw, spec) {
+    const min = Number(spec.min) || 256, max = Number(spec.max) || 16384, step = Number(spec.step) || 256;
+    const value = Number(raw);
+    if (!Number.isFinite(value)) return min;
+    return Math.min(max, Math.max(min, min + Math.round((Math.min(max, Math.max(min, value)) - min) / step) * step));
+  }
+  function rememberSettings(providerId, value) {
+    settingsMemory[providerId] = {...settingsMemory[providerId], ...value};
+    // Only the published option id and the dialled number are kept; a storage-less tab keeps them for this page.
+    try { sessionStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settingsMemory)); } catch (_) { /* Keep the dials for this page. */ }
+  }
+  // A provider publishes the dials it has; one it did not publish stays off with the server's reason,
+  // so the screen can never offer a setting the selected model would reject.
+  function renderSettings() {
+    const provider = selectedProvider(), remembered = settingsMemory[provider?.id] || {};
+    const tokens = tokenSpec(provider), options = effortSpec(provider).options || [];
+    const select = $('#chatEffort');
+    select.replaceChildren();
+    for (const option of options) {
+      const item = document.createElement('option');
+      item.value = option.id; item.textContent = option.label || option.id;
+      select.append(item);
+    }
+    const effortChoice = options.some(item=>item.id===remembered.effort) ? remembered.effort : effortSpec(provider).default;
+    if (options.some(item=>item.id===effortChoice)) select.value = effortChoice;
+    const supported = tokens.supported === true, slider = $('#chatTokens'), readout = $('#chatTokensValue');
+    const unsupported = $('#chatTokensUnsupported');
+    slider.hidden = !supported; unsupported.hidden = supported;
+    if (supported) {
+      slider.min = Number(tokens.min) || 256; slider.max = Number(tokens.max) || 16384; slider.step = Number(tokens.step) || 256;
+      slider.value = snapToken(remembered.max_output_tokens ?? tokens.default, tokens);
+      readout.textContent = formatTokens(slider.value);
+      slider.title = tokens.description || '';
+    } else {
+      readout.textContent = '';
+      unsupported.textContent = '직접 설정 불가';
+      unsupported.title = tokens.reason || '서버가 이 모델의 출력 한도 설정을 공개하지 않았습니다.';
+    }
+  }
+  function chosenSettings(provider) {
+    const chosen = {};
+    if (!provider?.available) return chosen;
+    if (effortSpec(provider).options?.length) chosen.effort = $('#chatEffort').value;
+    // A model without the knob is never sent one: the server rejects the key outright for those.
+    if (tokenSpec(provider).supported === true) chosen.max_output_tokens = Number($('#chatTokens').value);
+    return chosen;
+  }
+  function settingsSummary(used, providerId) {
+    if (!used || typeof used !== 'object') return '';
+    const label = (effortSpec(providerFor(providerId)).options || []).find(item=>item.id===used.effort)?.label || used.effort;
+    const parts = [];
+    if (typeof label === 'string' && label) parts.push(`추론 ${label}`);
+    if (Number.isFinite(used.max_output_tokens)) parts.push(`출력 ${formatTokens(used.max_output_tokens)} 토큰`);
+    return parts.join(' · ');
+  }
   function controls() {
     const provider = selectedProvider();
     const available = Boolean(configuration?.available && provider?.available);
@@ -64,6 +125,8 @@
       ? '그래프 근거를 확인하고 답변을 작성하고 있습니다…'
       : '이전 그래프의 답변을 작성하고 있습니다. 해당 그래프로 돌아가면 확인할 수 있습니다.';
     $('#chatProvider').disabled = !configuration?.providers?.length || Boolean(pending) || checking;
+    $('#chatEffort').disabled = !provider?.available || !effortSpec(provider).options?.length || Boolean(pending) || checking;
+    $('#chatTokens').disabled = !provider?.available || tokenSpec(provider).supported !== true || Boolean(pending) || checking;
     const runs = EXECUTION_LABELS[provider?.execution];
     $('#chatModel').textContent = provider?.model ? [runs, provider.label, provider.model].filter(Boolean).join(' · ')
       : checking ? '대화 모델 확인 중…' : '대화 모델 연결 필요';
@@ -86,7 +149,7 @@
       configuration = body;
     } catch (error) {
       configuration = {available:false,providers:[],error:error.name === 'TimeoutError' ? '로컬 모델 상태 확인이 늦어지고 있습니다. 다시 확인해 주세요.' : error.message};
-    } finally { checking = false; renderProviders(); controls(); }
+    } finally { checking = false; renderProviders(); renderSettings(); controls(); }
   }
   function updateContext(next) {
     thread().draft = $('#chatQuestion').value;
@@ -181,6 +244,8 @@
       }
       evidence.append(list);box.append(evidence);
     }
+    // The server answers with the settings it actually used, so a dial is checked against the reply.
+    if (message.settings) box.append(element('div','chat-message-settings',`이 답변 설정 · ${message.settings}`));
     return box;
   }
   function renderMessages() {
@@ -208,15 +273,18 @@
     const question=$('#chatQuestion').value.trim();
     if (!question) return;
     const current=thread(), key=activeKey, scope={...context};
+    const provider=selectedProvider(), chosen=chosenSettings(provider);
     const history=current.messages.slice(-8).map(message=>({role:message.role,content:(message.role==='user' && message.scope.selected_label ? `[당시 선택 노드: ${message.scope.selected_label}]\n` : '')+message.content.slice(0,2500)}));
     const message={role:'user',content:question,scope};
     const id=++sequence,controller=new AbortController();
     pending={id,key,controller,question,message};
     current.messages.push(message);current.draft='';current.error='';$('#chatQuestion').value='';renderMessages();controls();
-    const timer=setTimeout(()=>controller.abort('timeout'),175000);
+    // Local answers were measured at 15초~4분, and the owner asked to triple the original 5분 wait,
+    // so the page now waits 15분; the server itself caps a request at 1,800초 and gives up after that.
+    const timer=setTimeout(()=>controller.abort('timeout'),900000);
     try {
       const response=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},signal:controller.signal,
-        body:JSON.stringify({question,history,scope:{mode:scope.mode,topic:scope.topic,selected_id:scope.selected_id || null},provider:selectedProvider().id})});
+        body:JSON.stringify({question,history,scope:{mode:scope.mode,topic:scope.topic,selected_id:scope.selected_id || null},provider:provider.id,...chosen})});
       const result=await response.json().catch(()=>({}));
       if (id!==sequence) return;
       if (!response.ok) throw new Error(typeof result.error==='string' ? result.error : result.error?.message || `답변을 받지 못했습니다 (${response.status}).`);
@@ -226,7 +294,8 @@
         if (!source || !/^G\d+$/.test(source.id) || seen.has(source.id) || typeof source.label!=='string') return false;
         seen.add(source.id);return true;
       });
-      current.messages.push({role:'assistant',content:result.answer,citations,scope});
+      current.messages.push({role:'assistant',content:result.answer,citations,scope,
+        settings:settingsSummary(result.settings, result.provider || provider.id)});
       if (current.messages.length>40) current.messages.splice(0,current.messages.length-40);
     } catch (error) {
       if (id!==sequence) return;
@@ -253,7 +322,21 @@
     preference=$('#chatProvider').value;
     // Only the published provider id is remembered, and the server re-checks it on every request.
     try{sessionStorage.setItem(PROVIDER_STORAGE_KEY,preference);}catch(_){ /* Storage-less tabs keep the choice for this page. */ }
-    controls();
+    // Each model has its own ladder and defaults, so the dials are redrawn from what it publishes.
+    renderSettings();controls();
+  };
+  $('#chatEffort').onchange=()=>{
+    const provider=selectedProvider();
+    if (!provider) return;
+    rememberSettings(provider.id,{effort:$('#chatEffort').value});
+  };
+  $('#chatTokens').oninput=()=>{
+    $('#chatTokensValue').textContent=formatTokens($('#chatTokens').value);
+  };
+  $('#chatTokens').onchange=()=>{
+    const provider=selectedProvider();
+    if (!provider) return;
+    rememberSettings(provider.id,{max_output_tokens:Number($('#chatTokens').value)});
   };
   $('#chatForm').onsubmit=send;
   $('#chatQuestion').oninput=()=>{thread().draft=$('#chatQuestion').value;controls();};

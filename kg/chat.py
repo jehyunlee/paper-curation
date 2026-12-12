@@ -286,7 +286,7 @@ def _models():
 
 class SharedRuntime:
     """Use KG adapters with the existing credential store and evidence contract."""
-    def __init__(self, timeout=600):
+    def __init__(self, timeout=1800):
         self.timeout = timeout
         self.lock = threading.Lock()
         self.cached = None
