@@ -2,7 +2,11 @@
 (() => {
   'use strict';
   const $ = selector => document.querySelector(selector);
+  const EXECUTION_LABELS = {'installed-cli':'CLI', local:'로컬', 'cloud-api':'클라우드'};
+  const PROVIDER_STORAGE_KEY = 'paperKG.chatProvider';
   const threads = new Map();
+  // Where a model runs is server-declared; the browser only ever names a published provider id.
+  let preference = (() => { try { return sessionStorage.getItem(PROVIDER_STORAGE_KEY); } catch (_) { return null; } })();
   let context = window.PaperKG?.getContext() || {mode:'overview',topic:null,ready:false,label:'전체 관계'};
   let activeKey = keyFor(context);
   let configuration = null;
@@ -30,8 +34,25 @@
     $('#detail').hidden = chat;
     if (focus) $(chat ? '#chatTab' : '#detailTab').focus();
   }
+  function providerFor(id) { return configuration?.providers?.find(item => item.id === id); }
   function selectedProvider() {
-    return configuration?.providers?.find(p => p.id === configuration.default_provider) || configuration?.providers?.[0];
+    return providerFor($('#chatProvider').value) || providerFor(preference)
+      || providerFor(configuration?.default_provider) || configuration?.providers?.[0];
+  }
+  // Every provider the server published is listed; one it declared unusable stays visible but
+  // unselectable, so the reason is on screen instead of a model silently disappearing.
+  function renderProviders() {
+    const select = $('#chatProvider'), selected = selectedProvider();
+    select.replaceChildren();
+    for (const item of configuration?.providers || []) {
+      const option = document.createElement('option');
+      option.value = item.id;
+      option.disabled = !item.available;
+      option.textContent = `${item.label} · ${EXECUTION_LABELS[item.execution] || '모델'}${item.available ? '' : ' · 사용 불가'}`;
+      option.title = item.available ? item.model || item.label : item.reason || '사용할 수 없습니다.';
+      select.append(option);
+    }
+    if (selected) select.value = selected.id;
   }
   function controls() {
     const provider = selectedProvider();
@@ -42,9 +63,13 @@
     $('#chatPending > span:nth-child(2)').textContent = pending?.key === activeKey
       ? '그래프 근거를 확인하고 답변을 작성하고 있습니다…'
       : '이전 그래프의 답변을 작성하고 있습니다. 해당 그래프로 돌아가면 확인할 수 있습니다.';
-    $('#chatModel').textContent = provider?.model ? `로컬 · ${provider.model}` : checking ? '대화 모델 확인 중…' : '대화 모델 연결 필요';
+    $('#chatProvider').disabled = !configuration?.providers?.length || Boolean(pending) || checking;
+    const runs = EXECUTION_LABELS[provider?.execution];
+    $('#chatModel').textContent = provider?.model ? [runs, provider.label, provider.model].filter(Boolean).join(' · ')
+      : checking ? '대화 모델 확인 중…' : '대화 모델 연결 필요';
     $('#chatAvailability').textContent = !context.ready ? '그래프를 불러온 뒤 질문할 수 있습니다.'
-      : !available ? provider?.reason || configuration?.error || '로컬 모델 연결을 확인해 주세요.'
+      : !available ? provider?.reason || configuration?.error || '사용 가능한 대화 모델이 없습니다. 서버의 모델 설정을 확인해 주세요.'
+      : provider.cost?.cap_usd ? `유료 클라우드 API입니다. 서버가 요청 비용을 추정해 ${provider.cost.cap_usd} USD 이하로만 실행하고, 넘으면 실행 전에 거절합니다.`
       : 'KG와 논문 리뷰에 근거해 답합니다. 대화는 현재 페이지에서만 유지됩니다.';
     $('#chatReconnect').hidden = available || checking;
     $('#chatError').hidden = !thread().error;
@@ -61,7 +86,7 @@
       configuration = body;
     } catch (error) {
       configuration = {available:false,providers:[],error:error.name === 'TimeoutError' ? '로컬 모델 상태 확인이 늦어지고 있습니다. 다시 확인해 주세요.' : error.message};
-    } finally { checking = false; controls(); }
+    } finally { checking = false; renderProviders(); controls(); }
   }
   function updateContext(next) {
     thread().draft = $('#chatQuestion').value;
@@ -224,6 +249,12 @@
     if (['ArrowLeft','ArrowRight','Home','End'].includes(event.key)) {event.preventDefault();tab(event.key==='Home'?'chat':event.key==='End'?'detail':id==='chatTab'?'detail':'chat',true);}
   };
   $('#chatSelectedInfo').onclick=()=>tab('detail',true);
+  $('#chatProvider').onchange=()=>{
+    preference=$('#chatProvider').value;
+    // Only the published provider id is remembered, and the server re-checks it on every request.
+    try{sessionStorage.setItem(PROVIDER_STORAGE_KEY,preference);}catch(_){ /* Storage-less tabs keep the choice for this page. */ }
+    controls();
+  };
   $('#chatForm').onsubmit=send;
   $('#chatQuestion').oninput=()=>{thread().draft=$('#chatQuestion').value;controls();};
   $('#chatQuestion').onkeydown=event=>{

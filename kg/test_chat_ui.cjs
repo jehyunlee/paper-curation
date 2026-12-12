@@ -24,7 +24,16 @@ const live=process.argv.includes('--live-local');
       }
       return route.continue();
     }
-    if (url.pathname==='/api/chat/config') return json(route,{available:mode!=='offline',default_provider:mode==='offline'?null:'local',providers:[{id:'local',label:'로컬',model:'test-model',available:mode!=='offline',reason:mode==='offline'?'로컬 모델 연결을 확인해 주세요.':undefined}]});
+    if (url.pathname==='/api/chat/config') {
+      // The same four providers the server publishes; which ones run is the server's answer alone.
+      const offline=mode==='offline';
+      return json(route,{available:!offline,default_provider:offline?null:'local',providers:[
+        {id:'local',label:'Qwen3.8 Flash Next',model:'test-model',available:!offline,execution:'local',reason:offline?'로컬 모델 연결을 확인해 주세요.':undefined},
+        {id:'codex',label:'Codex CLI',model:'gpt-test',available:!offline,execution:'installed-cli',reason:offline?'Codex CLI에서 먼저 로그인해 주세요.':undefined},
+        {id:'anthropic',label:'Claude',model:'claude-test',available:false,execution:'cloud-api',reason:'선택한 모델의 서버 인증 정보가 없습니다.'},
+        {id:'google',label:'Gemini',model:'gemini-test',available:!offline,execution:'cloud-api',cost:{cap_usd:2,rates_source:'https://example.invalid/pricing'},reason:offline?'선택한 모델의 서버 인증 정보가 없습니다.':undefined},
+      ]});
+    }
     if (url.pathname==='/api/chat' && request.method()==='POST') {
       requests.push(request.postDataJSON());
       if (holdNext) {holdNext=false;held=route;return;}
@@ -51,6 +60,8 @@ const live=process.argv.includes('--live-local');
     if (live) {
       await page.click('[data-mode="topic"]');await ready();
       await page.selectOption('#topic','ai-literacy');await ready();
+      // One real inference only, and only on the server's default provider: never a paid provider.
+      assert.equal(await page.inputValue('#chatProvider'),'local','Live run uses the default provider');
       await ask('이 그래프에 논문이 몇 편 있는지 한 문장으로 답해 줘.');await done();
       assert.equal(await page.locator('#chatError').isVisible(),false,await page.locator('#chatError').textContent());
       const content=await page.locator('.chat-message.assistant .chat-text').textContent();
@@ -116,6 +127,24 @@ const live=process.argv.includes('--live-local');
       await page.click('[data-mode="topic"]');await ready();await page.selectOption('#topic','scisci');await ready();
       await ask('토픽의 구조를 설명해 줘.');await done();
       assert.equal(requests.at(-1).scope.topic,'scisci');assert.deepEqual(requests.at(-1).history,[]);
+      // Providers come from the server's list: all are shown, and one it declared unusable is not choosable.
+      assert.deepEqual(await page.locator('#chatProvider option').evaluateAll(options=>options.map(o=>`${o.value}:${o.disabled}`)),
+        ['local:false','codex:false','anthropic:true','google:false']);
+      assert.equal(await page.inputValue('#chatProvider'),'local');
+      await assert.rejects(page.selectOption('#chatProvider','anthropic'),()=>true,'An unavailable provider cannot be chosen');
+      await page.selectOption('#chatProvider','google');
+      await waitText('#chatAvailability','2 USD 이하');
+      assert.match(await page.locator('#chatModel').textContent(),/클라우드 · Gemini · gemini-test/);
+      await page.locator('.right-sidebar').screenshot({path:path.join(__dirname,'chat-provider-verified.png')});
+      await ask('클라우드 provider 선택 테스트');await done();
+      assert.equal(requests.at(-1).provider,'google');
+      // The browser names a provider and nothing else: no path, model name, credential or invented limit.
+      assert.deepEqual(Object.keys(requests.at(-1)).sort(),['history','provider','question','scope']);
+      // The choice is this tab's preference and survives a reload.
+      await page.reload();await ready();
+      assert.equal(await page.inputValue('#chatProvider'),'google');
+      await page.selectOption('#chatProvider','local');
+      await waitText('#chatAvailability','현재 페이지에서만 유지');
       await page.screenshot({path:path.join(__dirname,'chat-mock-verified.png'),fullPage:true});
       await page.setViewportSize({width:390,height:844});
       assert.equal(await page.locator('.right-sidebar').evaluate(el=>el.scrollWidth<=el.clientWidth+1),true);
