@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Paper Curation Knowledge Graph</title>
+  <link rel="stylesheet" href="style.css?v=2">
+  <link rel="stylesheet" href="reports.css?v=1">
+  <link rel="stylesheet" href="chat.css?v=1">
+</head>
+<body>
+  <header class="top">
+    <div class="brand"><span class="brand-icon" aria-hidden="true">◎</span><div><h1>Paper Curation <span>Knowledge Graph</span></h1><p>논문과 연구의 연결을 탐색하세요</p></div></div>
+    <div id="corpusStats" class="corpus-stats" aria-live="polite">자료 확인 중…</div>
+    <button id="researchOpen" class="report-open" type="button">심층 리서치 · 보고서<span id="researchActivity" hidden></span></button>
+    <button id="reload" class="subtle" type="button">새로 불러오기</button>
+  </header>
+  <main class="layout">
+    <aside class="side" aria-label="그래프 선택과 필터">
+      <section class="mode-section">
+        <h2>그래프 선택</h2>
+        <div class="modes" role="group" aria-label="그래프 종류">
+          <button class="mode on" data-mode="overview" aria-pressed="true"><span class="mode-number">01</span><span>전체 관계<small>논문 · 저자 · 기관 · 주제</small></span><span class="mode-arrow">↗</span></button>
+          <button class="mode" data-mode="geography" aria-pressed="false"><span class="mode-number">02</span><span>국가·기관<small>소속과 연구기관의 구조</small></span><span class="mode-arrow">↗</span></button>
+          <button class="mode" data-mode="topic" aria-pressed="false"><span class="mode-number">03</span><span>토픽<small>토픽별 의미·분류 구조</small></span><span class="mode-arrow">↗</span></button>
+        </div>
+        <div id="topicField" hidden><label class="field-label" for="topic">토픽 선택</label><select id="topic" disabled></select></div>
+        <p id="modeDescription" class="hint"></p>
+      </section>
+      <section>
+        <label class="field-label" for="q">이 그래프에서 검색</label>
+        <div class="search"><span aria-hidden="true">⌕</span><input id="q" type="search" placeholder="논문·저자·기관 검색" autocomplete="off" disabled></div>
+        <div id="searchResults" class="search-results" hidden></div>
+      </section>
+      <section><h2>노드 종류 <span id="kindTotal"></span></h2><div id="kinds" class="checks"></div></section>
+      <section><h2>연결</h2><div id="relations" class="checks"></div><p class="hint">관련 논문 연결은 의미·내용의 연관성입니다. 인용 관계는 포함하지 않습니다.</p></section>
+      <section><h2>화면에 표시할 노드</h2><label class="range" for="limit"><span>표시 상한</span><output id="limitOut">800</output></label><input id="limit" type="range" min="200" max="1600" step="200" value="800"><p class="hint">많은 연결을 한 화면에 겹치지 않도록 일부를 표시합니다. 검색과 상세 정보는 선택한 그래프 전체를 조회합니다.</p></section>
+      <button id="reset" class="wide subtle" type="button">필터 초기화</button>
+      <p id="dataNotice" class="hint" role="status" hidden></p>
+      <p id="updated" class="footnote"></p>
+    </aside>
+    <section class="stage" aria-label="지식그래프 시각화">
+      <div class="stage-heading"><span class="eyebrow">EXPLORE CONNECTIONS</span><h2 id="viewTitle">전체 관계</h2><p id="viewStats"></p></div>
+      <div id="graph" aria-label="2D 네트워크"></div><canvas id="sphere" hidden aria-label="3D 구 네트워크"></canvas>
+      <div class="viewbar" role="group" aria-label="보기 방식"><div class="seg"><button data-view="2d" aria-pressed="false">2D</button><button class="on" data-view="3d" aria-pressed="true">3D 구</button></div><button id="zoomIn" aria-label="확대">+</button><button id="zoomOut" aria-label="축소">−</button><button id="fit">전체 보기</button></div>
+      <div id="focusBar" class="focusbar" hidden><strong id="focusLabel"></strong><button data-depth="1" class="on">1단계 이웃</button><button data-depth="2">2단계 이웃</button><button id="focusOff" aria-label="이웃 보기 끝내기">×</button></div>
+      <div class="stage-footer"><div id="playback"><button id="play" aria-pressed="false" aria-controls="sphere"><span id="playIcon" aria-hidden="true">▶</span> <span id="playText">자동 회전</span></button></div><p id="displayStats" aria-live="polite"></p><p id="viewHint"></p></div>
+      <div id="busy" class="busy" role="status" aria-live="polite"><div class="loading-mark"></div><strong id="busyText">그래프 목록을 불러오는 중…</strong><p id="busyHint">선택한 그래프의 자료만 불러옵니다.</p><button id="retry" hidden>다시 시도</button></div>
+      <div id="empty" class="empty" hidden>선택한 조건에 맞는 노드가 없습니다.<button id="emptyReset">필터 초기화</button></div>
+      <div id="hoverLabel" class="tooltip" hidden></div>
+    </section>
+    <aside class="right-sidebar" aria-label="KG 대화와 노드 정보">
+      <div class="sidebar-tabs" role="tablist" aria-label="오른쪽 패널"><button id="chatTab" role="tab" aria-selected="true" aria-controls="chatPanel">KG 대화</button><button id="detailTab" role="tab" aria-selected="false" aria-controls="detail" tabindex="-1">노드 정보<span id="detailDot" hidden aria-label="선택된 노드 있음">●</span></button></div>
+      <section id="chatPanel" class="chat-panel" role="tabpanel" aria-labelledby="chatTab">
+        <div class="chat-heading"><div><h2>그래프에 물어보세요</h2><p id="chatModel">대화 모델 확인 중…</p></div><button id="chatNew" type="button" title="현재 그래프의 대화 지우기">새 대화</button></div>
+        <div class="chat-context"><div><span class="chat-context-label">대화 범위</span><strong id="chatScope">그래프 확인 중…</strong></div><div id="chatSelection" hidden><span id="chatSelectedLabel"></span><button id="chatSelectedInfo" type="button">노드 정보 ↗</button></div><p>현재 그래프 전체에서 찾습니다. 화면 표시 상한·보기 필터는 적용하지 않습니다.</p></div>
+        <div id="chatMessages" class="chat-messages" role="log" aria-label="KG 대화 내용" aria-live="polite" aria-relevant="additions"></div>
+        <div id="chatPending" class="chat-pending" role="status" hidden><span class="chat-spinner" aria-hidden="true"></span><span>그래프 근거를 확인하고 답변을 작성하고 있습니다…</span><button id="chatStop" type="button">대기 중지</button></div>
+        <div id="chatError" class="chat-error" role="alert" hidden></div>
+        <form id="chatForm" class="chat-form"><label for="chatQuestion" class="chat-input-label">KG에 질문하기</label><textarea id="chatQuestion" rows="2" maxlength="2000" placeholder="이 연구들과 연결된 핵심 주제는 무엇인가요?" required></textarea><div class="chat-compose-row"><span>Enter 전송 · Shift+Enter 줄바꿈</span><button id="chatSend" type="submit" disabled>보내기 ↑</button></div><p id="chatAvailability" class="chat-availability" role="status"></p><button id="chatReconnect" class="chat-reconnect" type="button" hidden>모델 연결 다시 확인</button></form>
+      </section>
+      <div id="detail" class="detail" role="tabpanel" aria-labelledby="detailTab" hidden><div class="detail-empty"><span aria-hidden="true">⌖</span><h2>연결의 시작점을 골라보세요</h2><p>노드를 누르면 논문과 연결 정보를 봅니다.<br>두 번 누르면 이웃 노드를 중심으로 탐색합니다.</p><div class="detail-guide"><b>세 가지 시선, 하나의 논문 컬렉션</b><p>전체 관계에서 연구자를 찾고,<br>국가·기관에서 소속을 살펴보고,<br>토픽에서 연구 흐름을 따라가세요.</p></div></div></div>
+    </aside>
+  </main>
+  <dialog id="research" class="research" aria-labelledby="researchTitle">
+    <div class="report-head"><div><span class="eyebrow">RESEARCH &amp; REPORTS</span><h2 id="researchTitle">심층 리서치 · 보고서</h2></div><button id="researchClose" type="button" aria-label="보고서 창 닫기">×</button></div>
+    <p class="report-intro">AI4S KG와 같은 참고자료와 작성 지침으로 HWPX·Markdown 보고서를 만듭니다. 창을 닫아도 작업은 계속됩니다.</p>
+    <div class="report-sources"><b>공유하는 참고자료</b><p>AI4S에 연결된 전체 paper-curation 논문, 뉴스레터, 수집된 원문·웹 자료를 조회합니다. 그래프의 현재 토픽·검색 필터는 보고서의 자료 범위를 제한하지 않습니다.</p><details><summary id="rexampleSummary">예시 보고서와 작성 지침 확인 중…</summary><p id="rexamples">보고서 창을 열면 현재 작성 기준을 확인합니다.</p></details></div>
+    <form id="researchForm">
+      <label class="report-label" for="rq">어떤 보고서를 작성할까요?</label>
+      <textarea id="rq" rows="3" required maxlength="12000" placeholder="예: 과학자 협업 네트워크의 변화와 AI Scientist의 역할을 비교하고, 연구기관의 정책적 시사점을 정리해 줘."></textarea>
+      <div class="report-options"><label for="rdepth">깊이<select id="rdepth"><option value="quick">얕게 · 본문 약 5쪽</option><option value="standard" selected>중간 · 본문 약 15쪽</option><option value="deep">깊게 · 본문 약 30쪽</option></select></label><div class="report-checks"><label><input id="rweb" type="checkbox" checked> 웹 검색 포함</label><label><input id="rimages" type="checkbox"> Paper Banana로 설명 그림 생성 <small>추가 시간이 걸립니다</small></label></div></div>
+      <div class="report-submit"><button id="rstart" class="report-primary" type="submit" disabled>보고서 작성 시작</button><span id="rmsg" role="status" aria-live="polite"></span></div>
+    </form>
+    <div class="report-status-row"><div id="rstatus" role="status" aria-live="polite">AI4S 연결 확인 대기 중…</div><button id="researchRefresh" type="button">상태 새로고침</button></div>
+    <section class="report-section"><h3>진행 중·실패한 작업 <span id="rjobsCount"></span></h3><ul id="rjobs" class="rlist"><li class="meta">상태 확인 대기 중…</li></ul></section>
+    <section class="report-section"><h3>보고서 <span id="rreportsCount"></span></h3><p class="report-note">AI4S KG와 작업·결과 목록을 공유합니다. 결과는 AI4S의 보고서 생성 폴더에 저장됩니다. 수정본의 <b>검토 완료</b>를 누르면 본문·참고문헌을 반영하고 인용 출처를 <b>AI4S 지식그래프</b>에 반영합니다.</p><ul id="rreports" class="rlist"></ul></section>
+  </dialog>
+  <script src="vendor/graphology-0.26.0.umd.min.js"></script>
+  <script src="vendor/graphology-library-0.8.0.min.js"></script>
+  <script src="vendor/sigma-3.0.2.min.js"></script>
+  <script src="sphere.js"></script>
+  <script src="graph-model.js?v=2"></script>
+  <script src="app.js?v=2"></script>
+  <script src="reports.js?v=1"></script>
+  <script src="chat.js?v=1"></script>
+</body>
+</html>
