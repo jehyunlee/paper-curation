@@ -25,8 +25,8 @@ def fake_config(available=True):
                       "effort": {"options": [{"id": "low", "label": "낮음"}], "default": "low"}}}]}
 
 
-def shared_runtime(timeout=1800):
-    runtime = SharedRuntime(timeout=timeout)
+def shared_runtime(**overrides):
+    runtime = SharedRuntime(**overrides)
     runtime.cached, runtime.cached_at = fake_config(), time.monotonic()
     return runtime
 

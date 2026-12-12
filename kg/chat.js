@@ -280,7 +280,7 @@
     pending={id,key,controller,question,message};
     current.messages.push(message);current.draft='';current.error='';$('#chatQuestion').value='';renderMessages();controls();
     // Local answers were measured at 15초~4분, and the owner asked to triple the original 5분 wait,
-    // so the page now waits 15분; the server itself caps a request at 1,800초 and gives up after that.
+    // so the page now waits 15분; the server caps a request at 1,200초 and gives up after that.
     const timer=setTimeout(()=>controller.abort('timeout'),900000);
     try {
       const response=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},signal:controller.signal,

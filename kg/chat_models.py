@@ -186,7 +186,7 @@ def _local(request, system, user, schema):
     # thinking off it made the model rewrite the sources instead of copying them, so no quote
     # survived verbatim verification. Untrusted output is checked by _parse_json and by the
     # server's own quote check in ChatService.answer instead.
-    with open_chat(system, user, options["max_output_tokens"], stream=False, timeout=1770,
+    with open_chat(system, user, options["max_output_tokens"], stream=False, timeout=1170,
                    json_schema=None, thinking_budget=thinking) as response:
         raw = response.read(MAX_REPLY_BYTES + 1)
     if len(raw) > MAX_REPLY_BYTES:

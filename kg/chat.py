@@ -286,7 +286,7 @@ def _models():
 
 class SharedRuntime:
     """Use KG adapters with the existing credential store and evidence contract."""
-    def __init__(self, timeout=1800):
+    def __init__(self, timeout=1200):  # 한 요청의 한도. 화면은 15분, 로컬 연결은 1,170초에서 먼저 포기한다.
         self.timeout = timeout
         self.lock = threading.Lock()
         self.cached = None
