@@ -74,10 +74,13 @@ const live=process.argv.includes('--live-local');
       await page.selectOption('#topic','ai-literacy');await ready();
       // One real inference only, and only on the server's default provider: never a paid provider.
       assert.equal(await page.inputValue('#chatProvider'),'local','Live run uses the default provider');
-      await ask('이 그래프에 논문이 몇 편 있는지 한 문장으로 답해 줘.');await done();
+      // Retrieval is whole-graph whatever is on screen, so the live answer has to name both ranges:
+      // the 8 papers of this topic view and the whole knowledge graph's paper count.
+      await ask('이 화면에 표시된 논문 편수와 지식그래프 전체 논문 편수를 한 문장으로 비교해 줘.');await done();
       assert.equal(await page.locator('#chatError').isVisible(),false,await page.locator('#chatError').textContent());
       const content=await page.locator('.chat-message.assistant .chat-text').textContent();
-      assert.match(content,/8/,'Live answer must agree with selected graph count');
+      assert.match(content,/8/,'Live answer must give the papers shown in this view');
+      assert.match(content,/6[, ]?781/,'Live answer must give the whole knowledge graph paper count');
       assert.ok(await page.locator('.chat-citation').count()>0,'Live answer cites validated evidence');
       await page.screenshot({path:path.join(__dirname,'chat-live-verified.png'),fullPage:true});
       console.log(JSON.stringify({mode:'live-local',passed:true,answer:content,requests:requests.length,browserErrors:errors}));
