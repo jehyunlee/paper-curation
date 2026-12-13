@@ -199,10 +199,34 @@
 
     /* ── display ── */
 
+    // Choose an initial camera angle that separates the cited nodes. Never move
+    // the nodes or change the camera again while the user rotates this layout.
+    function frameReferences() {
+      const refs=nodes.filter(n=>n.reference).map(n=>posOf(n.id));
+      if (!refs.length) return;
+      let best=-Infinity;
+      for(let i=0;i<48;i++) {
+        const camera=multiply(rotation(1,0,0,(Math.floor(i/8)-2.5)*.5),rotation(0,1,0,i*Math.PI/4));
+        const points=[];
+        let score=0;
+        for(const ref of refs) {
+          const [x,y,z]=apply(camera,ref), f=D/(D-z);
+          for(const [px,py] of points) {
+            const distance=Math.hypot(x*f-px,y*f-py);
+            score-=Math.max(0,.35-distance)**2*100;
+          }
+          score+=z*.08;
+          points.push([x*f,y*f]);
+        }
+        if(score>best) {best=score;rot=camera;}
+      }
+      zoom=1;off.x=off.y=0;
+    }
     function refresh() {
       if (!shown) return;
       const base = host.base(), version = host.layoutVersion();
-      if (version !== spreadOf.version || !sameSet(base, spreadOf.base)) {
+      const changed = version !== spreadOf.version || !sameSet(base, spreadOf.base);
+      if (changed) {
         spread();
         spreadOf = { base, version };
       }
@@ -214,7 +238,7 @@
         if (d.hidden) continue;
         index.set(id, nodes.length);
         nodes.push({ id, color: d.color, size: d.size, label: d.label || '', forceLabel: !!d.forceLabel,
-          highlighted: !!d.highlighted, z: d.zIndex || 0 });
+          highlighted: !!d.highlighted, reference:d.reference, z: d.zIndex || 0 });
       }
       edges = [];
       for (const e of host.edges()) {
@@ -225,6 +249,7 @@
         if (si === undefined || ti === undefined || si === ti) continue;
         edges.push({ s: si, t: ti, color: d.color, size: d.size || 0.6, label: d.label || '', active: (d.zIndex || 0) > 0 });
       }
+      if (changed) frameReferences();
       if (hovered !== null && !index.has(hovered)) hovered = null;
       requestDraw();
     }
@@ -363,6 +388,11 @@
         ctx.strokeStyle = '#0f172a'; ctx.lineWidth = 2; ctx.stroke();
       }
       drawLabels(front, active);
+      // A cited node remains visible and selectable on either hemisphere.
+      for (let i=0; i<n; i++) {
+        const node=nodes[i];
+        if (node.reference) window.KGPreviews.marker(ctx,X[i],Y[i],Rn[i],node.reference,node.color);
+      }
     }
 
     function textWidth(s) {
@@ -506,8 +536,9 @@
     function pick(x, y) {
       let best = null, bestD = Infinity, bestZ = -Infinity;
       for (let i = 0; i < nodes.length; i++) {
-        if (Z[i] <= HORIZON) continue;
+        if (Z[i] <= HORIZON && !nodes[i].reference) continue;
         const d = Math.hypot(X[i] - x, Y[i] - y);
+        if (nodes[i].reference && d <= Math.max(7,Rn[i]+2)) return nodes[i].id;
         if (d > Rn[i] + 4) continue;
         if (d < bestD - 1 || (d <= bestD + 1 && Z[i] > bestZ)) { best = nodes[i].id; bestD = d; bestZ = Z[i]; }
       }

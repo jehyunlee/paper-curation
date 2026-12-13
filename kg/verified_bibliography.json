@@ -1,0 +1,23 @@
+{
+  "642_Proving_theorems_recursively": {
+    "title": "Proving Theorems Recursively",
+    "authors": ["Haiming Wang", "Huajian Xin", "Zhengying Liu", "Wenda Li", "Yinya Huang", "Jianqiao Lu", "Zhicheng Yang", "Jing Tang", "Jian Yin", "Zhenguo Li", "Xiaodan Liang"],
+    "publicationTitle": "Advances in Neural Information Processing Systems",
+    "volume": "37", "date": "2024", "pages": "86720-86748",
+    "DOI": "10.52202/079017-2753", "source": "https://www.proceedings.com/079017-2753.html"
+  },
+  "439_Invariant_Tokenization_of_Crystalline_Materials_for_Language": {
+    "title": "Invariant Tokenization of Crystalline Materials for Language Model Enabled Generation",
+    "authors": ["Keqiang Yan", "Xiner Li", "Hongyi Ling", "Kenna Ashen", "Carl Edwards", "Raymundo Arróyave", "Marinka Zitnik", "Heng Ji", "Xiaofeng Qian", "Xiaoning Qian", "Shuiwang Ji"],
+    "publicationTitle": "Advances in Neural Information Processing Systems",
+    "volume": "37", "date": "2024", "pages": "125050-125072",
+    "DOI": "10.52202/079017-3971", "source": "https://www.proceedings.com/079017-3971.html"
+  },
+  "837_Training_a_Scientific_Reasoning_Model_for_Chemistry": {
+    "title": "Training a Scientific Reasoning Model for Chemistry",
+    "authors": ["Siddharth M. Narayanan", "James D. Braza", "Ryan-Rhys Griffiths", "Albert Bou", "Geemi P. Wellawatte", "Mayk Caldas Ramos", "Ludovico Mitchener", "Michael Martin Pieler", "Samuel G. Rodriques", "Andrew D. White"],
+    "publicationTitle": "Advances in Neural Information Processing Systems",
+    "volume": "38", "date": "2025", "pages": "175068-175107",
+    "DOI": "10.52202/085713-5269", "source": "https://www.proceedings.com/085713-5269.html"
+  }
+}

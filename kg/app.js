@@ -18,35 +18,190 @@
   const state = {catalog:null, mode:'overview', topic:'', view:'3d', idx:null, data:null, graph:null,
     renderer:null, sphere:null, visible:new Set(), edgeIds:new Set(), labelNodes:new Set(), layoutVersion:0,
     kinds:new Set(), relations:new Set(), selected:null, hovered:null, focus:null, depth:1,
-    limit:800, request:0, render:0, initialization:0, controller:null, catalogController:null, cache:new Map(), detailLimit:40, loading:true};
+    limit:800, request:0, render:0, initialization:0, catalogController:null, cache:new Map(), detailLimit:40, loading:true,
+    expanded:false,drawer:false,inspect:false,references:new Map(),hasVisibleRefs:false,
+    population:new Map(),activeGroup:''};
+
+  const modes=['overview','geography','topic'];
+  const previews=new Map($$('[data-expand]').map(b=>[b.dataset.expand,KGPreviews.create(b,colors)]));
+  const panelNames=[...modes,'chat','detail'];
+  const panelKey='paper-kg.panels.v1';
+  const hidden=new Set();
+  try {
+    const saved=JSON.parse(localStorage.getItem(panelKey));
+    if (Array.isArray(saved)) for (const name of saved) if (panelNames.includes(name)) hidden.add(name);
+  } catch { /* Private browsing may disable storage. */ }
+
+  function layout() {
+    const expanded=state.expanded;
+    $('#previews').hidden=expanded || modes.every(m=>hidden.has(m));
+    for (const card of $$('[data-card]')) card.hidden=hidden.has(card.dataset.card);
+    $('.stage').hidden=!expanded;
+    $('.layout').classList.toggle('expanded',expanded);
+    $('.right-sidebar').hidden=hidden.has('chat');
+    $('#nodePanel').hidden=expanded ? !state.drawer : hidden.has('detail');
+    $('#noPanels').hidden=expanded || hidden.size!==panelNames.length;
+    for (const box of $$('[data-panel]')) box.checked=box.dataset.panel==='detail' && expanded
+      ? state.drawer : !hidden.has(box.dataset.panel);
+  }
+  function savePanels() {
+    try {localStorage.setItem(panelKey,JSON.stringify([...hidden]));} catch {}
+    layout();
+  }
+  function showNodePanel() {
+    if (state.expanded) {state.drawer=true;layout();}
+    else if (hidden.delete('detail')) savePanels();
+    $('#detail').scrollTop=0;
+    if (matchMedia('(max-width:850px)').matches) $('#nodePanel').scrollIntoView({block:'nearest'});
+  }
+  function collapse() {
+    if (!state.expanded) return;
+    state.expanded=state.drawer=false;
+    ++state.render;
+    state.sphere?.hide();
+    state.renderer?.kill();
+    state.renderer=state.graph=null;
+    state.hovered=null;
+    $('#hoverLabel').hidden=$('#busy').hidden=true;
+    layout();
+    const button=$('[data-expand="'+state.mode+'"]');
+    (button.offsetWidth ? button : $('#panelsOpen')).focus({preventScroll:true});
+  }
+  async function expand(mode) {
+    state.expanded=true;
+    state.drawer=false;
+    layout();
+    $('#collapseGraph').focus({preventScroll:true});
+    if (matchMedia('(max-width:850px)').matches) $('.stage').scrollIntoView({block:'start'});
+    if (!state.catalog) return;
+    if (mode===state.mode && state.idx) await renderGraph();
+    else {
+      state.mode=mode;
+      await loadView(true);
+    }
+  }
+  function setPanel(name, show) {
+    if (name==='detail' && state.expanded) {
+      state.drawer=show;
+      if (!show) {layout();return;}
+    }
+    if (show) hidden.delete(name); else hidden.add(name);
+    if (!show && name===state.mode && state.expanded) collapse();
+    savePanels();
+    if (show && modes.includes(name)) updatePreview(name);
+  }
+  for (const b of $$('[data-expand]')) b.onclick=()=>expand(b.dataset.expand);
+  for (const b of $$('[data-hide]')) b.onclick=()=>setPanel(b.dataset.hide,false);
+  for (const box of $$('[data-panel]')) box.onchange=()=>setPanel(box.dataset.panel,box.checked);
+  $('#restorePanels').onclick=()=>{
+    hidden.clear();collapse();savePanels();updatePreviews();$('#panelOptions').hidePopover();
+  };
+  $('#collapseGraph').onclick=collapse;
+  document.addEventListener('keydown',event=>{
+    if (event.key!=='Escape' || !state.expanded || $('dialog[open], :popover-open')) return;
+    if (state.drawer) {state.drawer=false;layout();$('#collapseGraph').focus();}
+    else collapse();
+  });
+  for(const [button,popover] of [['#filtersOpen','#filters'],['#panelsOpen','#panelOptions']]) {
+    $(popover).addEventListener('beforetoggle',e=>{
+      if(e.newState!=='open') return;
+      const rect=$(button).getBoundingClientRect();
+      $(popover).style.setProperty('--anchor-top',Math.max(8,rect.bottom+8)+'px');
+      $(popover).style.setProperty('--anchor-right',Math.max(8,innerWidth-rect.right)+'px');
+    });
+  }
+  $('#filters').addEventListener('toggle',e=>{if(e.newState==='open') $('#q').focus();});
+  layout();
+
+  // Share each in-flight fetch and index between a preview and its full view.
+  function indexFor(entry) {
+    const file=entry.file;
+    if (!state.cache.has(file)) {
+      const task=fetchJSON(file,state.catalogController.signal).then(KGModel.index);
+      state.cache.set(file,task);
+      task.catch(()=>{if(state.cache.get(file)===task) state.cache.delete(file);});
+      const keep=new Set(modes.map(m=>descriptor(m)?.file));
+      for(const key of state.cache.keys()) if(!keep.has(key)) state.cache.delete(key);
+    }
+    return state.cache.get(file);
+  }
+  async function updatePreview(mode) {
+    const preview=previews.get(mode), entry=descriptor(mode);
+    if (hidden.has(mode) || !entry) return;
+    if(!state.cache.has(entry.file)) preview.status('자료 불러오는 중');
+    try {
+      const idx=await indexFor(entry);
+      if (entry===descriptor(mode)) preview.show(idx,entry,state.references,state.population,state.activeGroup);
+    } catch(e) {
+      if (entry===descriptor(mode) && e.name!=='AbortError') preview.status('불러오기 실패 · 눌러서 다시 시도');
+    }
+  }
+  function updatePreviews() {for (const m of modes) updatePreview(m);}
+
+  function displayReferences(sources,corpus=[],activeGroup='') {
+    const next=new Map();
+    for (const s of sources) {
+      if (/^n\d+$/.test(s.node_id) && /^G\d+$/.test(s.id) && !next.has(s.node_id)) next.set(s.node_id,s.id);
+    }
+    if (state.activeGroup===activeGroup && state.population.size===corpus.length &&
+        corpus.every(p=>state.population.get(p.node_id)===p.group) &&
+        next.size===state.references.size && [...next].every(([id,label])=>state.references.get(id)===label)) return;
+    state.population=new Map(corpus.map(p=>[p.node_id,p.group]));
+    state.activeGroup=activeGroup;
+    state.references=next;
+    updatePreviews();
+    if (!state.selected) nodeList();
+    if (state.expanded && state.idx) renderGraph();
+  }
+
+  function nodeList() {
+    $('#detail').innerHTML=initialDetail;
+    if (!state.idx) return;
+    const idx=state.idx;
+    const refs=[...state.references.keys()].filter(id=>idx.nodes.has(id));
+    const ids=refs.length ? refs : [...idx.nodes.keys()].sort((a,b)=>idx.adjacency.get(b).length-idx.adjacency.get(a).length).slice(0,7);
+    $('#nodeListTitle').textContent=refs.length ? '답변 근거 · '+num(refs.length)+'개' :
+      (state.references.size ? '이 그래프에 해당 근거 없음 · ' : chatContext().label+' · ')+'연결이 많은 노드';
+    $('#nodeList').innerHTML=ids.map(id=>{
+      const n=idx.nodes.get(id);
+      const label=state.references.get(id);
+      return '<button data-node="'+esc(id)+'"><span class="swatch" style="background:'+colors[n.kind]+'"></span><span>'+
+        (label?'<strong>'+esc(label)+'</strong> ':'')+esc(n.label)+'</span><small>'+num(idx.adjacency.get(id).length)+'</small></button>';
+    }).join('');
+    for (const b of $$('#nodeList button')) b.onclick=()=>select(b.dataset.node,true);
+  }
+
 
   function chatContext() {
     return {mode:state.mode, topic:state.mode === 'topic' ? state.topic : null,
       selected_id:state.selected, selected_label:state.idx?.nodes.get(state.selected)?.label || '',
       label:state.mode === 'topic' ? `${state.topic} · 토픽` : state.mode === 'geography' ? '국가·기관' : '전체 관계',
-      ready:!state.loading && Boolean(state.idx)};
+      inspect:state.inspect, ready:!state.loading && Boolean(state.idx)};
   }
   function notifyContext() { window.dispatchEvent(new CustomEvent('kg:context', {detail:chatContext()})); }
   // Expose context and explicit navigation, never the mutable graph state.
-  window.PaperKG = Object.freeze({getContext:chatContext, async reveal({mode, topic, node_id}) {
+  window.PaperKG = Object.freeze({getContext:chatContext, displayReferences, showNodePanel, async reveal({mode, topic, node_id}) {
     if (!state.catalog || !['overview','geography','topic'].includes(mode)) return false;
     if (mode === 'topic' && !state.catalog.topics.some(t => t.id === topic)) return false;
     if (state.mode !== mode || (mode === 'topic' && state.topic !== topic)) {
       state.mode = mode;
       if (mode === 'topic') state.topic = topic;
-      await loadView();
+      await loadView(true);
     }
     if (state.mode !== mode || (mode === 'topic' && state.topic !== topic)) return false;
     if (!state.idx?.nodes.has(node_id)) return false;
+    showNodePanel();
     await select(node_id, true);
     return true;
   }});
 
   function busy(message, error = false, hint = '') {
+    $('#loadError').hidden=!error || state.expanded;
+    $('#loadError span').textContent=error ? message+' '+hint : '';
     $('#busy').hidden = false;
     $('#busy').classList.toggle('error', error);
     $('#busyText').textContent = message;
-    $('#busyHint').textContent = hint || (error ? '다시 시도하거나 바탕화면의 KG 실행 파일을 열어주세요.' : '선택한 그래프의 자료만 불러옵니다.');
+    $('#busyHint').textContent = hint || (error ? '다시 시도하거나 바탕화면의 KG 실행 파일을 열어주세요.' : '저장된 그래프 자료를 불러옵니다.');
     $('#retry').hidden = !error;
   }
   async function fetchJSON(file, signal) {
@@ -59,13 +214,14 @@
     if (state.mode === 'topic') params.set('topic', state.topic);
     history.replaceState(null, '', `#${params}`);
   }
-  function descriptor() {
-    return state.mode === 'topic' ? state.catalog.topics.find(t => t.id === state.topic) : state.catalog.views.find(v => v.id === state.mode);
+  function descriptor(mode=state.mode) {
+    return mode==='topic' ? state.catalog?.topics.find(t=>t.id===state.topic) : state.catalog?.views.find(v=>v.id===mode);
   }
   function updateModes() {
     $$('.mode').forEach(b => { const on = b.dataset.mode === state.mode; b.classList.toggle('on', on); b.setAttribute('aria-pressed', String(on)); });
     $('#topicField').hidden = state.mode !== 'topic';
-    $('#topic').value = state.topic;
+    $('#topic').value = $('#previewTopic').value = state.topic;
+    for(const b of $$('[data-expand]')) b.classList.toggle('current',b.dataset.expand===state.mode);
     $('#modeDescription').textContent = descriptions[state.mode];
     $('#viewTitle').textContent = state.mode === 'topic' ? `${state.topic} · 토픽` : (state.mode === 'geography' ? '국가·기관' : '전체 관계');
     updateHash();
@@ -73,16 +229,17 @@
   function clearSelection() {
     state.selected = null;
     state.hovered = null;
-    $('#detail').innerHTML = initialDetail;
+    nodeList();
     notifyContext();
     refresh();
   }
-  async function loadView() {
+  async function loadView(inspect=false) {
     if (!state.catalog) return;
+    state.inspect=inspect;
     const request = ++state.request;
     ++state.render;
-    state.controller?.abort();
-    state.controller = new AbortController();
+    state.drawer=false;
+    layout();
     state.loading = true;
     state.idx = null;
     state.sphere?.hide();
@@ -105,16 +262,13 @@
     try {
       const entry = descriptor();
       if (!entry) throw new Error('선택한 그래프의 데이터가 없습니다.');
-      let data = state.cache.get(entry.file);
-      if (!data) {
-        data = await fetchJSON(entry.file, state.controller.signal);
-        if (request !== state.request) return;
-        state.cache.set(entry.file, data);
-        if (state.cache.size > 2) state.cache.delete(state.cache.keys().next().value);
-      }
+      const idx=await indexFor(entry);
       if (request !== state.request) return;
-      state.idx = KGModel.index(data);
-      state.data = data;
+      state.idx=idx;
+      state.data=idx.data;
+      const data=state.data;
+      nodeList();
+      updatePreview(state.mode);
       state.kinds = new Set(data.nodes.map(n => n.kind));
       state.relations = new Set(data.edges.map(e => e.relation));
       $('#viewStats').textContent = `논문 ${num(entry.paper_count)}편 · 노드 ${num(data.nodes.length)} · 연결 ${num(data.edges.length)}`;
@@ -155,6 +309,7 @@
   }
   async function renderGraph() {
     if (!state.idx || state.loading) return;
+    if (!state.expanded) {$('#busy').hidden=true;return;}
     const render = ++state.render;
     busy('연결을 배치하는 중…');
     await tick();
@@ -190,7 +345,11 @@
       state.edgeIds = new Set(graph.edges());
       state.labelNodes = new Set(projection.nodes.filter(n=>n.kind==='paper').slice(0,12).map(n=>n.id));
       state.layoutVersion++;
-      createRenderer();
+      const count=[...state.references.keys()].filter(id=>state.visible.has(id)).length;
+      state.hasVisibleRefs=count>0;
+      $('#stageRefs').hidden=!state.references.size;
+      $('#stageRefs').textContent='답변 근거 '+num(count)+' / '+num(state.references.size);
+      $('#stageRefs').title='현재 그래프에 표시된 근거 / 답변의 전체 근거 · 근거 목록 보기';
       setView(state.view);
       $('#empty').hidden = graph.order > 0;
       $('#displayStats').textContent = `표시 ${num(graph.order)} / ${num(projection.available)} 노드 · ${num(graph.size)} 연결${projection.availableEdges > graph.size ? ` (총 ${num(projection.availableEdges)} 중)` : ''}`;
@@ -198,21 +357,32 @@
       if (state.focus) $('#focusLabel').textContent = state.idx.nodes.get(state.focus)?.label || '';
       $$('[data-depth]').forEach(b => b.classList.toggle('on', Number(b.dataset.depth) === state.depth));
       $('#busy').hidden = true;
-      if (state.selected && state.view === '3d') state.sphere.center(state.selected);
+      if (state.selected && state.view==='3d') state.sphere.center(state.selected);
     } catch (e) {
       busy('그래프 표시 중 문제가 발생했습니다', true, e.message);
     }
   }
   function nodeReducer(id, data) {
+    if (state.references.has(id)) return {...data,reference:state.references.get(id),size:Math.max(7,data.size),zIndex:3,
+      highlighted:id===state.selected || id===state.hovered, label:id===state.hovered ? data.label : ''};
     const active = state.hovered || state.selected;
-    if (!active || !state.graph?.hasNode(active)) return data;
+    if (state.population.has(id) && id!==active) {
+      const lit=state.population.get(id)===state.activeGroup;
+      return {...data,color:lit?'#007466':'#7acbc1',size:lit?6:4,zIndex:lit?2:1,label:''};
+    }
+    if (!active || !state.graph?.hasNode(active)) {
+      if (state.hasVisibleRefs) return {...data,size:data.size*.8,label:data.size>=11 && data.label.length<=24 ? data.label:'',color:'#b8cbcf'};
+      return data;
+    }
     if (id === active) return {...data,highlighted:true,forceLabel:true,zIndex:2};
     if (state.graph.areNeighbors(active, id)) return {...data,zIndex:1,forceLabel:data.size >= 6 || state.labelNodes.has(id)};
     return {...data,color:'#dfe6e7',label:'',zIndex:0};
   }
   function edgeReducer(id, data) {
+    if (state.hasVisibleRefs && state.graph.extremities(id).every(n=>state.references.has(n)))
+      return {...data,color:'#d59719',size:1.7,label:'',zIndex:2};
     const active = state.hovered || state.selected;
-    if (!active || !state.graph?.hasNode(active)) return {...data,label:''};
+    if (!active || !state.graph?.hasNode(active)) return {...data,label:'',color:state.hasVisibleRefs?'#e2e9eb':data.color};
     if (!state.graph.hasExtremity(id, active)) return {...data,hidden:true};
     return {...data,label:'',color:'#6f9490',size:1,zIndex:1};
   }
@@ -223,6 +393,24 @@
     if (id) $('#hoverLabel').textContent = state.idx.nodes.get(id)?.label || '';
     refresh();
   }
+  function drawReferences() {
+    const canvas=$('#glow');
+    if (canvas.hidden || !state.renderer) return;
+    const dpr=window.devicePixelRatio || 1;
+    const w=canvas.clientWidth, h=canvas.clientHeight;
+    if (canvas.width!==Math.round(w*dpr) || canvas.height!==Math.round(h*dpr)) {
+      canvas.width=Math.round(w*dpr);canvas.height=Math.round(h*dpr);
+    }
+    const ctx=canvas.getContext('2d');
+    ctx.setTransform(dpr,0,0,dpr,0,0);
+    ctx.clearRect(0,0,w,h);
+    for (const [id,ref] of state.references) {
+      if (!state.visible.has(id)) continue;
+      const node=state.graph.getNodeAttributes(id);
+      const {x,y}=state.renderer.graphToViewport(node);
+      KGPreviews.marker(ctx,x,y,node.size,ref,node.color);
+    }
+  }
   function createRenderer() {
     if (state.view === '3d') return; // 3D canvas also works on devices without WebGL.
     state.renderer = new Sigma(state.graph, $('#graph'), {
@@ -230,6 +418,7 @@
       labelSize:11,labelWeight:'500',labelFont:'Apple SD Gothic Neo, system-ui, sans-serif',
       minCameraRatio:.03,maxCameraRatio:5,defaultEdgeType:'line',allowInvalidContainer:true,
     });
+    state.renderer.on('afterRender',drawReferences);
     state.renderer.on('enterNode', ({node}) => hover(node));
     state.renderer.on('leaveNode', () => hover(null));
     state.renderer.on('clickNode', ({node}) => select(node));
@@ -260,8 +449,9 @@
     $$('[data-view]').forEach(b => {const on=b.dataset.view===view;b.classList.toggle('on',on);b.setAttribute('aria-pressed',String(on));});
     $('#graph').style.visibility = view === '3d' ? 'hidden' : 'visible';
     $('#playback').hidden = view !== '3d';
+    $('#glow').hidden = view !== '2d' || !state.references.size;
     $('#viewHint').textContent = view === '3d' ? '드래그: 회전 · Shift+드래그: 이동 · 휠: 확대 · 두 번 클릭: 이웃 보기' : '드래그: 이동 · 휠: 확대 · 두 번 클릭: 이웃 보기';
-    if (state.graph) {
+    if (state.graph && state.expanded) {
       if (view === '3d') {state.sphere ||= createSphere();state.sphere.show();}
       else {
         state.sphere?.hide();
@@ -291,19 +481,23 @@
     if (!state.kinds.has(kind)) {state.kinds.add(kind);buildFilters();}
     if (fromSearch || !state.graph?.hasNode(id)) {state.focus=id;state.depth=1;await renderGraph();}
     else refresh();
+    if (state.selected!==id) return;
     if (state.view === '3d') state.sphere?.center(id);
     showDetail();
+    if (state.expanded) showNodePanel();
     notifyContext();
   }
   async function focus(id) {
     if (!state.idx?.nodes.has(id)) return;
     state.focus = id;state.selected = id;state.depth=1;state.detailLimit=40;
+    state.expanded=true;state.drawer=false;layout();
     await renderGraph();showDetail();notifyContext();
   }
   function showDetail() {
     const id = state.selected;
     const n = state.idx?.nodes.get(id);
     if (!n) return;
+    $('#detail').scrollTop=0;
     const links = state.idx.adjacency.get(id);
     const adjacent = new Map();
     for (const e of links) {
@@ -321,7 +515,7 @@
     $('#detailClose').onclick = clearSelection;
     $('#detailFocus').onclick = () => focus(id);
     $$('[data-neighbor]').forEach(b=>b.onclick=()=>select(b.dataset.neighbor,true));
-    $$('[data-topic-link]').forEach(b=>b.onclick=()=>{state.mode='topic';state.topic=b.dataset.topicLink;loadView();});
+    $$('[data-topic-link]').forEach(b=>b.onclick=()=>{state.mode='topic';state.topic=b.dataset.topicLink;loadView(true);});
     if ($('#moreLinks')) $('#moreLinks').onclick=()=>{state.detailLimit+=40;showDetail();};
   }
   let searchTimer;
@@ -332,7 +526,11 @@
     if (!query) return;
     const found = KGModel.search(state.idx,query);
     $('#searchResults').innerHTML = `<p class="hint">${num(found.length)}개 검색됨${found.length>40?' · 상위 40개 표시':''}</p>` + found.slice(0,40).map(n=>`<button data-result="${esc(n.id)}">${esc(n.label)}<small>${esc(kinds[n.kind] || n.kind)}</small></button>`).join('');
-    $$('[data-result]').forEach(b=>b.onclick=()=>select(b.dataset.result,true));
+    $$('[data-result]').forEach(b=>b.onclick=()=>{
+      $('#filters').hidePopover();
+      showNodePanel();
+      select(b.dataset.result,true);
+    });
   }
   function reset() {
     if (!state.idx) return;
@@ -346,7 +544,7 @@
     const initialization = ++state.initialization;
     ++state.request;
     ++state.render;
-    state.controller?.abort();
+    state.cache.clear();
     state.catalogController?.abort();
     state.catalogController = new AbortController();
     state.loading = true;
@@ -370,15 +568,28 @@
       const params = new URLSearchParams(location.hash.slice(1));
       state.mode=['overview','geography','topic'].includes(params.get('graph'))?params.get('graph'):'overview';
       state.view=params.get('view')==='2d'?'2d':'3d';
-      state.topic=c.topics.some(t=>t.id===params.get('topic'))?params.get('topic'):(c.topics[0]?.id || '');
-      $('#topic').disabled=!c.topics.length;
+      state.topic=c.topics.some(t=>t.id===params.get('topic'))?params.get('topic'):(c.topics.find(t=>t.id==='ai4s')?.id || c.topics[0]?.id || '');
+      $('#previewTopic').innerHTML=$('#topic').innerHTML;
+      $('#topic').disabled=$('#previewTopic').disabled=!c.topics.length;
+      for(const b of $$('[data-expand]')) b.disabled=!descriptor(b.dataset.expand);
       if (!c.topics.length && state.mode==='topic') state.mode='overview';
       $('#updated').textContent=`자료 생성 ${new Date(c.generated_at).toLocaleString('ko-KR')}`;
-      await loadView();
+      const active=loadView(state.inspect);
+      for(const m of modes) if(m!==state.mode) updatePreview(m);
+      await active;
     } catch (e) {if(e.name !== 'AbortError' && initialization === state.initialization) busy('그래프 목록을 불러오지 못했습니다',true,e.message);}
   }
-  $$('.mode').forEach(b=>b.onclick=()=>{if(state.mode!==b.dataset.mode){state.mode=b.dataset.mode;loadView();}});
+  $$('.mode').forEach(b=>b.onclick=()=>{
+    if(state.mode!==b.dataset.mode){state.mode=b.dataset.mode;loadView();}
+    else {state.inspect=false;notifyContext();}
+  });
   $('#topic').onchange=()=>{state.topic=$('#topic').value;loadView();};
+  $('#previewTopic').onchange=()=>{
+    state.topic=$('#topic').value=$('#previewTopic').value;
+    if (state.mode==='topic') loadView(true);
+    else updatePreview('topic');
+  };
+  $('#stageRefs').onclick=()=>{clearSelection();showNodePanel();};
   $$('[data-view]').forEach(b=>b.onclick=()=>{if(!state.loading && state.idx && state.graph){$('#busy').hidden=true;setView(b.dataset.view);}});
   $('#zoomIn').onclick=()=>zoom(1.3);$('#zoomOut').onclick=()=>zoom(1/1.3);$('#fit').onclick=fit;
   $('#play').onclick=()=>{if(!state.loading)state.sphere?.toggleSpin();};
@@ -389,7 +600,7 @@
   $('#focusOff').onclick=()=>{state.focus=null;renderGraph();};
   $$('[data-depth]').forEach(b=>b.onclick=()=>{state.depth=Number(b.dataset.depth);renderGraph();});
   $('#reset').onclick=reset;$('#emptyReset').onclick=reset;
-  $('#reload').onclick=()=>{state.cache.clear();state.controller?.abort();initialize();};
-  $('#retry').onclick=()=>{state.cache.clear();initialize();};
+  $('#reload').onclick=$('#retry').onclick=$('#reloadData').onclick=initialize;
+  for(const b of $$('[data-expand]')) b.disabled=true;
   initialize();
 })();

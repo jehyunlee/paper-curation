@@ -41,6 +41,22 @@ test('search covers papers outside display subset and author metadata',()=>{
   assert.equal(M.search(idx,'Alice').length,2);
   assert.equal(M.search(idx,'not present').length,0);
 });
+test('survey papers respect the display limit and prioritize active groups behind citations',()=>{
+  const population=new Map([['p1','bio'],['p2','physics']]);
+  const options={...filters,population,activeGroup:'physics',limit:2};
+  const result=M.project(idx,options);
+  assert.equal(result.nodes.length,2);
+  assert.equal(result.nodes[0].id,'p2');
+  assert.deepEqual(M.project(idx,{...options,references:new Map([['p1','G2']])}).nodes.map(n=>n.id),['p1','p2']);
+});
 test('corrupted endpoint fails visibly instead of silently losing relationships',()=>{
   assert.throws(()=>M.index({nodes,edges:[{source:'pdf',target:'i1'}]}),/노드가 없는/);
+});
+test('a cited paper remains visible beyond the display budget and neighbourhood',()=>{
+  const references=new Map([['p2','G3'],['unknown','G9']]);
+  const projected=M.project(idx,{...filters,limit:2,selected:'p1',focus:'p1',references});
+  assert.deepEqual(projected.nodes.map(n=>n.id),['p1','p2']);
+  assert.equal(projected.available,4);
+  const filtered=M.project(idx,{...filters,kinds:new Set(['institution']),references});
+  assert.deepEqual(filtered.nodes.map(n=>n.id),['i1']);
 });

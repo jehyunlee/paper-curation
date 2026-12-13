@@ -1,0 +1,131 @@
+"""Pick only local illustrations referenced in the cited paper's own review."""
+from __future__ import annotations
+
+from collections import defaultdict
+import hashlib
+from pathlib import Path
+import re
+from urllib.parse import quote, unquote
+
+
+IMAGE = re.compile(r"!\[([^\]\n]{0,350})\]\((?:\./)?figures/([^/\\?#%\n()]{1,160}\.(?:webp|png|jpe?g))\)",re.I)
+LIMIT = 20 * 1024 * 1024
+MAX_IMAGES = 36
+
+
+def _terms(text):
+    return set(re.findall(r"[a-z0-9]{3,}|[가-힣]{2,}",text.lower())) - {
+        "연구","대한","결과","통해","에서","그림","fig","figure","the","and","for","with","that","this"}
+
+
+def _caption(alt, tail, captions):
+    first = tail.lstrip().splitlines()[:1]
+    text = first[0].strip() if first else ""
+    caption = text.strip("*_ ") if text.startswith(("*","_")) and text.endswith(("*","_")) else ""
+    # Some old auto-extracted English captions stop mid-word at a fixed width.
+    alt = alt.strip()
+    if re.search(r"…|\.{3}",alt):
+        alt = ""
+    number = re.search(r"(?i)fig(?:ure)?\.?\s*(\d+[a-z]?)",alt or caption)
+    if number and (not caption or re.match(r"(?i)fig(?:ure)?\.? ",caption)):
+        source = captions.get(number[1].lower(),"")
+        if source and (not caption or source[:24].casefold()==caption[:24].casefold()):
+            caption = source
+    if ("![" in caption or len(caption)>360 or re.search(r"…|\.{3}",caption)
+            or caption.endswith(("-",",",":",";")) or
+            (len(caption)>=68 and not re.search("[가-힣]",caption) and not caption.endswith((".","!","?")))):
+        complete = re.match(r"^(.{12,225}?[.!?])(?:\s|$)",caption)
+        caption = complete[1] if complete else ""
+    if not caption or caption.lower().startswith(("figure ","fig.","fig ")):
+        return caption or alt
+    return " · ".join(filter(None,[alt,caption]))
+
+
+def _paper_captions(path):
+    """Recover a complete first sentence when a review kept a clipped English caption."""
+    if path.is_symlink() or not path.is_file():
+        return {}
+    try:
+        with path.open(encoding="utf-8",errors="replace") as stream:
+            text = stream.read(320000)
+    except OSError:
+        return {}
+    pattern = r"(?im)^(?:[-*] )?((?:Figure|Fig\.)\s*(\d+[a-z]?)[:.]\s+[^\n]{8,220}?[.!?])(?=\s|$)"
+    return {m[2].lower():m[1] for m in re.finditer(pattern,text)}
+
+
+def _candidates(corpus, ref, question, passage):
+    match = re.fullmatch(r"/papers/([^/]+)/index\.html",ref.get("url",""))
+    if not match:
+        return []
+    slug = unquote(match[1])
+    review, url = corpus._review_path({"slug":slug})
+    if not review or url!=ref["url"] or review.name!="review.md":
+        return []
+    directory = corpus.papers_root / slug
+    images = directory / "figures"
+    if directory.is_symlink() or images.is_symlink() or (directory/"review.md").is_symlink():
+        return []
+    with review.open(encoding="utf-8") as stream:
+        raw = stream.read(160000)
+    q, evidence = _terms(question), _terms(passage+" "+ref.get("excerpt",""))
+    captions = _paper_captions(directory/"text.md")
+    found = {}
+    for section in re.split(r"(?m)(?=^## )",raw):
+        heading = section.partition("\n")[0].strip("# ").lower()
+        if re.match(r"(?:related|references|private|notes|참고|관련 논문|메모)",heading):
+            continue
+        for image in IMAGE.finditer(section):
+            alt, name = image.groups()
+            if name.startswith(".") or name!=Path(name).name:
+                continue
+            path = images / name
+            if path.is_symlink() or not path.is_file():
+                continue
+            size = path.stat().st_size
+            if not 0 < size <= 4*1024*1024:
+                continue
+            caption = _caption(alt,section[image.end():image.end()+500],captions)
+            words = _terms(caption + " " + heading)
+            nearby = _terms(section[max(0,image.start()-260):image.end()+520])
+            score = (len(q & words)*8 + len(evidence & words)*3 + len(q & nearby)*3
+                     + min(14,len(evidence & nearby)) + int(bool(caption)))
+            candidate = (score, path, dict(caption=caption or "논문 그림",size=size,
+                                           url=url.removesuffix("index.html")+"figures/"+quote(name)))
+            if name not in found or score>found[name][0]:
+                found[name] = candidate
+    return sorted(found.values(),key=lambda c:-c[0])
+
+
+def enrich(corpus, question, answer, citations):
+    """Reserve coverage across papers before adding more illustrations per paper."""
+    passages = defaultdict(list)
+    for paragraph in answer.split("\n\n"):
+        for sid in re.findall(r"\[(G\d+)\]",paragraph):
+            passages[sid].append(paragraph)
+    ranked = []
+    for ref in citations:
+        if ref["kind"]!="paper" or not ref.get("url"):
+            continue
+        try:
+            picks = _candidates(corpus,ref,question," ".join(passages[ref["id"]]))
+        except (OSError,ValueError):
+            continue
+        for rank, (score,path,info) in enumerate(picks[:4]):
+            ranked.append((rank,-score,path,ref,info))
+    size, seen = 0, set()
+    for _,_,path,ref,info in sorted(ranked,key=lambda row:row[:2]):
+        if len(seen)>=MAX_IMAGES:
+            break
+        if size + info["size"]>LIMIT:
+            continue
+        try:
+            with path.open("rb") as stream:
+                digest = hashlib.sha256(stream.read(info["size"])).digest()
+        except OSError:
+            continue
+        if digest in seen:
+            continue
+        seen.add(digest)
+        size += info["size"]
+        ref.setdefault("figures",[]).append(info)

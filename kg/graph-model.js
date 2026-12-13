@@ -25,7 +25,8 @@
       return Number(exactB) - Number(exactA) || score(idx, b.id) - score(idx, a.id) || a.id.localeCompare(b.id);
     });
   }
-  function project(idx, {kinds, relations, limit = 800, focus = null, depth = 1, selected = null}) {
+  function project(idx, {kinds, relations, limit = 800, focus = null, depth = 1, selected = null,
+                         references = new Map(), population = new Map(), activeGroup = ''}) {
     const eligible = new Set(idx.data.nodes.filter(n => kinds.has(n.kind)).map(n => n.id));
     const rank = (a, b) => score(idx, b) - score(idx, a) || a.localeCompare(b);
     let candidates = [...eligible];
@@ -50,12 +51,23 @@
       const papers = candidates.filter(id => idx.nodes.get(id).kind === 'paper');
       const primary = [...structural.slice(0, Math.floor(limit * .25)), ...papers.slice(0, Math.floor(limit * .55))];
       candidates = [...new Set([...primary, ...candidates])];
-      if (selected && eligible.has(selected)) candidates = [selected, ...candidates.filter(id => id !== selected)];
     }
+    // Reserve space for evidence before applying the display budget. Respect explicit kind filters.
+    const pinned = [focus, selected, ...references.keys()].filter(id=>eligible.has(id));
+    if (population.size && !focus) {
+      const members=[...population.keys()].filter(id=>eligible.has(id));
+      members.sort((a,b)=>Number(population.get(b)===activeGroup)-Number(population.get(a)===activeGroup));
+      pinned.push(...members.slice(0,Math.floor(limit*.8)));
+    }
+    if (pinned.length) candidates = [...new Set([...pinned,...candidates])];
     const visible = new Set(candidates.slice(0, limit));
     const allEdges = idx.data.edges.filter(e => visible.has(e.source) && visible.has(e.target) && relations.has(e.relation));
     // Preserve selected-neighbour edges first if the display budget is reached.
-    if (selected) allEdges.sort((a, b) => Number(b.source === selected || b.target === selected) - Number(a.source === selected || a.target === selected));
+    if (allEdges.length>6500 && (selected || references.size)) {
+      const priority = e => (e.source===selected || e.target===selected ? 4 : 0)
+        + Number(references.has(e.source)) + Number(references.has(e.target));
+      allEdges.sort((a,b)=>priority(b)-priority(a));
+    }
     return {nodes: [...visible].map(id => idx.nodes.get(id)), edges: allEdges.slice(0, 6500), available: candidates.length, availableEdges: allEdges.length};
   }
   const api = {index, search, project, other};

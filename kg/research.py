@@ -1,0 +1,338 @@
+"""Institution surveys using the KG's paper-scoped bibliographic affiliations."""
+from __future__ import annotations
+
+import re
+import sqlite3
+import unicodedata
+from collections import defaultdict
+from contextlib import closing
+from datetime import datetime
+
+
+SURVEY = re.compile(r"현황|동향|흐름|추이|변천|연구사|성과|지금까지|이제까지|시간순|연도별|주제별|주제순|연대기|연구.{0,12}(?:정리|종합|요약)|\b(?:overview|progress|trends?|timeline|survey|state of the art)\b", re.I)
+ALIASES = {"구글 딥마인드": "google deepmind", "구글딥마인드": "google deepmind",
+           "구글": "google", "딥마인드": "google deepmind", "마이크로소프트": "microsoft",
+           "오픈에이아이": "openai", "삼성전자": "samsung electronics"}
+NOISE = set(("현재 최근 지금까지 이제까지 연구 연구들 발표 발표한 수행한 출간한 논문 논문들 기관 소속 성과 현황 동향 흐름 추이 변천 과정 분야 "
+             "상황 알려 정리 설명 설명해 요약 알려줘 줘 해줘 보고서 주제별 주제순 시간순 연대기 연도별 가량 분량 단어 진행한 "
+             "and the for from of at on in by what is research status overview progress trends trend timeline survey publications papers state art").split())
+SCIENTIST = re.compile(r"\b(?:(?:ai|artificial intelligence) (?:co )?|co )scientists?\b|(?:ai|인공지능) (?:공동 )?과학자|자율 (?:과학자|연구)|과학 연구 자동화")
+# Rank named systems above surveys and narrower research tasks. "AI" alone never qualifies.
+CONCEPTS = (
+    (12, r"co ?scientists?|공동 과학자"),
+    (9, r"ai scientists?|ai 과학자|인공지능 과학자|자율 (?:ai )?과학자|과학적 문제.{0,90}가설 생성"),
+    (7, r"autonomous (?:scientific discovery|research|mathematics research)|automated (?:ai |scientific )?research|research automation|agents? for scientific discovery|자율(?:적)? (?:ai )?연구|과학 연구 자동화|과학적 가설|가설 생성|연구 에이전트"),
+    (8, r"accelerating scientific research with"),
+    (4, r"scientific agents?|agentic science|scientific reasoning|scientific discovery agents?|scientific review|과학 연구.{0,16}에이전트"),
+)
+
+
+def _norm(text):
+    return " ".join(re.findall(r"[^\W_]+", unicodedata.normalize("NFKC", str(text)).casefold()))
+
+
+def _institution(label):
+    # ROR can give the same parent both a plain name and a country-qualified name.
+    return _norm(re.sub(r"\s+\([^()]+\)$", "", label))
+
+
+def _intent(view, question, selected):
+    if not SURVEY.search(question):
+        return None
+    text = _norm(question)
+    for alias, canonical in ALIASES.items():
+        text = text.replace(alias, canonical)
+    text = re.sub(r"(?<=[a-z0-9가-힣])(?:에서의|에서는|에서|으로|의|은|는|을|를)(?= |$)", "", text)
+    text = re.sub(r"(?<=[a-z0-9])(?:이|가)(?= |$)", "", text)
+    text = re.sub(r"(?<!google )\bdeepmind\b", "google deepmind", text)
+    groups = defaultdict(list)
+    for key, node in view["nodes"].items():
+        if node["kind"] in {"institution", "institution_parent"}:
+            groups[_institution(node["label"])].append(key)
+    matches = [name for name in groups if len(name) >= 2 and name not in NOISE and name != "ai"
+               and " " + name + " " in " " + text + " "]
+    if matches:
+        name = max(matches, key=len)
+    elif selected and view["nodes"][selected]["kind"] in {"institution", "institution_parent"}:
+        name = _institution(view["nodes"][selected]["label"])
+    else:
+        return None
+    subject = (" " + text + " ").replace(" " + name + " ", " ")
+    subject = re.sub(r"(?:최근|최신)\s*(?:\d+\s*년(?:간)?)?", " ", subject)
+    subject = re.sub(r"\b\d+(?: \d+)?\s*(?:단어|어절|words?)\b|(?:현황|동향|성과|흐름|추이|연구사)(?:인가요|입니다|이야|이니)?", " ", subject)
+    terms = {t for t in subject.split() if len(t) > 1 and t not in NOISE}
+    label = min((view["nodes"][k]["label"] for k in groups[name]), key=len)
+    return label, groups[name], terms, bool(SCIENTIST.search(subject))
+
+
+def confirmed(edge):
+    provenance = edge.get("provenance") or []
+    if isinstance(provenance, str):
+        provenance = [provenance]
+    return "scopus-unconfirmed" not in provenance or any("pdf" in p for p in provenance)
+
+
+def _publications(view, roots):
+    """Follow child→parent and paper→institution backwards. Never infer from an author's other jobs."""
+    seen, stack, candidates = set(), list(roots), set()
+    papers = defaultdict(set)
+    while stack:
+        key = stack.pop()
+        if key in seen:
+            continue
+        seen.add(key)
+        for edge in view["adjacent"].get(key, ()):
+            if edge["target"] != key:
+                continue
+            other = edge["source"]
+            node = view["nodes"][other]
+            if edge["relation"] == "part_of" and node["kind"] in {"institution", "institution_parent"}:
+                stack.append(other)
+            if edge["relation"] != "affiliated_with" or node["kind"] != "paper":
+                continue
+            candidates.add(other)
+            if not confirmed(edge):
+                continue
+            papers[other].add(view["nodes"][key]["label"])
+    return papers, len(candidates)
+
+
+def _score(node, terms, scientist):
+    title, summary = _norm(node["label"]), _norm(node.get("essence", ""))
+    if scientist:
+        score = max((w + (3 if re.search(pattern, title) else 0)
+                     for w, pattern in CONCEPTS if re.search(pattern, title + " " + summary)), default=0)
+        if score and re.search(r"survey|perspective|동향|서베이|병목을 해결", title + " " + summary):
+            score -= 2
+        if score and re.search(r"전 과정|실행 기반|workflow|가설 생성.{0,35}실험 수행", summary):
+            score += 2
+        return score
+    if not terms:
+        return 1
+    category = _norm(node.get("classifications", {}))
+    values = []
+    for term in terms:
+        def contains(field):
+            return term in field if re.search("[가-힣]", term) else " " + term + " " in " " + field + " "
+        values.append(6 if contains(title) else 3 if contains(summary) else 1 if contains(category) else 0)
+    return sum(values) if sum(bool(v) for v in values) * 3 >= len(values) * 2 else 0
+
+
+def _date(raw):
+    text = str(raw or "").strip().split("T")[0]
+    for fmt, precision in (("%Y-%m-%d", 10), ("%Y/%m/%d", 10), ("%m/%d/%Y", 10), ("%B %d, %Y", 10),
+                           ("%Y.%m.%d", 10), ("%Y.%m", 7), ("%Y-%m", 7), ("%Y", 4)):
+        try:
+            return datetime.strptime(text, fmt).date().isoformat()[:precision]
+        except ValueError:
+            continue
+    return ""
+
+
+def _metadata(root, slugs):
+    # Use a fixed, local, read-only source for more precise dates and publication type.
+    db = root.parent / ".cache" / "bibliography.sqlite3"
+    if not slugs or not db.is_file() or not db.resolve().is_relative_to(root.parent):
+        return {}
+    try:
+        with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)) as conn:
+            rows = conn.execute("SELECT slug, publication_date, journal_name, document_type FROM papers")
+            return {slug: (_date(date), venue or "", kind or "") for slug, date, venue, kind in rows if slug in slugs}
+    except sqlite3.Error:
+        return {}
+
+
+def _review_sections(text):
+    """Prefer results and caveats to front matter, captions and related-paper mentions."""
+    parts = re.split(r"(?m)^#{2,3}[ \t]+(.+)$", text)
+    output = []
+    for heading, body in zip(parts[1::2], parts[2::2]):
+        if not re.match(r"Achievement|How\b|Limitation|성과|한계|방법", heading, re.I):
+            continue
+        lines = [line.strip().replace("**", "") for line in body.splitlines()
+                 if line.strip() and not line.lstrip().startswith(("!", "*Fig", "|", "<"))]
+        if lines:
+            output.append(heading.strip() + "\n" + "\n".join(lines)[:650 if heading.startswith("Achievement") else 320])
+    return "\n".join(output)
+
+
+def survey(corpus, view, question, selected, context, max_sources, max_chars):
+    intent = _intent(view, question, selected)
+    if not intent:
+        return None
+    label, roots, terms, scientist = intent
+    papers, total = _publications(view, roots)
+    nodes = view["nodes"]
+    scored = {k: score for k in papers if (score := _score(nodes[k], terms, scientist)) > 0}
+    records = _metadata(corpus.root, {nodes[k].get("slug") for k in scored})
+    dates, venues = {}, {}
+    for key in scored:
+        node = nodes[key]
+        date, venue, kind = records.get(node.get("slug"), ("", "", ""))
+        dates[key] = date or _date(node.get("date"))
+        publication = {"preprint": "프리프린트", "blogPost": "소개 글", "conferencePaper": "학회 논문",
+                       "journalArticle": "학술지 논문"}.get(kind, kind)
+        if re.search(r"\bblog\b", venue, re.I):
+            publication = "소개 글"
+        venues[key] = " · ".join(filter(None, (venue, publication)))
+    period = ""
+    if re.search(r"최근|최신|recent|latest",question,re.I):
+        duration = re.search(r"최근\s*(\d{1,2})\s*년",question)
+        depth = max(1,int(duration[1])) if duration else 3
+        dated = [int(d[:4]) for d in dates.values() if d]
+        if dated:
+            end = max(dated)
+            start = end-depth+1
+            scored = {k:s for k,s in scored.items() if dates[k] and start<=int(dates[k][:4])<=end}
+            period = f" 주제의 최신 수록 연도 기준 {start}~{end}년으로 제한함. 연도 미상은 제외함."
+    # Cover the timeline first, then fill the remaining slots by topical relevance.
+    ranked = sorted(scored, key=lambda k: (-scored[k], -int(dates[k].replace("-", "").ljust(8, "0")), k))
+    by_year = {}
+    for k in ranked:
+        if dates[k]:
+            by_year.setdefault(dates[k][:4], k)
+    chosen = list(dict.fromkeys([*by_year.values(), *ranked]))[:min(10, max_sources - 1)]
+    def chronological(k):
+        return (dates[k] or "9999").ljust(10, "~"), -scored[k], k
+
+    chosen.sort(key=chronological)
+    # Surface additional matches separately. They are neither sent to the model nor counted as citations.
+    remaining = [k for k in ranked if k not in chosen][:40]
+    additional = []
+    for key in sorted(remaining, key=chronological):
+        _, url = corpus._review_path(nodes[key])
+        reference = " · ".join(filter(None, (dates[key], nodes[key]["label"][:350], venues[key])))
+        additional.append({"label": reference, "node_id": key, "url": url, "affiliations": sorted(papers[key])})
+    context.update(retrieval="institution-survey", institution=label, affiliation_candidates=total,
+                   institution_papers=len(papers), additional_papers=additional,
+                   matched_count=len(scored), retrieved_nodes=len(chosen))
+    scope = (f"소장 서지정보에서 {label} 및 산하 기관에 연결된 자료 {total}건 중 "
+             f"소속 미확인 {total - len(papers)}건을 제외한 {len(papers)}건을 검색했습니다. "
+             f"주제 후보 {len(scored)}건 중 대표 자료 {len(chosen)}건을 선별했습니다. 공동 연구를 포함합니다.")
+    sources = [{"id": "G1", "title": label + " 서지 검색 범위", "text": scope+period}]
+    citations = [{"id": "G1", "node_id": None, "label": sources[0]["title"], "kind": "graph", "in_scope": True}]
+    budget = (max_chars - len(scope) - 100) // max(1, len(chosen))
+    for key in chosen:
+        node = nodes[key]
+        title = node["label"][:350]
+        date = dates[key] or "날짜 미상"
+        authors = node.get("authors") or []
+        author = str(authors[0] if isinstance(authors, list) and authors else authors or "")[:100]
+        in_view = key in view["view_nodes"]
+        review, url = corpus._review(node, [], raw=True)
+        facts = [" ".join(title.split()), " ".join(f"발표일 {date} · {venues[key]} · 첫 저자 {author}".split()),
+                 "서지 소속 " + ", ".join(sorted(papers[key])), f"현재 화면 표시 여부 {in_view}",
+                 node.get("essence", ""), _review_sections(review)]
+        sid = "G" + str(len(sources) + 1)
+        sources.append({"id": sid, "title": title, "text": "\n".join(facts)[:budget - len(title) - 30]})
+        reference = " · ".join(filter(None, (date, author, title, venues[key])))
+        citations.append({"id": sid, "node_id": key, "kind": "paper", "label": reference, "date": date,
+                          "publication": venues[key], "affiliations": sorted(papers[key]),
+                          "in_scope": in_view, **({"url": url} if url else {})})
+    return sources, citations, context
+
+
+def long_form(question, count, tokens):
+    """Respect explicit short answers and small user-selected output limits."""
+    length = re.search(r"(\d+)\s*(단어|어절|자|words?)", question.replace(",", ""), re.I)
+    if length and int(length[1]) < (2500 if length[2] == "자" else 600):
+        return False
+    return (count >= 3 and (tokens is None or tokens >= 4096)
+            and not re.search(r"간단|간략|짧게|한\s*줄|한\s*문장|요점만|핵심만|brief|short", question, re.I))
+
+
+def instructions(count, detailed):
+    if not detailed:
+        return ("자료의 발표일과 서지 소속을 기준으로 핵심 연구를 연결해 간결히 설명하세요. "
+                "근거가 적으면 한계와 자료 공백을 명시하세요. G1은 서버가 표시합니다.")
+    return (
+        "한국어로 읽히는 연구 동향 분석을 작성하세요. 목표는 약 1,000단어(공백 기준 900~1,100어절)입니다. "
+        "사용자가 명시한 분량과 구성은 우선합니다. 첫 문장에 질문의 기관명과 핵심 연구의 이름, 무엇이 달라졌는지를 밝히고, 발표 시간순 또는 요청한 주제순으로 "
+        "무엇을 새롭게 검증했는지 앞뒤 연구를 연결하세요. 마지막 단락에서 현재 확인된 범위와 가장 중요한 미해결 문제를 종합하세요. "
+        "자료가 적으면 억지로 늘리지 마세요. 소속은 참여 근거입니다. 공동 연구를 단독 성과로, 소개 글과 프리프린트를 "
+        "동료 심사 논문으로 서술하지 마세요. 같은 성과의 여러 출판본은 구별하되 중복 집계하지 마세요. "
+        "연도만 있는 자료의 월일이나 선후 관계를 추정하지 마세요. 병렬 연구와 같은 시스템의 후속 연구를 구분하세요.\n"
+        f"대표 자료 {count}건을 폭넓게 사용하세요. G1은 서버가 표시하므로 제외하세요. "
+        "각 claim은 논문 하나의 근거를 중심으로 한 단락입니다. evidence_id는 해당 자료에서 결과를 뒷받침하는 "
+        "발췌문 앞에 붙은 ID(예: G2.1)를 정확히 고르세요. 직접 인용과 번호 표시는 서버가 처리합니다. "
+        "heading은 핵심 변화가 드러나는 짧은 한글 소제목이며 날짜는 서버가 붙입니다. "
+        "text는 앞선 연구와의 연결점, 연구명과 문제를 다룬 두 문장, findings는 접근법과 관찰 결과를 구체적 사례나 수치로 "
+        "설명하는 두세 문장, significance는 의미와 검증 한계를 짚는 두 문장입니다. "
+        "findings 첫 문장은 표의 주요 결과입니다. 가장 중요한 관찰 결과와 그 조건을 40자 안팎의 한 문장으로 먼저 쓰고, 세부 방법은 뒤에 쓰세요. "
+        "세 필드를 합치면 자연스럽게 이어지는 85~100어절의 한 단락이 되도록 쓰세요. 전문 용어는 쉬운 한국어로 풀어 쓰세요. "
+        "무관한 연구 사이에 인과관계를 만들지 마세요. 바로 앞 논문과 억지로 비교하지 말고 같은 연구 질문을 다룬 자료끼리 연결하세요. "
+        "연구명이나 고유명사 외에는 영어 표현을 섞지 마세요. 연구 현황을 이해하는 데 불필요한 실험 절차나 약품 목록은 생략하세요."
+    )
+
+
+def sections(request, *, split_codex=False):
+    """Split surveys at paper boundaries, keeping the original source identifiers."""
+    params = request["params"]
+    scope, *papers = params["sources"]
+    local = request["provider"] == "local"
+    if not (local and len(papers) > 5 or request["provider"] == "codex" and split_codex and len(papers) >= 2):
+        yield request
+        return
+    # Give each half the same timeline for orientation. Only its own extracts may be cited.
+    outline = "\n".join(" · ".join(src["text"].splitlines()[:2])[:175] for src in papers)
+    midpoint = len(papers) // 2
+    settings = request["settings"]
+    for index, group in enumerate((papers[:midpoint], papers[midpoint:])):
+        note = ("첫 두 문장에서 전체 연구 흐름을 요약하고, 첫 사례부터 설명하세요." if index == 0 else
+                "전반부와 같은 연구의 다른 출판본이 있다면 연결해 설명하세요. 마지막 significance에서 기관의 연구 전반을 돌아보고 "
+                "질문에 대한 결론과 아직 입증하지 못한 점을 명시하세요.")
+        length = (f"이 부분의 분량은 약 {90 * len(group)}어절입니다. " if local else
+                  f"사용자가 요청한 전체 분량의 {len(group)}/{len(papers)}만 작성하세요. "
+                  "따로 분량을 지정하지 않았다면 전체 두 부분 합계 약 1,000어절을 목표로 하세요. ")
+        question = (params["question"] + "\n전체 목차(순서 참고용, 근거 아님):\n" + outline +
+                    f"\n지금은 전체 글의 {index+1}/2에 해당하는 아래 자료 {len(group)}건만 순서대로 한 단락씩 작성하세요. "
+                    + length + note)
+        part = {**request, "params": {"question": question, "sources": [scope, *group]}}
+        if local:
+            part["settings"] = {**settings, "max_output_tokens": settings["max_output_tokens"] // 2}
+            part["split_survey"] = True
+        yield part
+
+
+def passages(sources):
+    """Expose bounded, addressable passages from each paper, never an unconstrained model quote."""
+    excerpts = {}
+    blocks = []
+    for src in sources[1:]:
+        # Title, publication, institutional evidence and current view are metadata, not findings.
+        header = src["text"].split("\n", 4)
+        body = header.pop() if len(header) == 5 else ""
+        sections = re.split(r"(?m)^((?:Achievement|How|Limitation|성과|한계|방법)[^\n]*)\n", body)
+        chunks = [sections[0]] + [part for part in sections[2::2]]
+        for i, chunk in enumerate((x.strip() for x in chunks if x.strip()), 1):
+            ident = f"{src['id']}.{i}"
+            excerpts[ident] = (src["id"], chunk)
+            header.append(f"[{ident}] {chunk}")
+        blocks.append("\n".join(header))
+    return excerpts, "\n\n".join(blocks)
+
+
+def report_schema(ids):
+    props = {"evidence_id": {"type": "string", "enum": list(ids)}}
+    props.update({k: {"type": "string", "minLength": 1} for k in ("heading", "text", "findings", "significance")})
+    section = {"type": "object", "properties": props, "required": list(props), "additionalProperties": False}
+    return {"type": "object", "properties": {
+        "status": {"type": "string", "enum": ["completed", "insufficient-data"]},
+        "claims": {"type": "array", "items": section}},
+        "required": ["status", "claims"], "additionalProperties": False}
+
+
+def cited_report(data, sources):
+    """Resolve references on the server before the shared exact-match and UI checks."""
+    excerpts, _ = passages(sources)
+    claims = []
+    for row in data["claims"]:
+        source_id, quote = excerpts[row["evidence_id"]]
+        parts = [row[k].strip() for k in ("text", "findings", "significance")]
+        content = " ".join(parts)
+        heading = row["heading"].strip().strip("*")
+        if not all(parts) or not heading or re.search(r"\[G\d+(?:\.\d+)?\]", heading + content):
+            raise ValueError("empty section")
+        claims.append({"source_id": source_id, "quote": quote, "text": f"**{heading}**\n{content}",
+                       "columns": [heading, row["findings"].strip()]})
+    return {"status": data["status"], "claims": claims}

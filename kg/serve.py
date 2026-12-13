@@ -15,12 +15,15 @@ from urllib.parse import unquote, urlsplit
 from urllib.request import urlopen
 
 try:  # Module tests and the double-click script both use this entrypoint.
+    from . import answer_service, paper_refs
     from .report_bridge import (
         DEFAULT_UPSTREAM, MAX_REQUEST_BYTES, BridgeResponse, ReportBridge, json_error,
         request_origin_error, route_error, trusted_host,
     )
     from .chat import ChatError, ChatService, route_error as chat_route_error
 except ImportError:
+    import answer_service
+    import paper_refs
     from report_bridge import (
         DEFAULT_UPSTREAM, MAX_REQUEST_BYTES, BridgeResponse, ReportBridge, json_error,
         request_origin_error, route_error, trusted_host,
@@ -80,7 +83,13 @@ class KnowledgeGraphHandler(SimpleHTTPRequestHandler):
     def _chat_response(self, method, target, body=None):
         try:
             chat_route_error(method, target)
-            payload = self.chat_service.answer(json.loads(body)) if method == "POST" else self.chat_service.config()
+            if method == "POST":
+                request = json.loads(body)
+                payload = self.chat_service.answer(request)
+                paper_refs.enrich(self.papers_root, payload)
+                payload = self.server.outputs.register(request.get("question", ""), payload)
+            else:
+                payload = self.chat_service.config()
             return BridgeResponse(200, json.dumps(payload, ensure_ascii=False).encode(), {
                 "Content-Type": "application/json; charset=utf-8",
             })
@@ -91,8 +100,10 @@ class KnowledgeGraphHandler(SimpleHTTPRequestHandler):
 
     def do_POST(self):
         is_chat = self.path.startswith("/api/chat")
+        is_output = self.path in answer_service.ROUTES
+        limit = answer_service.MAX_EXPORT if self.path == "/api/answers/hwpx" else MAX_REQUEST_BYTES
         error = self._origin_error()
-        if not error:
+        if not error and not is_output:
             if is_chat:
                 try:
                     chat_route_error("POST", self.path)
@@ -110,7 +121,7 @@ class KnowledgeGraphHandler(SimpleHTTPRequestHandler):
                 error = json_error(400, "지원하지 않는 요청 인코딩입니다.")
             elif len(lengths) != 1 or not lengths[0].isascii() or not lengths[0].isdigit():
                 error = json_error(400, "올바른 요청 크기가 필요합니다.")
-            elif len(lengths[0]) > 6 or int(lengths[0]) > MAX_REQUEST_BYTES:
+            elif len(lengths[0]) > len(str(limit)) or int(lengths[0]) > limit:
                 error = json_error(413, "요청이 너무 큽니다.")
             else:
                 try:
@@ -122,8 +133,14 @@ class KnowledgeGraphHandler(SimpleHTTPRequestHandler):
                     error = json_error(400, "요청을 읽을 수 없습니다. JSON 객체가 필요합니다.")
         # Never leave a rejected or partially read body on a reusable socket.
         self.close_connection = True
-        response = error or (self._chat_response("POST", self.path, body) if is_chat
-                             else self.report_bridge.request("POST", self.path, body))
+        if error:
+            response = error
+        elif is_output:
+            response = self.server.outputs.request(self.path, json.loads(body))
+        elif is_chat:
+            response = self._chat_response("POST", self.path, body)
+        else:
+            response = self.report_bridge.request("POST", self.path, body)
         with self._bridge_response(response) as stream:
             self.copyfile(stream, self.wfile)
 
@@ -200,7 +217,8 @@ class KnowledgeGraphHandler(SimpleHTTPRequestHandler):
             except (OSError, ValueError):
                 pass  # A missing, stale, or inaccessible sidecar keeps ordinary JSON available.
         self.send_response(200)
-        self.send_header("Content-Type", mimetypes.guess_type(path)[0] or "application/octet-stream")
+        mime = "text/plain; charset=utf-8" if path.name=="text.md" else mimetypes.guess_type(path)[0]
+        self.send_header("Content-Type", mime or "application/octet-stream")
         self.send_header("Content-Length", str(stat.st_size))
         self.send_header("Last-Modified", self.date_time_string(stat.st_mtime))
         if path.suffix == ".json":
@@ -225,7 +243,9 @@ def create_server(port: int = 8888, *, kg_root=KG_ROOT, papers_root=PAPERS_ROOT,
     chat_service = chat_service or ChatService(kg_root, papers_root)
     handler = partial(KnowledgeGraphHandler, kg_root=Path(kg_root), papers_root=Path(papers_root),
                       report_bridge=bridge, chat_service=chat_service)
-    return ThreadingHTTPServer(("127.0.0.1", port), handler)
+    server = ThreadingHTTPServer(("127.0.0.1", port), handler)
+    server.outputs = answer_service.AnswerService()
+    return server
 
 
 def probe_server(port: int, kg_root: Path = KG_ROOT) -> str:

@@ -75,6 +75,8 @@ pipeline/eval/results/
 !kg/*.css
 !kg/*.html
 !kg/README.md
+# Hand-verified publication corrections used by the report exporter.
+!kg/verified_bibliography.json
 !kg/vendor/
 !kg/vendor/*.js
 

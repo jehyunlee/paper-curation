@@ -129,6 +129,89 @@ class ChatTests(unittest.TestCase):
         which is why one selected node means the same node in every view and on the server."""
         return "n" + str(next(number for number, node in enumerate(self.nodes) if node["id"] == archival_id))
 
+    def test_explicit_topics_limit_context_and_preserve_organizations(self):
+        sources, refs, scope = self.corpus.retrieve("@science chemistry", [{"role":"user","content":"Robotics"}],
+                                                    {"selected_id":self.node_id("d")})
+        self.assertEqual(scope["filter_topics"],["science"])
+        self.assertIsNone(scope["selected_id"])
+        self.assertEqual(scope["paper_count"],2)
+        self.assertEqual(scope["view_paper_count"],2)
+        self.assertNotIn("Robotics",str(sources))
+        self.assertNotIn(self.node_id("d"),[r["node_id"] for r in refs])
+        self.assertEqual(json.loads(sources[0]["text"])["종류별 노드 수"]["institution"],1)
+        _, _, union = self.corpus.retrieve("@science @robotics @SCIENCE 주요 연구",[],{})
+        self.assertEqual(union["paper_count"],3)
+        self.assertEqual(union["filter_topics"],["science","robotics"])
+        self.assertEqual(self.corpus.retrieve("chemistry",[],{})[2]["paper_count"],3)
+        for question in ["@sciensce 자료", "@science", "@../../sample 논문"]:
+            with self.assertRaises(ChatError):
+                self.service.answer({"question":question})
+        self.assertEqual(self.runtime.requests,[])
+
+    def test_topic_alias_needs_a_unique_year_and_skips_email(self):
+        from kg.chat_topics import resolve
+        catalog=[{"id":"ai4s-neurips2026"},{"id":"ai4s+scisci"}]
+        for alias in ("@ai4s-neurups","@ai4s-neurips","@AI4S-NeurIPS2026에서"):
+            self.assertEqual(resolve(alias+" 연구 질문",catalog),("연구 질문",["ai4s-neurips2026"]))
+        self.assertEqual(resolve("a@b.com @ai4s+scisci",catalog),("a@b.com",["ai4s+scisci"]))
+        with self.assertRaises(ValueError):
+            resolve("@ai4s-neurips 연구 질문",catalog+[{"id":"ai4s-neurips2025"}])
+
+    def test_opt_in_web_search_uses_only_current_question_and_verifies_quotes(self):
+        from kg import chat_web
+        value = dict(question="@science chemistry",history=[dict(role="user",content="private history")])
+        evidence = "A verifiable source about chemistry."
+        self.runtime.response = {"status":"completed","data":{"claims":[
+            dict(source_id="G1",quote='"논문 수": ',text="확인된 집계임.")]},
+            "web_claims":[dict(source_id="W1",text="화학에 관한 연구임.",quote=evidence),
+                          dict(source_id="W2",text="생성된 문장임.",quote="made up quote")]}
+        with patch.dict("os.environ",EXA_API_KEY="local-test-key"), patch.object(chat_web,"_results") as search:
+            self.assertNotIn("web_search",self.service.answer(value)["context"])
+            self.service.answer(dict(value,web_search=False))
+            for flag in (1, "true", None):
+                with self.assertRaises(ChatError):
+                    self.service.answer(dict(value,web_search=flag))
+            search.assert_not_called()
+            search.return_value = [
+                dict(url="javascript:secret()",title="unsafe",text=evidence),
+                dict(url="https://example.org/1",title="Paper",highlights=[evidence]),
+                dict(url="https://example.org/1#section",title="Duplicate",text=evidence),
+                dict(url="https://example.org/2",title="Second",text="Another result.")]
+            result = self.service.answer(dict(value,web_search=True))
+            search.assert_called_once_with("chemistry","local-test-key")
+            web = result["context"]["web_search"]
+            self.assertEqual(len(web["items"]),2)
+            self.assertEqual(web["items"][0]["summary"],"화학에 관한 연구임.")
+            self.assertNotIn("summary",web["items"][1])
+            self.assertNotIn("private history",str(self.runtime.requests[-1]))
+            self.assertNotIn(evidence,str(self.runtime.requests[-1]["sources"]))
+            self.assertNotIn("local-test-key",str(result))
+            search.side_effect=TimeoutError("local-test-key")
+            result = self.service.answer(dict(value,web_search=True))
+            self.assertEqual(result["status"],"completed")
+            self.assertEqual(result["context"]["web_search"]["status"],"unavailable")
+            self.assertNotIn("local-test-key",str(result))
+
+    def test_review_figures_are_local_cited_deduplicated_and_ranked(self):
+        from kg import review_figures
+        d=self.papers/"paper-a"
+        f=d/"figures"
+        f.mkdir()
+        (d/"review.md").write_text("## How\n![Figure 1](figures/a.webp) *다른 설명*\n"
+            "![Figure 2](figures/b.webp)\n*촉매 반응의 변화*\n"
+            "![Figure 3](figures/b.webp)\n![bad](figures/../review.md)\n"
+            "![bad](https://example.org/figures/evil.png)\n![missing](figures/gone.png)\n"
+            "![secret](figures/secret.png)\n## Related Papers\n![skip](figures/other.png)")
+        (f/"a.webp").write_bytes(b"first")
+        (f/"b.webp").write_bytes(b"second")
+        (f/"secret.png").symlink_to(d/"review.md")
+        (f/"other.png").write_bytes(b"other")
+        ref=dict(id="G2",kind="paper",url="/papers/paper-a/index.html")
+        review_figures.enrich(self.corpus,"촉매 반응의 변화","촉매 [G2]",[ref])
+        self.assertEqual([i["url"].split("/")[-1] for i in ref["figures"]],["b.webp","a.webp"])
+        self.assertIn("촉매",ref["figures"][0]["caption"])
+        self.assertNotIn(str(self.papers),str(ref))
+
     def test_counts_are_the_whole_graph_plus_the_view_and_local_review_still_shown(self):
         selected = self.node_id("a")
         sources, citations, context = self.corpus.retrieve("chemistry", [], {"mode": "topic", "topic": "science", "selected_id": selected})
@@ -349,6 +432,27 @@ class ChatTests(unittest.TestCase):
             with self.subTest(body=sorted(body)):
                 with self.assertRaises(ChatError):
                     self.service.answer(body)
+
+    def test_remote_settings_are_server_only_and_report_the_effective_limit(self):
+        runtime = shared_runtime()
+        service = ChatService(self.kg, self.papers, runtime=runtime)
+        for provider in ("codex","google","anthropic"):
+            spec = chat_models.settings(provider, codex_levels=("medium",))
+            runtime.cached["providers"].append(dict(id=provider, model="test", available=True, settings=spec))
+            body = {"question":"1,000단어로 분석", "provider":provider}
+            for key in ("max_output_tokens","output_target"):
+                with self.assertRaises(ChatError) as rejected:
+                    service.answer({**body, key:512})
+                self.assertEqual(rejected.exception.status,400)
+            def mock(request):
+                self.assertIsNone(request["settings"]["max_output_tokens"])
+                self.assertEqual(request["output_target"],16384)
+                return dict(status="insufficient-data",generation=dict(calls=2,sections=2 if provider=="codex" else 1,
+                    max_output_tokens=None if provider=="codex" else 32768))
+            with patch.object(runtime, "generate", side_effect=mock):
+                settings = service.answer(body)["settings"]
+                self.assertEqual(settings["calls"],2)
+                self.assertEqual(settings["max_output_tokens"],None if provider=="codex" else 32768)
 
     def test_every_selected_provider_reaches_its_own_adapter(self):
         sources = [{"id": "G1", "title": "T", "text": '"논문 수": 1'}]
