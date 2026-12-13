@@ -1,6 +1,6 @@
 {
  "version": 1,
- "description": "Operator corrections for paper-institution links and institution attributes. Applied by pipeline/lib/institution_policy.py on every bibliography build. relink: move matching links to the 'to' institution (ROR id preferred). drop: delete matching links. set: overwrite attributes of matching institutions. A match combines ror_id, institution (stored name), raw_contains (source string, case-insensitive) and paper (slug prefix); every given field must hold.",
+ "description": "Operator corrections for paper-institution links and institution attributes. Applied by pipeline/lib/institution_policy.py on every bibliography build. relink: move matching links to the 'to' institution (ROR id preferred). drop: delete matching links. set: overwrite attributes of matching institutions. A match combines ror_id, institution (stored name), raw_contains (source string, case-insensitive) and paper (a slug prefix, or for reviewed drops a list of exact slugs checked after name normalization); every given field must hold.",
  "rules": [
   {"id": "wisconsin-madison-truncated", "action": "relink",
    "match": {"raw_contains": "Wisconsin–Madison", "paper": "546_"},
@@ -196,6 +196,654 @@
    "reason": "Independent Researcher states the absence of an institution."},
   {"id": "trustworthy-roadmap-10908-section-heading", "action": "drop",
    "match": {"raw_contains": "Trust, verification, and reproducibility", "paper": "10908_"},
-   "reason": "ORNL/TM-2026/4663 lists its contributors without affiliations; this is the section heading 'Trust, Verification, and Reproducibility', matched to Newark Trust for Education."}
+   "reason": "ORNL/TM-2026/4663 lists its contributors without affiliations; this is the section heading 'Trust, Verification, and Reproducibility', matched to Newark Trust for Education."},
+  {"id": "reviewed-ai-researcher-at-the-university-875", "action": "drop",
+   "match": {"institution": "AI researcher at the University", "paper": [
+    "875_What_are_the_best_AI_tools_for_research_Natures_guide"
+   ]},
+   "reason": "The extracted text is a sentence, role, address, caption, citation or a byline fragment."},
+  {"id": "reviewed-alberto-magi-university-3140", "action": "drop",
+   "match": {"institution": "Alberto Magi University", "paper": [
+    "3140_Intermediate_Layers_Encode_Optimal_Biological_Representation"
+   ]},
+   "reason": "The extracted text is a sentence, role, address, caption, citation or a byline fragment."},
+  {"id": "reviewed-amazon-14048", "action": "drop",
+   "match": {"institution": "Amazon", "paper": [
+    "14048_Massive_Foundation_Model_for_Biomolecular_Sciences_Now_Avail",
+    "9377_CareTransition-Audit_A_Benchmark_to_Audit_Discharge_Summarie"
+   ]},
+   "reason": "The source describes a tool, product, dataset or citation."},
+  {"id": "reviewed-amber-e-osterholt-and-bethany-c-bray-university-2427", "action": "drop",
+   "match": {"institution": "Amber E. Osterholt and Bethany C. Bray University", "paper": [
+    "2427_214_From_Mentions_to_Meaning_Understanding_CTSA_research_cit"
+   ]},
+   "reason": "The extracted text is a sentence, role, address, caption, citation or a byline fragment."},
+  {"id": "reviewed-andrew-david-bagdanov-university-3140", "action": "drop",
+   "match": {"institution": "Andrew David Bagdanov University", "paper": [
+    "3140_Intermediate_Layers_Encode_Optimal_Biological_Representation"
+   ]},
+   "reason": "The extracted text is a sentence, role, address, caption, citation or a byline fragment."},
+  {"id": "reviewed-anthropic-11585", "action": "drop",
+   "match": {"institution": "Anthropic", "paper": [
+    "11585_AI-guided_high-throughput_discovery_of_iridium-_and_rutheniu",
+    "11807_La_Agente_Optima_Towards_Agentic_Self-Driving_Laboratories",
+    "12836_MemArena_An_Ego-Centric_Benchmark_for_On-Device_Agentic_Pers",
+    "12975_On_the_Sparsity_of_Direct_Preference_Optimization_Weight_Dis",
+    "13948_Where_Did_My_Context_Go_Teaching_Tool-Routing_Topologies_for",
+    "472_Large_language_models_design_sequence-defined_macromolecules",
+    "911_Resummation_of_the_C-Parameter_Sudakov_Shoulder_Using_Effect"
+   ]},
+   "reason": "The source describes a tool, product, dataset or citation."},
+  {"id": "reviewed-apple-1536", "action": "drop",
+   "match": {"institution": "Apple", "paper": [
+    "1536_RoboBrain_A_Unified_Brain_Model_for_Robotic_Manipulation_fro",
+    "1802_An_Empirical_Evaluation_of_Four_Off-the-Shelf_Proprietary_Vi",
+    "1983_HOMIE_Humanoid_Loco-Manipulation_with_Isomorphic_Exoskeleton",
+    "2022_In-N-On_Scaling_Egocentric_Manipulation_with_in-the-wild_and",
+    "2070_Learning_to_Look_Around_Enhancing_Teleoperation_and_Learning",
+    "2124_Open-TeleVision_Teleoperation_with_Immersive_Active_Visual_F",
+    "9056_Potentially_long-lasting_effects_of_the_pandemic_on_scientis"
+   ]},
+   "reason": "The source describes a tool, product, dataset or citation."},
+  {"id": "reviewed-artificial-intelligence-on-behalf-of-the-british-institute-892", "action": "drop",
+   "match": {"institution": "Artificial Intelligence on behalf of the British Institute", "paper": [
+    "892_A_year_in_review_open_access_at_OUP"
+   ]},
+   "reason": "The extracted text is a sentence, role, address, caption, citation or a byline fragment."},
+  {"id": "reviewed-b-in-improper-payments-in-specific-categories-alone-cms-center-9823", "action": "drop",
+   "match": {"institution": "B in improper payments in specific categories alone (CMS Center", "paper": [
+    "9823_INFER_A_Multi-Agent_Framework_for_Detecting_Fraud_Waste_and"
+   ]},
+   "reason": "The extracted text is a sentence, role, address, caption, citation or a byline fragment."},
+  {"id": "reviewed-cdt-in-ras-at-heriot-watt-university-and-the-university-1293", "action": "drop",
+   "match": {"institution": "CDT in RAS at Heriot- Watt University and The University", "paper": [
+    "1293_A_Distributional_Treatment_of_Real2Sim2Real_for_Object-Centr"
+   ]},
+   "reason": "The extracted text is a sentence, role, address, caption, citation or a byline fragment."},
+  {"id": "reviewed-cameroon-and-tib-leibniz-information-centre-13980", "action": "drop",
+   "match": {"institution": "Cameroon and TIB Leibniz Information Centre", "paper": [
+    "13980_Scholarly_Communication_Should_Employ_World_Models_to_Make_I"
+   ]},
+   "reason": "The extracted text is a sentence, role, address, caption, citation or a byline fragment."},
+  {"id": "reviewed-china-xd-group-10123", "action": "drop",
+   "match": {"institution": "China XD Group", "paper": [
+    "10123_On_the_Spectral_Unreachability_of_Brain_Graph_Learning",
+    "10851_talk_social_sciences_to_me_enhancing_the_dissemination",
+    "11562_Mapping_the_Emerging_Social_Science_of_Large_Language_Models",
+    "12387_Epigenomics-Guided_Flow_Matching_for_3D_Genome_Super-Resolut",
+    "12559_Guaranteed_Jailbreaking_Defense_via_Disrupt-and-Rectify_Smoo",
+    "13224_ROSE_Risk-Aware_Orthogonal_Subspace_Navigation_for_Lifelong",
+    "13569_TriPrompt_Progressive_Local_Prompting_for_Few-shot_Out-of-Di",
+    "13694_Where_to_Connect_Boosting_MLLMs_via_Dynamic_Gated_Pathways_a",
+    "3081_DualGPT-AB_a_dual-stage_generative_optimization_framework_fo",
+    "3164_MEIsensor_a_deep-learning_method_for_mobile_element_insertio",
+    "322_Evaluation_of_openai_o1_Opportunities_and_challenges_of_agi",
+    "9335_Biologically_plausible_heavy-tailed_connectivity_enhances_ge",
+    "9351_Brain_Networks_Should_Be_Learned_Not_Constructed",
+    "9667_FluxNet_Learning_Capacity-Constrained_Local_Transport_Operat",
+    "9949_Listening_Through_the_Noise_Cauchy-Driven_Diffusion_Bridges"
+   ]},
+   "reason": "The city Xi’an in a university address triggered an unrelated company match."},
+  {"id": "reviewed-code-mit-license-12640", "action": "drop",
+   "match": {"institution": "Code (MIT license)", "paper": [
+    "12640_Information-plane_dynamics_during_learning_across_artificial"
+   ]},
+   "reason": "The extracted text is a sentence, role, address, caption, citation or a byline fragment."},
+  {"id": "reviewed-computer-science-division-university-10737", "action": "drop",
+   "match": {"institution": "Computer Science Division University", "paper": [
+    "10737_latent_dirichlet_allocation",
+    "13451_Tatemae_Detecting_Alignment_Faking_via_Tool_Selection_in_LLM"
+   ]},
+   "reason": "The extracted text is a sentence, role, address, caption, citation or a byline fragment."},
+  {"id": "reviewed-dei-holdings-078", "action": "drop",
+   "match": {"institution": "DEI Holdings", "paper": [
+    "078_Ai_hospital_Benchmarking_large_language_models_in_a_multi-ag",
+    "10617_Towards_Self-Evolving_Agentic_Literature_Retrieval",
+    "11706_An_expert-level_generalist_AI_for_abdominal_CT_diagnosis",
+    "194_Chain_of_ideas_Revolutionizing_research_via_novel_idea_devel",
+    "573_Neural_related_work_summarization_with_a_joint_context-drive",
+    "590_Openhands_An_open_platform_for_ai_software_developers_as_gen",
+    "718_Scientific_discovery_in_the_age_of_artificial_intelligence",
+    "9542_Does_Verbal_Self-Reflection_Transfer_to_Long-Horizon_Scienti"
+   ]},
+   "reason": "The byline names Alibaba Group Holding Limited or Microsoft International Holdings, not DEI Holdings."},
+  {"id": "reviewed-data-analyst-10799", "action": "drop",
+   "match": {"institution": "Data Analyst", "paper": [
+    "10799_ai-driven_data_analysis_pipelines_for_enterprise_data"
+   ]},
+   "reason": "The extracted text is a sentence, role, address, caption, citation or a byline fragment."},
+  {"id": "reviewed-director-for-dublin-core-academy-10784", "action": "drop",
+   "match": {"institution": "Director for Dublin Core Academy", "paper": [
+    "10784_knowledge_organization_in_ai-era_biological_sciences_a"
+   ]},
+   "reason": "The extracted text is a sentence, role, address, caption, citation or a byline fragment."},
+  {"id": "reviewed-enterprise-solution-architect-10799", "action": "drop",
+   "match": {"institution": "Enterprise Solution Architect", "paper": [
+    "10799_ai-driven_data_analysis_pipelines_for_enterprise_data"
+   ]},
+   "reason": "The extracted text is a sentence, role, address, caption, citation or a byline fragment."},
+  {"id": "reviewed-equal-contributions-1942", "action": "drop",
+   "match": {"institution": "Equal Contributions", "paper": [
+    "1942_GaussGym_An_open-source_real-to-sim_framework_for_learning_l"
+   ]},
+   "reason": "The extracted text is a sentence, role, address, caption, citation or a byline fragment."},
+  {"id": "reviewed-evaluating-ai-grading-on-handwritten-college-9602", "action": "drop",
+   "match": {"institution": "Evaluating AI Grading on Handwritten College", "paper": [
+    "9602_Evaluating_AI_Grading_on_Real-World_Handwritten_College_Math"
+   ]},
+   "reason": "The extracted text is a sentence, role, address, caption, citation or a byline fragment."},
+  {"id": "reviewed-google-074", "action": "drop",
+   "match": {"institution": "Google", "paper": [
+    "074_AI_for_research_the_ultimate_guide_to_choosing_the_right_too",
+    "10373_Scaling_ECG-Language_Models_A_Comparative_Study_of_PEFT-Base",
+    "11033_Web_of_Science_Coverage_Details_-_Resources_for_Librarians_a",
+    "1438_InternVLA-M1_A_Spatially_Guided_Vision-Language-Action_Frame",
+    "1493_Neural_Scaling_Laws_in_Robotics",
+    "1576_SpatialVLA_Exploring_Spatial_Representations_for_Visual-Lang",
+    "1802_An_Empirical_Evaluation_of_Four_Off-the-Shelf_Proprietary_Vi",
+    "2250_Can_Google_Scholar_survive_the_AI_revolution",
+    "2817_Refuse-derived_fuel_gasification_for_energy_production_a_sci",
+    "450_Knowledge_navigator_Llm-guided_browsing_framework_for_explor"
+   ]},
+   "reason": "The source describes a tool, product, dataset or citation."},
+  {"id": "reviewed-grande-valley-w-university-10755", "action": "drop",
+   "match": {"institution": "Grande Valley. W University", "paper": [
+    "10755_from_data_scarcity_to_data_abundance_crafting_syntheti"
+   ]},
+   "reason": "The extracted text is a sentence, role, address, caption, citation or a byline fragment."},
+  {"id": "reviewed-group-at-the-university-1806", "action": "drop",
+   "match": {"institution": "Group at the University", "paper": [
+    "1806_ARMADA_Augmented_Reality_for_Robot_Manipulation_and_Robot-Fr"
+   ]},
+   "reason": "The extracted text is a sentence, role, address, caption, citation or a byline fragment."},
+  {"id": "reviewed-h-195-195-mit-18-m-0-28-5-24-p-72-144-unitree-g1-19-m-0-3-6-35-1818", "action": "drop",
+   "match": {"institution": "H 195 195 +++ ✗ MIT [18] M ∼0.28 5 24 - P 72 144 + ✗ Unitree G1 [19] M ∼0.3 6 35", "paper": [
+    "1818_Berkeley_Humanoid_A_Research_Platform_for_Learning-based_Con"
+   ]},
+   "reason": "The extracted text is a sentence, role, address, caption, citation or a byline fragment."},
+  {"id": "reviewed-high-schooland-collegelevel-questions-scibench-chemistry-college-214", "action": "drop",
+   "match": {"institution": "High schooland collegelevel questions SciBench-Chemistry College", "paper": [
+    "214_ChemToolAgent_The_Impact_of_Tools_on_Language_Agents_for_Che"
+   ]},
+   "reason": "The extracted text is a sentence, role, address, caption, citation or a byline fragment."},
+  {"id": "reviewed-hugging-face-10007", "action": "drop",
+   "match": {"institution": "Hugging Face", "paper": [
+    "10007_MedCase-Structured_A_Text-to-FHIR_Dataset_for_Benchmarking_D",
+    "10113_Not_All_Proofs_Are_Equal_Evaluating_LLM_Proof_Quality_Beyond",
+    "11627_Tracing_the_Scientific_Discovery_Capacity_of_LLMs_to_Their_T",
+    "11987_Are_Agents_Ready_to_Teach_A_Multi-Stage_Benchmark_for_Real-W",
+    "11999_ASPI_Seeking_Ambiguity_Clarification_Amplifies_Prompt_Inject",
+    "12214_Composition-RL_Compose_Your_Verifiable_Prompts_for_Reinforce",
+    "12441_Federate_the_Router_Learning_Language_Model_Routers_with_Spa",
+    "12918_MultiSTEVE-1s_A_Model_Zoo_and_Interpretability_Suite_for_Ins",
+    "13220_RoadmapBench_Evaluating_Long-Horizon_Agentic_Software_Develo",
+    "13534_Towards_Real-world_Human_Behavior_Simulation_Benchmarking_La",
+    "741_Seed-coder_Let_the_code_model_curate_data_for_itself"
+   ]},
+   "reason": "The source describes a tool, product, dataset or citation."},
+  {"id": "reviewed-idea-059", "action": "drop",
+   "match": {"institution": "IDEA", "paper": [
+    "059_Agent_Laboratory_Using_LLM_Agents_as_Research_Assistants",
+    "081_Ai_scientists_fail_without_strong_implementation_capability",
+    "090_AIRS-Bench_a_Suite_of_Tasks_for_Frontier_AI_Research_Science",
+    "1002_Public_use_and_public_funding_of_science",
+    "1064_Data-driven_predictions_in_the_science_of_science",
+    "10766_generative_artificial_intelligence_models_outperform_s",
+    "10871_revisiting_delayed_recognition_in_science_a_large-scal",
+    "1114_GoAI_Enhancing_AI_Students_Learning_Paths_and_Idea_Generatio",
+    "1121_Superstar_Extinctionsupsup",
+    "11484_Metascience_should_be_a_source_of_evidence_not_a_means_of_co",
+    "11552_ProjectionBench_Evaluating_Scientific_Hypothesis_Generation",
+    "11553_Human-AI_Collaboration_in_Science_at_Scale_A_Global_Large-sc",
+    "11601_ExpEvolve_Structuring_and_Reusing_Experience_for_Open-Ended",
+    "11758_Beyond_AI_as_Assistants_Toward_Autonomous_Discovery_in_Cosmo",
+    "11850_The_Agentic_Scientist_Orchestrating_Coding_Agents_for_Automa",
+    "14038_How_scientists_use_Claude",
+    "2146_TEDi_Temporally-Entangled_Diffusion_for_Long-Term_Motion_Syn",
+    "216_Chimera_A_knowledge_base_of_idea_recombination_in_scientific",
+    "2454_A_century_lookback_of_the_physics_of_drops_A_bibliometric_an",
+    "3015_AI_predictions_and_the_expansion_of_scientific_frontiers_Evi",
+    "436_InternAgent_When_Agent_Becomes_the_Scientist_--_Building_Clo",
+    "484_Learning_to_generate_research_idea_with_dynamic_control",
+    "494_Liveideabench_Evaluating_llms_scientific_creativity_and_idea",
+    "795_The_AI_Scientist_Towards_Fully_Automated_Open-Ended_Scientif",
+    "833_Towards_reasoning_era_A_survey_of_long_chain-of-thought_for",
+    "885_Withdrarxiv_A_large-scale_dataset_for_retraction_study",
+    "9012_A_century_of_physics",
+    "9082_Toward_a_domain-grounded_AI_collaborator_with_SciSciGPT",
+    "936_Atypical_Combinations_and_Scientific_Impact",
+    "962_Forecasting_high-impact_research_topics_via_machine_learning"
+   ]},
+   "reason": "The word idea in the text or an unconfirmed lookup was treated as an affiliation."},
+  {"id": "reviewed-individual-researcher-041", "action": "drop",
+   "match": {"institution": "Individual Researcher", "paper": [
+    "041_Aaar-10_Assessing_ais_potential_to_assist_research",
+    "10279_QED_An_Open-Source_Multi-Agent_System_for_Generating_Mathema",
+    "10585_ThunderAgent_A_Fast_Simple_and_Program-Aware_Agentic_Inferen",
+    "185_Can_large_language_models_understand_you_better_an_mbti_pers",
+    "265_DeepSeek-R1_incentivizes_reasoning_in_LLMs_through_reinforce"
+   ]},
+   "reason": "The text describes a researcher without an institutional affiliation."},
+  {"id": "reviewed-intelligence-at-the-institute-14057", "action": "drop",
+   "match": {"institution": "Intelligence at the Institute", "paper": [
+    "14057_Sharing_AI_progress_in_mathematics"
+   ]},
+   "reason": "The extracted text is a sentence, role, address, caption, citation or a byline fragment."},
+  {"id": "reviewed-ji-zhang-university-3246", "action": "drop",
+   "match": {"institution": "Ji Zhang University", "paper": [
+    "3246_Stochastic_Dimension-Free_Zeroth-Order_Estimator_for_High-Di"
+   ]},
+   "reason": "The extracted text is a sentence, role, address, caption, citation or a byline fragment."},
+  {"id": "reviewed-john-ellis-king-s-college-9070", "action": "drop",
+   "match": {"institution": "John Ellis King’s College", "paper": [
+    "9070_Science_looks_worse_because_its_getting_better"
+   ]},
+   "reason": "The extracted text is a sentence, role, address, caption, citation or a byline fragment."},
+  {"id": "reviewed-k-frames-of-these-edited-clips-center-2093", "action": "drop",
+   "match": {"institution": "K frames of these edited clips. Center", "paper": [
+    "2093_Masquerade_Learning_from_In-the-wild_Human_Videos_using_Data"
+   ]},
+   "reason": "The extracted text is a sentence, role, address, caption, citation or a byline fragment."},
+  {"id": "reviewed-k-guru-institute-12549", "action": "drop",
+   "match": {"institution": "K.Guru Institute", "paper": [
+    "12549_GReFEM_Multimodal_LLMs_as_Zero-Shot_Semantic_Assistants_for"
+   ]},
+   "reason": "The extracted text is a sentence, role, address, caption, citation or a byline fragment."},
+  {"id": "reviewed-mit-updated-dec-23-11024", "action": "drop",
+   "match": {"institution": "MIT Updated Dec 23", "paper": [
+    "11024_The_Black_Spatula_Project"
+   ]},
+   "reason": "The extracted text is a sentence, role, address, caption, citation or a byline fragment."},
+  {"id": "reviewed-madison-mintz-and-brooks-c-wingo-university-2427", "action": "drop",
+   "match": {"institution": "Madison Mintz and Brooks C. Wingo University", "paper": [
+    "2427_214_From_Mentions_to_Meaning_Understanding_CTSA_research_cit"
+   ]},
+   "reason": "The extracted text is a sentence, role, address, caption, citation or a byline fragment."},
+  {"id": "reviewed-meta-10008", "action": "drop",
+   "match": {"institution": "Meta", "paper": [
+    "10008_MedCoG_Maximizing_LLM_Inference_Density_in_Medical_Reasoning",
+    "1009_Relative_Citation_Ratio_A_New_Metric_That_Uses_Citation_Rate",
+    "10307_ReCoG_Relational_and_Compact_Context_Graph_Learning_for_Few-",
+    "10393_SciPredict_Can_LLMs_Predict_the_Outcomes_of_Scientific_Exper",
+    "1089_Prompting_llms_to_compose_meta-review_drafts_from_peer-revie",
+    "11535_Potential_benefits_and_limitations_of_machine_learning_in_th",
+    "11625_From_FAIR_to_AI-FAIR_Metadata-First_Infrastructure_for_AI-En",
+    "11669_OptiMat_Alloys_a_FAIR-aligned_living_database_of_multi-princ",
+    "11763_Can_AI_Agents_Make_Open-Ended_Scientific_Discovery_Evidence",
+    "11850_The_Agentic_Scientist_Orchestrating_Coding_Agents_for_Automa",
+    "1217_Tracing_the_Evolution_of_Sleep-Related_Behavioural_Outcomes",
+    "12888_MMA-SafetyBench_A_Benchmark_for_Multimodal_Agent_Safety_Eval",
+    "12964_OmniSelect_Dynamic_Modality-Aware_Token_Compression_for_Effi",
+    "13311_Shepherd_Enabling_Programmable_Meta-Agents_via_Reversible_Ag",
+    "13463_Test-Time_Adaptation_via_Self-Reinforced_Optimal_Transport_f",
+    "13948_Where_Did_My_Context_Go_Teaching_Tool-Routing_Topologies_for",
+    "173_Bridging_social_psychology_and_llm_reasoning_Conflict-aware",
+    "2396_A_Rapid_Deployment_Pipeline_for_Autonomous_Humanoid_Grasping",
+    "2580_Cognitive_frailty_research_20012024_a_scientometric_analysis",
+    "2582_Compliance_of_systematic_reviews_and_meta-analyses_in_ophtha",
+    "2817_Refuse-derived_fuel_gasification_for_energy_production_a_sci",
+    "2859_Scientific_coherence_in_climate_change_research_a_meta-resea",
+    "3128_High-quality_high-information_datasets_for_universal_atomist",
+    "3166_Meta-LegNet_A_Transferable_and_Interpretable_Framework_for_S",
+    "534_Meta-review_generation_with_checklist-guided_iterative_intro",
+    "753_Shared_imagination_Llms_hallucinate_alike",
+    "9125_omnicontact_chaining_meta-skills_via_contact_flow_for_g",
+    "9287_Axiom-Audited_Trustworthy_Formalization_of_Game-Theoretic_Co",
+    "937_Authorship_titles_and_open_access_as_drivers_of_citation_per",
+    "9405_Claudini_Autoresearch_Discovers_State-of-the-Art_Adversarial",
+    "9649_Fine-grained_Analysis_of_Brain-LLM_Alignment_through_Input_A",
+    "9864_Know_Your_Limits__On_the_Faithfulness_of_LLMs_as_Solvers_and",
+    "987_Meta-assessment_of_Bias_in_Science"
+   ]},
+   "reason": "These matches come from meta-analysis, metadata, other names, figures, model names or citations."},
+  {"id": "reviewed-microsoft-2681", "action": "drop",
+   "match": {"institution": "Microsoft", "paper": [
+    "2681_Global_research_trends_in_stroke_and_gut_microbiota_a_multi-",
+    "9013_A_dataset_of_publication_records_for_Nobel_laureates",
+    "9077_The_evolution_of_citation_graphs_in_artificial_intelligence",
+    "9540_Does_My_Embedding_Reflect_That_A__B_Evaluating_Mathematical"
+   ]},
+   "reason": "The source describes a tool, product, dataset or citation."},
+  {"id": "reviewed-neigh-rank-n-neigh-cell-ranking-distance-from-center-10489", "action": "drop",
+   "match": {"institution": "Neigh. Rank N Neigh. Cell Ranking Distance from Center", "paper": [
+    "10489_ST-JEPA_Joint-Embedding_Predictive_Architecture_for_Spatial"
+   ]},
+   "reason": "The extracted text is a sentence, role, address, caption, citation or a byline fragment."},
+  {"id": "reviewed-novel-006", "action": "drop",
+   "match": {"institution": "Novel", "paper": [
+    "006_A_deep_subgrouping_framework_for_precision_drug_repurposing",
+    "007_A_fine-tuned_large_language_model_based_molecular_dynamics_a",
+    "081_Ai_scientists_fail_without_strong_implementation_capability",
+    "085_Ai-newton_A_concept-driven_physical_law_discovery_system_wit",
+    "099_An_autonomous_laboratory_for_the_accelerated_synthesis_of_in",
+    "10067_Multi-marginal_temporal_Schrödinger_Bridge_Matching_from_unp",
+    "1012_Rethink_Funding_by_Putting_the_Lottery_First",
+    "1028_Tenure_and_research_trajectories",
+    "1032_The_Diversity-Innovation_Paradox_in_Science",
+    "10343_Revisiting_Vanilla_Bayesian_Optimization_in_High-Dimensional",
+    "10685_VT-Bench_A_Unified_Benchmark_for_Visual-Tabular_Multi-Modal",
+    "1070_Challenges_in_High-Throughput_Inorganic_Materials_Prediction",
+    "10749_System_of_Agentic_AI_for_the_Discovery_of_Metal-Organic_Fram",
+    "10813_an_open_dataset_of_eurekalert_press_releases_for_scien",
+    "10837_renewal_of_nih_grants_linked_to_more_innovative_result",
+    "10838_graph_data_science_for_bibliographic_data_a_case_of_mi",
+    "10893_incentives_and_creativity_evidence_from_the_academic_l",
+    "10911_accelerating_scientific_research_with_gemini_in_the_re",
+    "10947_Dataset_repurposing_and_disruptive_AI_research",
+    "11013_Science_and_the_new_age_of_AI",
+    "11016_ScientistTwo_Pioneering_the_Human_Knowledge_Frontier_with_Au",
+    "1112_CS-KG_20_A_Large-scale_Knowledge_Graph_of_Computer_Science",
+    "11190_Early_career_setback_and_future_achievement_in_professional",
+    "1127_MMSD20_Towards_a_Reliable_Multi-modal_Sarcasm_Detection_Syst",
+    "1129_SARS-CoV-2_simulations_go_exascale_to_predict_dramatic_spike",
+    "11596_At_the_Limits_of_Computability_Steps_Towards_Autonomous_AI_D",
+    "115_Augmenting_large_language_models_with_chemistry_tools",
+    "11639_Discovering_formally_verified_quantum_programs_with_AI",
+    "11669_OptiMat_Alloys_a_FAIR-aligned_living_database_of_multi-princ",
+    "11672_Reimagining_research_papers_as_interactive_and_reliable_AI_a",
+    "11678_Social_context_information_and_acoustic_convergence_in_eleph",
+    "11733_Generating_protein_hydrogels_with_customizable_stress_relaxa",
+    "11757_Benchmarking_AI_Agents_for_Addressing_Scientific_Challenges",
+    "11820_Multi-marginal_temporal_Schrödinger_Bridge_Matching_from_unp",
+    "11967_ALTER_An_Allens_Algebra-Based_Evaluation_Framework_for_Tempo",
+    "120_AutoGen_Enabling_Next-Gen_LLM_Applications_via_Multi-Agent_C",
+    "12337_DTGS_Physics-Embedded_Dynamic_Thermal_3D_Reconstruction_with",
+    "12759_LLM_Is_a_Good_Conditioner_End-to-End_Sign_Language_Video_Gen",
+    "1288_3D_Diffusion_Policy_Generalizable_Visuomotor_Policy_Learning",
+    "1290_3D_Gaussian_Splatting_for_Real-Time_Radiance_Field_Rendering",
+    "13006_P3-VLM_A_Point-based_Alternative_for_Grounded_3D_Vision-Lang",
+    "1302_Adapt3R_Adaptive_3D_Scene_Representation_for_Domain_Transfer",
+    "1312_ARNOLD_A_Benchmark_for_Language-Grounded_Task_Learning_With",
+    "1324_Bridging_Language_and_Action_A_Survey_of_Language-Conditione",
+    "132_Automating_psychological_hypothesis_generation_with_AI_when",
+    "13546_TrackTok_Semantically_Persistent_Tokens_for_Latent_Video_Gen",
+    "13998_Towards_Expert-Level_Medical_Question_Answering_with_Large_L",
+    "1399_From_Seeing_to_Doing_Bridging_Reasoning_and_Decision_for_Rob",
+    "1403_Gemini_Robotics_15_Pushing_the_Frontier_of_Generalist_Robots",
+    "14041_Introducing_Claude_Fable_52_and_Claude_Mythos_52",
+    "1404_Gemini_Robotics_Bringing_AI_into_the_Physical_World",
+    "1415_Grounding_DINO_Marrying_DINO_with_Grounded_Pre-Training_for",
+    "1438_InternVLA-M1_A_Spatially_Guided_Vision-Language-Action_Frame",
+    "1546_Robot_Utility_Models_General_Policies_for_Zero-Shot_Deployme",
+    "1615_Physics-Based_Motion_Imitation_with_Adversarial_Differential",
+    "1633_X-VLA_Soft-Prompted_Transformer_as_Scalable_Cross-Embodiment",
+    "1653_RobotDancing_Residual-Action_Reinforcement_Learning_Enables",
+    "1696_Success_in_Humanoid_Reinforcement_Learning_under_Partial_Obs",
+    "1761_Zero-Shot_Whole-Body_Humanoid_Control_via_Behavioral_Foundat",
+    "1820_BeyondMimic_From_Motion_Tracking_to_Versatile_Humanoid_Contr",
+    "1917_Example-based_Motion_Synthesis_via_Generative_Motion_Matchin",
+    "2055_Learning_Humanoid_End-Effector_Control_for_Open-Vocabulary_V",
+    "2066_Learning_to_Ball_Composing_Policies_for_Long-Horizon_Basketb",
+    "208_ChatMOF_an_artificial_intelligence_system_for_predicting_and",
+    "2099_MimicDroid_In-Context_Learning_for_Humanoid_Robot_Manipulati",
+    "2454_A_century_lookback_of_the_physics_of_drops_A_bibliometric_an",
+    "261_Deepresearch_bench_A_comprehensive_benchmark_for_deep_resear",
+    "2817_Refuse-derived_fuel_gasification_for_energy_production_a_sci",
+    "3001_Accelerating_scientific_discovery_with_Co-Scientist",
+    "3015_AI_predictions_and_the_expansion_of_scientific_frontiers_Evi",
+    "3074_Deep-learning-based_de_novo_discovery_and_design_of_therapeu",
+    "3093_Expanding_Universal_Machine_Learning_Interatomic_Potentials",
+    "3236_SamplingDesign_RNA_design_via_continuous_optimization_with_c",
+    "3252_Symmetry-Driven_Generation_of_Crystal_Structures_from_Compos",
+    "3259_Thermodynamic_Descriptors_from_Molecular_Dynamics_as_Machine",
+    "3394_Spacer_Towards_Engineered_Scientific_Inspiration",
+    "340_Fine-tuning_large_language_models_for_domain_adaptation_expl",
+    "371_GeneAgent_self-verification_language_agent_for_gene-set_anal",
+    "434_Interesting_Scientific_Idea_Generation_using_Knowledge_Graph",
+    "463_Large_language_model_agent_for_hyper-parameter_optimization",
+    "502_Llm-feynman_Leveraging_large_language_models_for_universal_s",
+    "511_LLMs_Outperform_Outsourced_Human_Coders_on_Complex_Textual_A",
+    "546_Mlgym_A_new_framework_and_benchmark_for_advancing_ai_researc",
+    "695_Scaling_Deep_Learning_for_Materials_Discovery",
+    "705_SciAgents_Automating_Scientific_Discovery_Through_Bioinspire",
+    "720_Scientific_Large_Language_Models_A_Survey_on_Biological__Che",
+    "754_ShinkaEvolve_Towards_Open-Ended_And_Sample-Efficient_Program",
+    "794_The_AI_Scientist-v2_Workshop-Level_Automated_Scientific_Disc",
+    "795_The_AI_Scientist_Towards_Fully_Automated_Open-Ended_Scientif",
+    "805_The_Virtual_Lab_of_AI_agents_designs_new_SARS-CoV-2_nanobodi",
+    "825_Towards_an_AI_co-scientist",
+    "826_Towards_Autonomous_Mathematics_Research",
+    "9013_A_dataset_of_publication_records_for_Nobel_laureates",
+    "9064_Quantifying_Policy_Responses_to_a_Global_Emergency_Insights",
+    "9072_Scientific_hypothesis_generation_by_large_language_models_la",
+    "9129_bfmtrack_latent_sequence_optimization_for_physics-based",
+    "9198_Advancing_and_Evaluating_AI_Agent_for_Frontier_Physics_Resea",
+    "965_Gender-diverse_teams_produce_more_novel_and_higher-impact_sc",
+    "9971_LoPhyDA_Low-Rank_Tensor_and_Physics_Gradient_Guided_Diffusio"
+   ]},
+   "reason": "The source is prose about novelty, a caption or a fragment of a longer laboratory name. The OpenAlex assignment on 1127 also truncates the laboratory name."},
+  {"id": "reviewed-nvidia-10383", "action": "drop",
+   "match": {"institution": "Nvidia", "paper": [
+    "10383_scDataset_Scalable_Data_Loading_for_Deep_Learning_on_Large-S",
+    "10712_When_Top-k_Truncation_Is_Not_the_Bottleneck_An_Equivalence-T",
+    "1796_AGILOped_Agile_Open-Source_Humanoid_Robot_for_Research",
+    "1802_An_Empirical_Evaluation_of_Four_Off-the-Shelf_Proprietary_Vi",
+    "2005_Humanoid_World_Models_Open_World_Foundation_Models_for_Human",
+    "2399_GenerativeMPC_VLM-RAG-guided_Whole-Body_MPC_with_Virtual_Imp",
+    "9170_Accelerating_Hyperparameter_Tuning_for_YOLO-Based_Endangered",
+    "9377_CareTransition-Audit_A_Benchmark_to_Audit_Discharge_Summarie",
+    "9895_Learning_3D-Gaussian_Simulators_from_RGB_Videos"
+   ]},
+   "reason": "The source describes a tool, product, dataset or citation."},
+  {"id": "reviewed-openai-074", "action": "drop",
+   "match": {"institution": "OpenAI", "paper": [
+    "074_AI_for_research_the_ultimate_guide_to_choosing_the_right_too",
+    "10949_DeepMind_and_OpenAI_models_solve_maths_problems_at_level_of",
+    "10968_How_AI_slop_is_causing_a_crisis_in_computer_science",
+    "11627_Tracing_the_Scientific_Discovery_Capacity_of_LLMs_to_Their_T",
+    "11867_인공지능을_활용한_슬기로운_연구생활",
+    "2885_Structural_shifts_in_institutional_participation_and_collabo",
+    "402_Hierarchical_catalogue_generation_for_literature_review_a_be",
+    "467_Large_Language_Models",
+    "519_MARG_Multi-Agent_Review_Generation_for_Scientific_Papers",
+    "793_The_Adoption_and_Usage_of_AI_Agents_Early_Evidence_from_Perp",
+    "796_The_AI_writing_on_the_wall",
+    "9405_Claudini_Autoresearch_Discovers_State-of-the-Art_Adversarial",
+    "9993_MathlibLemma_Folklore_Lemma_Generation_and_Benchmark_for_For"
+   ]},
+   "reason": "The source describes a tool, product, dataset or citation."},
+  {"id": "reviewed-openalex-1029", "action": "drop",
+   "match": {"institution": "OpenAlex", "paper": [
+    "1029_The_altering_landscape_of_USChina_science_collaboration_from",
+    "10840_understanding_the_sustainability_of_supplydemand_in_pe",
+    "10869_can_peer_review_accolade_awards_motivate_reviewers_a_l"
+   ]},
+   "reason": "The source describes a tool, product, dataset or citation."},
+  {"id": "reviewed-product-architect-10799", "action": "drop",
+   "match": {"institution": "Product Architect", "paper": [
+    "10799_ai-driven_data_analysis_pipelines_for_enterprise_data"
+   ]},
+   "reason": "The extracted text is a sentence, role, address, caption, citation or a byline fragment."},
+  {"id": "reviewed-quantum-012", "action": "drop",
+   "match": {"institution": "Quantum", "paper": [
+    "012_A_Multi-agent_Framework_for_Physical_Laws_Discovery",
+    "084_Ai-driven_robotics_for_free-space_optics",
+    "10749_System_of_Agentic_AI_for_the_Discovery_of_Metal-Organic_Fram",
+    "1076_Predicting_research_trends_with_semantic_and_neural_networks",
+    "10922_Agents_for_self-driving_laboratories_applied_to_quantum_comp",
+    "10963_Flow-driven_data_intensification_to_accelerate_autonomous_in",
+    "1119_Publish_and_Perish_How_AI-Accelerated_Writing_Without_Propor",
+    "1146_BIBLIOMETRIC_ANALYSIS_ON_PARENTING_STYLES_AND_ADOLESCENTS_HA",
+    "11516_The_quantum_postulate_and_the_recent_development_of_atomic_t",
+    "11532_On_scientific_understanding_with_artificial_intelligence",
+    "11536_Computing_with_a_single_qubit_faster_than_the_computation_qu",
+    "11595_Discovering_state-of-the-art_quantum_circuits_with_large_lan",
+    "11613_Autonomous_Quantum_Measurement_with_Agentic_AI",
+    "11614_HERA_Assessing_an_Autonomous_Agent_for_Quantum_Device_Measur",
+    "11639_Discovering_formally_verified_quantum_programs_with_AI",
+    "11650_Agentic_AI_for_Discovering_Fault-Tolerant_Quantum_Circuits",
+    "11662_A_Tensor-Algebraic_No-Go_Theorem_for_High-Dimensional_Photon",
+    "11695_Reimagining_computational_quantum_research_with_AI_scientist",
+    "11815_LLMs_Interpret_Embeddings_Organize_Graphs_Emerge_Agent-Drive",
+    "11858_Towards_Verifiable_and_Self-Correcting_AI_Physicists_for_Qua",
+    "11888_A_Systematic_Evaluation_of_Co-folding_Model_Representations",
+    "12898_Monroe_A_Molecular_Foundation_Model_for_In-context_Probabili",
+    "133_Automating_quantum_computing_laboratory_experiments_with_an",
+    "13984_A_large_language_model_mined_database_of_defect_levels_in_se",
+    "13987_AI-assisted_quantitative_deciphering_of_molecular_configurat",
+    "14000_AstroMLab_4_Benchmark-Topping_Performance_in_Astronomy_QA_wi",
+    "14010_Agentic_Construction_of_Aqueous_Transition_States",
+    "14021_Building_on_our_commitment_to_American_scientific_discovery",
+    "14031_Finding_faster_quantum_algorithms_with_agents_and_formal_ver",
+    "14065_Working_with_academic_communities_to_build_scientific_unders",
+    "140_Autonomous_reinforcement_learning_agent_for_chemical_vapor_d",
+    "3030_Autonomous_Diffractometry_Enabled_by_Visual_Reinforcement_Le",
+    "3031_Autonomous_Emergence_of_Hamiltonian_in_Deep_Generative_Model",
+    "3034_Bayesian_Optimization_in_Chemical_Compound_Sub-Spaces_using",
+    "3082_Efficient_molecular_dynamics_simulation_of_2D_penta-silicene",
+    "3093_Expanding_Universal_Machine_Learning_Interatomic_Potentials",
+    "3095_Extending_the_range_of_graph_neural_networks_with_global_enc",
+    "3101_fix_pimdlangevin_An_Efficient_Implementation_of_Path_Integra",
+    "3111_Gauge-Equivariant_Graph_Neural_Networks_for_Lattice_Gauge_Th",
+    "3240_Simulating_non-Markovian_open_quantum_dynamics_by_exploiting",
+    "3247_Stochastic_Neural_Networks_for_Quantum_Devices",
+    "3253_System-bath_model_for_quantum_chemistry",
+    "3272_Universal_Neural_Propagator_Learning_Time_Evolution_in_Many-",
+    "3372_Advancing_Mathematics_Research_with_AI-Driven_Formal_Proof_S",
+    "502_Llm-feynman_Leveraging_large_language_models_for_universal_s",
+    "576_Nonlinear_stochastic_and_quantum_motion_from_Coulomb_forces",
+    "9052_Nobel_Laureates_Are_Almost_the_Same_as_Us",
+    "922_Vibe_physics_The_AI_grad_student",
+    "9913_Learning_Junta_Distributions_Quantum_Junta_States_and_QAC0_C"
+   ]},
+   "reason": "Quantum describes a research topic or occurs inside a longer lab name."},
+  {"id": "reviewed-roberto-semeraro-university-3140", "action": "drop",
+   "match": {"institution": "Roberto Semeraro University", "paper": [
+    "3140_Intermediate_Layers_Encode_Optimal_Biological_Representation"
+   ]},
+   "reason": "The extracted text is a sentence, role, address, caption, citation or a byline fragment."},
+  {"id": "reviewed-succ-centre-1038", "action": "drop",
+   "match": {"institution": "Succ. Centre", "paper": [
+    "1038_The_Oligopoly_of_Academic_Publishers_in_the_Digital_Era"
+   ]},
+   "reason": "The extracted text is a sentence, role, address, caption, citation or a byline fragment."},
+  {"id": "reviewed-technology-studies-in-leiden-and-at-the-vossius-center-1018", "action": "drop",
+   "match": {"institution": "Technology Studies in Leiden and at the Vossius Center", "paper": [
+    "1018_Science_Mapping_and_Science_Maps"
+   ]},
+   "reason": "The extracted text is a sentence, role, address, caption, citation or a byline fragment."},
+  {"id": "reviewed-together-071", "action": "drop",
+   "match": {"institution": "Together", "paper": [
+    "071_AgentRxiv_Towards_Collaborative_Autonomous_Research",
+    "074_AI_for_research_the_ultimate_guide_to_choosing_the_right_too",
+    "1000_Productivity_Prominence_and_the_Effects_of_Academic_Environm",
+    "1005_Quantifying_the_dynamics_of_failure_across_science_startups",
+    "1046_The_structure_of_scientific_collaboration_networks",
+    "1047_Theory_and_Practice_of_the_g-index",
+    "10872_pubmed_knowledge_graph_20_connecting_papers_patents_an",
+    "10913_Disintermediating_your_friends_How_online_dating_in_the_Unit",
+    "10949_DeepMind_and_OpenAI_models_solve_maths_problems_at_level_of",
+    "11030_Undiscovered_Public_Knowledge",
+    "1117_Human-Modeling_in_Sequential_Decision-Making_An_Analysis_thr",
+    "1121_Superstar_Extinctionsupsup",
+    "1129_SARS-CoV-2_simulations_go_exascale_to_predict_dramatic_spike",
+    "11519_33-million-year-old_stone_tools_from_Lomekwi_3_West_Turkana",
+    "11586_SciHorizon-eLab_An_Agentic_Protocol-to-Task_Compiler_for_Sca",
+    "11602_PLE_Physical-Engineerings_Last_Exam",
+    "11608_Semantic_Representation_for_Agentic_Self-Play_in_Automated_L",
+    "11678_Social_context_information_and_acoustic_convergence_in_eleph",
+    "11679_AI-supported_extraction_of_functional_tissue_unit_properties",
+    "11735_Predicting_genome-wide_functional_constraints_with_GPN-Star",
+    "11757_Benchmarking_AI_Agents_for_Addressing_Scientific_Challenges",
+    "11763_Can_AI_Agents_Make_Open-Ended_Scientific_Discovery_Evidence",
+    "11829_Quantifying_Dynamics_of_Failure_Across_Science_Startups_and",
+    "12153_Castle-in-the-Air_Probing_the_Foundational_Visual_Deficits_o",
+    "12574_Hear_Localize_and_Reason_Spatially_Aware_Scene_Understanding",
+    "1373_DualVLA_Building_a_Generalizable_Embodied_Agent_via_Partial",
+    "13814_Optimizing_Fusion_of_Foundation-Model_Gene_Expression_Progra",
+    "13955_Graphons_for_Machine_Learning_Theory_Estimation_and_Applicat",
+    "13958_Active_Inference_for_Autonomous_Decision-Making_A_Practical",
+    "13975_How_Much_Should_an_AI_Think_An_Interactive_Exploration_of_Ad",
+    "1403_Gemini_Robotics_15_Pushing_the_Frontier_of_Generalist_Robots",
+    "14045_Introducing_Hydrogen-10",
+    "14051_Open_call_for_guest_investigators_in_the_life_sciences",
+    "14064_Were_powering_European_scientific_discovery_with_advanced_AI",
+    "1764_ZEST_Zero-shot_Embodied_Skill_Transfer_for_Athletic_Robot_Co",
+    "2095_MeshMimic_Geometry-Aware_Humanoid_Motion_Learning_through_3D",
+    "2469_A_scoping_study_of_the_whole-cell_imaging_literature_as_a_fo",
+    "2663_From_Weight_Loss_to_Standardized_Sarcopenia_Assessment_A_Mul",
+    "3356_Learning_Symmetric_and_Low-energy_Locomotion",
+    "892_A_year_in_review_open_access_at_OUP",
+    "9059_Prizes_must_recognize_machine_contributions_to_discovery",
+    "9086_Understanding_the_onset_of_hot_streaks_across_artistic_cultu",
+    "946_Collective_Credit_Allocation_in_Science",
+    "990_Networks_of_Scientific_Papers"
+   ]},
+   "reason": "The adverb together or a service reference was parsed as the employer. Preserve the Together AI bylines."},
+  {"id": "reviewed-u-s-institute-10784", "action": "drop",
+   "match": {"institution": "U.S. Institute", "paper": [
+    "10784_knowledge_organization_in_ai-era_biological_sciences_a"
+   ]},
+   "reason": "The extracted text is a sentence, role, address, caption, citation or a byline fragment."},
+  {"id": "reviewed-university-of-chicago-press-3376", "action": "drop",
+   "match": {"institution": "University of Chicago Press", "paper": [
+    "3376_Artificial_intelligence_for_sciencebridging_data_to_wisdom"
+   ]},
+   "reason": "The publisher occurs in a book reference."},
+  {"id": "reviewed-university-of-milan-his-main-research-interests-include-quantitative-studies-o-1018", "action": "drop",
+   "match": {"institution": "University of Milan. His main research interests include quantitative studies of science", "paper": [
+    "1018_Science_Mapping_and_Science_Maps"
+   ]},
+   "reason": "The extracted text is a sentence, role, address, caption, citation or a byline fragment."},
+  {"id": "reviewed-university-of-shanghai-for-science-and-technology-songlin-zhuang-3106", "action": "drop",
+   "match": {"institution": "University of Shanghai for Science and Technology Songlin Zhuang", "paper": [
+    "3106_From_Disorder_to_Design_Physical_Mechanisms_Governing_Genera"
+   ]},
+   "reason": "The extracted text is a sentence, role, address, caption, citation or a byline fragment."},
+  {"id": "reviewed-university-of-shanghai-for-science-and-technology-tianting-zhong-3106", "action": "drop",
+   "match": {"institution": "University of Shanghai for Science and Technology Tianting Zhong", "paper": [
+    "3106_From_Disorder_to_Design_Physical_Mechanisms_Governing_Genera"
+   ]},
+   "reason": "The extracted text is a sentence, role, address, caption, citation or a byline fragment."},
+  {"id": "reviewed-university-of-shanghai-for-science-and-technology-shensheng-han-3106", "action": "drop",
+   "match": {"institution": "University of Shanghai for Science and Technology shensheng han", "paper": [
+    "3106_From_Disorder_to_Design_Physical_Mechanisms_Governing_Genera"
+   ]},
+   "reason": "The extracted text is a sentence, role, address, caption, citation or a byline fragment."},
+  {"id": "reviewed-vincenzo-yuto-civale-university-of-siena-university-3140", "action": "drop",
+   "match": {"institution": "Vincenzo Yuto Civale University of Siena University", "paper": [
+    "3140_Intermediate_Layers_Encode_Optimal_Biological_Representation"
+   ]},
+   "reason": "The extracted text is a sentence, role, address, caption, citation or a byline fragment."},
+  {"id": "reviewed-and-ameet-talwalkar-foundations-of-machine-learning-mit-press-13974", "action": "drop",
+   "match": {"institution": "and Ameet Talwalkar. Foundations of Machine Learning. MIT Press", "paper": [
+    "13974_How_Good_Can_a_Model_Get_The_Bayes_Error_as_Performance_Limi"
+   ]},
+   "reason": "The extracted text is a sentence, role, address, caption, citation or a byline fragment."},
+  {"id": "reviewed-and-ryan-williams-mit-all-three-are-experts-in-algorithm-design-and-complexity-14065", "action": "drop",
+   "match": {"institution": "and Ryan Williams (MIT). All three are experts in algorithm design and complexity theory", "paper": [
+    "14065_Working_with_academic_communities_to_build_scientific_unders"
+   ]},
+   "reason": "The extracted text is a sentence, role, address, caption, citation or a byline fragment."},
+  {"id": "reviewed-used-eth-for-14065", "action": "drop",
+   "match": {"institution": "used ETH for", "paper": [
+    "14065_Working_with_academic_communities_to_build_scientific_unders"
+   ]},
+   "reason": "The extracted text is a sentence, role, address, caption, citation or a byline fragment."},
+  {"id": "reviewed-cited-doi-10375-stanford-university", "action": "drop",
+   "match": {"institution": "Stanford University", "paper": [
+    "10375_Scaling_Laws_and_Architectural_Frontiers_in_Metagenomic_Foun"
+   ]},
+   "reason": "The stored DOI 10.1126/science.ado9336 is from the references. The byline names Basecamp Research, NVIDIA, Centre for Genomic Regulation and Microsoft Research."},
+  {"id": "reviewed-cited-doi-10375-arc-institute", "action": "drop",
+   "match": {"institution": "ARC Institute", "paper": [
+    "10375_Scaling_Laws_and_Architectural_Frontiers_in_Metagenomic_Foun"
+   ]},
+   "reason": "The stored DOI 10.1126/science.ado9336 is from the references. The byline names Basecamp Research, NVIDIA, Centre for Genomic Regulation and Microsoft Research."},
+  {"id": "reviewed-cited-doi-10375-together", "action": "drop",
+   "match": {"institution": "Together", "paper": [
+    "10375_Scaling_Laws_and_Architectural_Frontiers_in_Metagenomic_Foun"
+   ]},
+   "reason": "The stored DOI 10.1126/science.ado9336 is from the references. The byline names Basecamp Research, NVIDIA, Centre for Genomic Regulation and Microsoft Research."},
+  {"id": "reviewed-cited-doi-10375-cz-biohub", "action": "drop",
+   "match": {"institution": "CZ Biohub", "paper": [
+    "10375_Scaling_Laws_and_Architectural_Frontiers_in_Metagenomic_Foun"
+   ]},
+   "reason": "The stored DOI 10.1126/science.ado9336 is from the references. The byline names Basecamp Research, NVIDIA, Centre for Genomic Regulation and Microsoft Research."},
+  {"id": "reviewed-cited-doi-10375-togetherai", "action": "drop",
+   "match": {"institution": "TogetherAI", "paper": [
+    "10375_Scaling_Laws_and_Architectural_Frontiers_in_Metagenomic_Foun"
+   ]},
+   "reason": "The stored DOI 10.1126/science.ado9336 is from the references. The byline names Basecamp Research, NVIDIA, Centre for Genomic Regulation and Microsoft Research."}
  ]
 }

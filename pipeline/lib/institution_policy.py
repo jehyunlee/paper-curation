@@ -367,6 +367,14 @@ def identity_evidence(raw: str, keys: list[str]) -> bool | None:
         return None
     spans = None
     for key in found:
+        # A short ROR alias inside prose ("novel hypotheses") or another
+        # lab's name ("Google Quantum AI") is not a distinctive match.
+        # Longer registered names still get their own turn in this loop.
+        if key in {"novel", "idea", "quantum", "together"}:
+            if key in _spans(raw) or (key == "together" and re.search(
+                    r"\bTogether AI\b", raw)):
+                return True
+            continue
         tokens = key.split()
         if set(tokens) - GENERIC_WORDS:
             return True
@@ -530,6 +538,16 @@ def load_corrections(path: Path | None = None) -> list[dict]:
         if not rule.get("reason"):
             raise ValueError(f"{rule['id']}: reason is required")
         match = rule.get("match") or {}
+        # A malformed list or empty prefix must never turn into a global drop.
+        if isinstance(match.get("paper"), str) and not match["paper"].strip():
+            raise ValueError(f"{rule['id']}: empty paper prefix")
+        if "paper" in match and not isinstance(match["paper"], str):
+            papers = match["paper"]
+            if not (rule["action"] == "drop" and match.get("institution")
+                    and isinstance(papers, list) and papers
+                    and all(isinstance(s, str) and s.strip() for s in papers)):
+                raise ValueError(f"{rule['id']}: expected exact paper slugs "
+                                 "for an institution drop")
         if not (match.get("ror_id") or match.get("institution")
                 or match.get("raw_contains")):
             raise ValueError(f"{rule['id']}: match needs ror_id, institution "
@@ -548,7 +566,10 @@ def _matching_links(conn: sqlite3.Connection, match: dict) -> list[tuple]:
     if match.get("raw_contains"):
         clauses.append("instr(lower(pi.raw_name), ?) > 0")
         params.append(match["raw_contains"].lower())
-    if match.get("paper"):
+    if isinstance(match.get("paper"), list):
+        clauses.append("p.slug IN (" + ",".join("?" for _ in match["paper"]) + ")")
+        params.extend(match["paper"])
+    elif match.get("paper"):
         clauses.append("p.slug LIKE ?")
         params.append(match["paper"] + "%")
     return conn.execute(
@@ -608,6 +629,8 @@ def apply_link_corrections(conn: sqlite3.Connection, rules: list[dict],
             continue
         if rule["action"] == "drop":
             for paper_id, institution_id in links:
+                if isinstance(rule["match"].get("paper"), list):
+                    _drop_unused_alias(conn, paper_id, institution_id)
                 _drop_link(conn, paper_id, institution_id)
         else:
             target = _target_institution(conn, rule["to"], names, index)
@@ -619,6 +642,25 @@ def apply_link_corrections(conn: sqlite3.Connection, rules: list[dict],
         if links:
             applied[rule["id"]] = len(links)
     return applied
+
+
+def _drop_unused_alias(conn: sqlite3.Connection, paper_id: int,
+                       institution_id: int) -> None:
+    """Remove a rejected source phrase only if no other paper uses it."""
+    raw, canonical = conn.execute(
+        "SELECT pi.raw_name, i.normalized_name FROM paper_institutions pi "
+        "JOIN institutions i USING(institution_id) "
+        "WHERE pi.paper_id=? AND pi.institution_id=?",
+        (paper_id, institution_id)).fetchone()
+    alias = _norm(raw)
+    if alias == canonical:
+        return
+    others = conn.execute(
+        "SELECT raw_name FROM paper_institutions WHERE institution_id=? "
+        "AND paper_id<>?", (institution_id, paper_id))
+    if not any(_norm(name) == alias for (name,) in others):
+        conn.execute("DELETE FROM institution_aliases WHERE institution_id=? "
+                     "AND normalized_alias=?", (institution_id, alias))
 
 
 _SETTABLE = {"institution": "institution_name", "country": "country_name_en",
@@ -1182,6 +1224,11 @@ def apply(conn: sqlite3.Connection, country_of: Callable[[str], str],
         # Operator corrections have the last word on attributes.
         result["set_corrections"] = apply_set_corrections(conn, rules)
         result["merged"] += _merge_duplicates(conn, index)
+        # Final names can differ from those available on the first pass.
+        reviewed = [r for r in rules if isinstance(r["match"].get("paper"), list)]
+        counts = result["link_corrections"]
+        for key, n in apply_link_corrections(conn, reviewed, names, index).items():
+            counts[key] = counts.get(key, 0) + n
         # Source priority, once every row has its final identity: a merge
         # can move a lookup link onto a row the paper does not name.
         result["lookup_links_unconfirmed"] = _verify_lookup_links(

@@ -225,6 +225,19 @@ class PlaceRules(unittest.TestCase):
 
 
 class IdentityEvidence(unittest.TestCase):
+    def test_common_word_aliases_need_an_affiliation(self):
+        for text, alias in [("develop a novel framework", "novel"),
+                            ("This idea motivates", "idea"),
+                            ("Google Quantum AI", "quantum"),
+                            ("working together on experiments", "together")]:
+            self.assertIs(policy.identity_evidence(text, [alias]), False)
+        for text, aliases in [("Novel, Inc., USA", ["novel"]),
+                              ("Novel Engineering", ["novel", "novel engineering"]),
+                              ("Quantum, Australia", ["quantum"]),
+                              ("IDEA", ["idea"]),
+                              ("Internship at Together AI", ["together"])]:
+            self.assertIs(policy.identity_evidence(text, aliases), True)
+
     def test_generic_phrase_in_prose_is_not_evidence(self):
         self.assertIs(policy.identity_evidence(
             "3 Layer Interaction . . . 58", ["interaction"]), False)
@@ -307,6 +320,39 @@ class ApplyPass(unittest.TestCase):
         return policy.apply(conn, COUNTRY_OF, bib.is_local_language_institution,
                             texts.get, index=FakeIndex(ORGS), titles=TITLES,
                             corrections=list(corrections))
+
+    def test_reviewed_drop_is_exact_and_keeps_real_affiliations(self):
+        conn = _db()
+        conn.execute("PRAGMA foreign_keys=ON")
+        for pid in range(1, 5):
+            _paper(conn, pid)
+        conn.execute("UPDATE papers SET slug='1Xpaper' WHERE paper_id=3")
+        conn.execute("UPDATE papers SET slug='1_paper_extra' WHERE paper_id=4")
+        _inst(conn, 10, "Together")
+        _inst(conn, 11, "Other University")
+        _link(conn, 1, 10, "bring together", "pdf")
+        _link(conn, 1, 11, "Other University", "pdf")
+        _link(conn, 2, 10, "Together AI", "pdf")
+        _link(conn, 3, 10, "Together AI", "pdf")
+        _link(conn, 4, 10, "Together", "pdf")
+        conn.execute("INSERT INTO authors VALUES (1, 'A', 'a')")
+        conn.execute("INSERT INTO paper_author_institutions "
+                     "VALUES (1,1,10,NULL,1,'pdf')")
+        conn.executemany("INSERT INTO institution_aliases VALUES (?,?,?,10)",
+                         [(1, "bring together", "bring together"),
+                          (2, "Together AI", "together ai")])
+        rule = {"id": "review", "action": "drop", "match": {
+            "institution": "Together", "paper": ["1_paper", "2_paper"]}}
+        self.assertEqual(self.run_policy(conn, [rule])["link_corrections"],
+                         {"review": 2})
+        self.assertEqual(conn.execute("SELECT paper_id, institution_id FROM "
+                                      "paper_institutions ORDER BY 1").fetchall(),
+                         [(1, 11), (3, 10), (4, 10)])
+        self.assertEqual(conn.execute("SELECT * FROM paper_author_institutions")
+                         .fetchall(), [])
+        self.assertEqual(conn.execute("SELECT raw_name FROM institution_aliases")
+                         .fetchall(), [("Together AI",)])
+        self.assertEqual(self.run_policy(conn, [rule])["link_corrections"], {})
 
     def test_unlinked_institution_with_an_alias_is_removed(self):
         # The build runs with foreign keys on, and institution_aliases does
@@ -539,6 +585,37 @@ class ApplyPass(unittest.TestCase):
 
 
 class CorrectionsFile(unittest.TestCase):
+    def test_novel_drops_are_scoped_to_reviewed_papers(self):
+        conn = _db()
+        _inst(conn, 10, "Novel")
+        _inst(conn, 11, "Google")
+        for pid in (3001, 11016, 11017):
+            _paper(conn, pid)
+            _link(conn, pid, 10, "novel research" if pid != 11017 else "Novel")
+            _link(conn, pid, 11, "Google")
+        rules = policy.load_corrections()
+        reviewed = [r for r in rules if r["match"].get("institution") == "Novel"]
+        for slug in reviewed[0]["match"]["paper"]:
+            if slug.startswith(("3001_", "11016_")):
+                conn.execute("UPDATE papers SET slug=? WHERE paper_id=?",
+                             (slug, int(slug.split("_")[0])))
+        policy.apply_link_corrections(conn, reviewed, None, None)
+        self.assertEqual(conn.execute("SELECT paper_id, institution_id FROM "
+                                      "paper_institutions ORDER BY 1,2").fetchall(),
+                         [(3001, 11), (11016, 11), (11017, 10), (11017, 11)])
+
+    def test_invalid_reviewed_scopes_fail_closed(self):
+        import json
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "c.json"
+            for scope in ([], [""], [None], [1], None, "", " "):
+                rule = {"id": "bad", "action": "drop", "reason": "test",
+                        "match": {"institution": "Novel", "paper": scope}}
+                path.write_text(json.dumps({"rules": [rule]}))
+                with self.assertRaises(ValueError):
+                    policy.load_corrections(path)
+
     def test_shipped_file_is_valid(self):
         rules = policy.load_corrections()
         self.assertTrue(rules)
