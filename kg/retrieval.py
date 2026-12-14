@@ -23,7 +23,7 @@ else:
     from affiliations import confirmed
 
 
-_TOKEN = re.compile(r"[a-z0-9]+|[가-힣]+|[^\W_]+")
+_TOKEN = re.compile(r"(?<![\w.])\d+\.\d+[kmbt](?![a-z0-9])|[a-z0-9]+|[가-힣]+|[^\W_]+")
 _POSTPOSITION = re.compile(r"(?:에서는|에서도|으로는|에는|에서|으로|들을|에게|보다|까지|부터|들의|은|는|을|를|이|가|의|에|와|과|로)$")
 _ENDING = re.compile(r"(?:하였|하던|하는|하기|했|하|한|하여|해서|하고|되는|되|된|한다|했다)$")
 _REQUEST_WORDS = set("찾아 찾아줘 찾아주세요 찾고 싶어 추천 알려줘 논문 연구 설명 방법 어떤 소개 정리 사용 이용 적용 활용 평가 함께 모두 비교 논문들 보여줘 부탁해 자료 궁금해".split())
@@ -97,6 +97,23 @@ _TITLE_ALIASES = {
     "지식 그래프": ("knowledge graph",), "시계열 예측": ("time series forecasting",),
     "기상 예측": ("weather forecasting", "weather prediction"),
 }
+
+
+_AMOUNTS = re.compile(r"(?<![\d.,])((?:\d{1,3}(?:,\d{3})+|\d{1,8})(?:\.\d{1,5})?)\s*(백만|천만|만|억|조)"
+                      r"(?=$|[^\w]|[개명건편원]|(?:은|는|이|가|을|를|에|과|와|의|으로)(?![가-힣]))")
+_FACTORS = {"만": 10_000, "백만": 1_000_000, "천만": 10_000_000, "억": 100_000_000, "조": 10**12}
+
+
+def _quantity_terms(question):
+    """Use the same magnitude as the English parameter counts in paper titles."""
+    result = set()
+    for number, unit in _AMOUNTS.findall(question):
+        value = float(number.replace(",", "")) * _FACTORS[unit]
+        for magnitude, suffix in ((1e12, "t"), (1e9, "b"), (1e6, "m"), (1e3, "k")):
+            if value >= magnitude:
+                result.add(f"{value / magnitude:.9g}{suffix}")
+                break
+    return result
 
 
 def _title_matches(view, question):
@@ -354,7 +371,8 @@ def _vectors(folder, version, stamps):
     return matrix, norms, rows, identities, len(chunks), stale
 
 
-def inspect_vectors(view, root, *, diagnostics=None, seed=None, question=None, evidence=None, timeout=1.5):
+def inspect_vectors(view, root, *, diagnostics=None, seed=None, question=None, evidence=None,
+                    agreement=None, timeout=1.5):
     """Check static assets or compare them against a known paper or a local query embedding."""
     info = {} if diagnostics is None else diagnostics
     folder = Path(root).parent / "docs" / "_cross"
@@ -404,16 +422,28 @@ def inspect_vectors(view, root, *, diagnostics=None, seed=None, question=None, e
         if stamps != _asset_stamps(folder):
             return {}, "stale"
         scores = np.einsum("ij,j->i", matrix, query) / norms
-        matches, sections = {}, {}
+        matches, sections, runner_up = {}, {}, {}
         for i, (slug, section) in enumerate(rows):
             key = allowed.get(slug)
-            if key and key != seed and scores[i] > matches.get(key, 0):
-                matches[key] = min(1., float(scores[i]))
+            if not key or key == seed:
+                continue
+            score = min(1., float(scores[i]))
+            if score > matches.get(key, 0):
+                if key in sections and section != sections[key]:
+                    runner_up[key] = matches[key]
+                matches[key] = score
                 sections[key] = section
+            elif section != sections.get(key) and score > runner_up.get(key, 0):
+                runner_up[key] = score
         peak = max(matches.values(), default=0)
         info["semantic_top_cosine"] = round(peak, 5)
         cutoff = max(.55, peak - .06)
-        matches = {k: matches[k] for k in _rank(matches)[:12] if matches[k] >= cutoff}
+        matches = {k: matches[k] for k in _rank(matches)[:32 if agreement is not None else 12]
+                   if matches[k] >= cutoff}
+        if agreement is not None:
+            # Reward corroboration from a different section of the same paper,
+            # never a duplicate chunk of its best section.
+            agreement.update({k: runner_up.get(k, 0) for k in matches})
         if evidence is not None:
             evidence.update({k: f"로컬 리뷰 의미 검색 · {sections[k]} · 코사인 {v:.3f}" for k, v in matches.items()})
         return matches, "neighbors" if seed is not None else "local"
@@ -538,12 +568,14 @@ def fuse(view, question, terms, scores, *, root, selected=None, semantic=None):
     lexical = {k: v for k, v in scores.items() if k in nodes and v > 0}
     words = set(_words(" ".join(terms)))
     words = words - _REQUEST_WORDS or words
+    quantities = _quantity_terms(question)
+    words.update(quantities)
     sparse = _bm25(view, words) if words else {}
     titles = _title_matches(view, question)
-    vectors, vector_state, vector_paths, channel = {}, "disabled", {}, {}
+    vectors, vector_state, vector_paths, channel, agreement = {}, "disabled", {}, {}, {}
     if semantic is not False and os.getenv("KG_LOCAL_EMBED") == "1" and words:
         vectors, vector_state = inspect_vectors(view, root, question=question,
-                                                diagnostics=channel, evidence=vector_paths)
+                                                diagnostics=channel, evidence=vector_paths, agreement=agreement)
     graph, paths = _graph(view, question.casefold(), selected, lexical, set(sparse) | set(vectors), words)
     labels, linked, other_words = _concept_matches(view, question, words, lexical, sparse)
     complete = {k for k, matches in linked.items() if len(matches) == len(labels)}
@@ -554,8 +586,12 @@ def fuse(view, question, terms, scores, *, root, selected=None, semantic=None):
     for hits, weight in ((lexical, 1), (sparse, .9), (vectors, .8), (graph, .35)):
         for rank, key in enumerate(_rank(hits), 1):
             result[key] += weight / (60 + rank)
+    # A generic translation such as "language model" can match hundreds
+    # of papers. Its value falls as the question supplies other constraints.
+    title_support = Counter(titles.values())
     for key, title in titles.items():
-        result[key] += 1.6 / 60
+        specificity = min(1., 5 / max(len(words), 1), math.sqrt(60 / title_support[title]))
+        result[key] += 1.6 * specificity / 60
         paths.setdefault(key, "영문 제목의 관련 용어 · " + title)
     # RRF deliberately discards score magnitudes. Restore the field and IDF
     # distinctions here so one ubiquitous title word cannot swamp a rare
@@ -571,7 +607,36 @@ def fuse(view, question, terms, scores, *, root, selected=None, semantic=None):
     trigrams = set(zip(query, query[1:], query[2:]))
     # Include the strongest BM25 candidates even when more than 100 lexical
     # ties push them below the first RRF window.
-    shortlist = dict.fromkeys(_rank(result)[:100] + _rank(sparse)[:40] + list(graph) + list(vectors))
+    shortlist = dict.fromkeys(_rank(result)[:100] + _rank(sparse)[:40] + _rank(lexical)[:100]
+                              + list(graph) + list(vectors))
+    vector_peak = max(vectors.values(), default=0)
+    technical_pairs = {pair for pair in bigrams if all(w.isascii() and len(w) >= 3 for w in pair)
+                       and any(0 < len(postings.get(w, ())) <= max(2, len(lengths) // 100) for w in pair)}
+    digests = view.get("digests") or {}
+    clues = {w for w in words if len(w) > 1 and not w.isascii()} - {
+        "얼마나", "있는", "실제", "어떻게", "처음", "이유", "무슨", "결과", "능력", "어떤", "서로", "모델"}
+    # Count clues in the review as well as in the short title/summary index.
+    # This only reranks in-scope candidates, including papers reached by vectors.
+    equivalents = {
+        "물체": ("객체", "물건", "object"), "물건": ("물체", "객체", "object"),
+        "시연": ("demonstration", "시범"), "사람": ("인간", "human"),
+        "환경": ("environment",), "날씨": ("기상", "weather"), "예측": ("forecast", "prediction"),
+        "지역": ("regional",), "지구": ("global",), "질의응답": ("q&a", "question answering"),
+        "성능": ("performance",), "정확도": ("accuracy",), "매개변수": ("parameter", "파라미터"),
+        "데이터": ("data ", "dataset"), "추론": ("reasoning", "inference"),
+        "학습": ("learning", "training"), "로봇": ("robot",), "전신": ("whole-body", "전신"),
+        "제어": ("control",), "이미지": ("영상", "image"), "사진": ("이미지", "image"),
+    }
+    review_hits = {}
+    ordered = sorted(clues)
+    for key in shortlist:
+        if key not in digests or len(clues) < 3:
+            continue
+        text = digests[key] + " " + view["searchable"][key]
+        review_hits[key] = [w for w in ordered if w in text or any(t in text for t in equivalents.get(w, ()))]
+    frequencies = Counter(w for hits in review_hits.values() for w in hits)
+    weights = {w: math.log1p(len(review_hits) / n) for w,n in frequencies.items()}
+    full_weight = sum(weights.values()) or 1
     for key in shortlist:
         title = _words(nodes[key]["label"])
         overlap = words.intersection(title)
@@ -582,6 +647,9 @@ def fuse(view, question, terms, scores, *, root, selected=None, semantic=None):
         # Preserve multi-token names such as a hyphenated method in its
         # original word order. An isolated frequent term earns no phrase bonus.
         pairs = bigrams.intersection(zip(title, title[1:]))
+        if pairs & technical_pairs:
+            result[key] += 1 / 60
+            paths.setdefault(key, "영문 제목의 전문 용어 일치")
         phrase = sum(a in words and b in words for a, b in pairs) / max(1, len(title) - 1)
         triples = trigrams.intersection(zip(title, title[1:], title[2:]))
         phrase += sum(words.issuperset(t) for t in triples) / max(1, len(title) - 2)
@@ -589,9 +657,22 @@ def fuse(view, question, terms, scores, *, root, selected=None, semantic=None):
         # name without sharing a single title token. Reward full evidence.
         if key in complete and key in graph:
             result[key] += evidence / 61
+        if key in vectors:
+            # RRF alone gives near-equal weight to the first and twelfth
+            # match. Preserve their cosine gaps and independent section support.
+            closeness = max(0., 1 - (vector_peak - vectors[key]) / .06)
+            support = max(0., 1 - (vector_peak - agreement.get(key, 0)) / .08)
+            result[key] += (.9 * closeness ** 2 + .9 * support ** 2) / 60
+        detail = sum(weights[w] for w in review_hits.get(key, ())) / full_weight
+        if quantities and any(re.search(r"(?<![a-z0-9.])" + re.escape(t) + r"(?![a-z0-9])",
+                                         view["searchable"][key] + " " + digests.get(key, ""))
+                              for t in quantities):
+            result[key] += 1 / 60
+            paths.setdefault(key, "수량 단위 환산 일치")
         result[key] *= (1 + .5 * matched / total_idf + .3 * matched / peak_idf / max(1, len(title))
                         + .65 * sparse.get(key, 0) / peak_sparse + .45 * lexical.get(key, 0) / peak_lexical
-                        + phrase + .7 * coverage ** 2 + 1.2 * evidence ** 2)
+                        + phrase + .7 * coverage ** 2 + 1.2 * evidence ** 2
+                        + (1 if technical_pairs else 4) * detail ** 2)
         if key not in paths:
             if overlap:
                 paths[key] = "제목 일치 · " + ", ".join(sorted(overlap)[:6])

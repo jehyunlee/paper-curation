@@ -163,7 +163,8 @@ class GoldTests(unittest.TestCase):
             {"search": {"semantic": "disabled"}},
             {"retrieval": "registry-count"},
         ]
-        data = dict(inputs=inputs, cases=[dict(question(), id=str(i)) for i in range(len(responses))])
+        data = dict(inputs=inputs, cases=[dict(question(), id=str(i), question=f"방법 {i}?")
+                                        for i in range(len(responses))])
         feed = iter(responses)
         def fetch(*args):
             self.assertEqual(os.environ.get("KG_LOCAL_EMBED"), "1")
@@ -187,6 +188,69 @@ class GoldTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "interrupted"):
                 ev.evaluate(data, self.root / "kg", self.folder, local_embed=True)
             self.assertNotIn("KG_LOCAL_EMBED", os.environ)
+
+    def test_independent_input_verifies_review_before_retrieval(self):
+        first = dict(question="어떤 방법을 사용했나요?", slug="a", quote=QUOTE, section="How")
+        second = dict(question="주요 결과는?", slug="a", quote="후속 검증을 거쳤다.")
+        self.review.write_text("## How\n- " + QUOTE + "\n## Achievement\n후속 검증을 거쳤다.")
+        with patch("kg.chat.GraphCorpus") as cls:
+            corpus = cls.return_value
+            corpus._view.return_value = dict(nodes=dict(n1=dict(kind="paper", slug="a")))
+            corpus.retrieve.return_value = (
+                [dict(id="G1", title="제목", text=QUOTE)],
+                [dict(id="G1", kind="paper", node_id="n1", url="/papers/a/index.html",
+                      excerpt=second["quote"])], {})
+            result = ev.evaluate([first, second], self.root / "kg", self.folder, "heldout")
+            self.assertEqual(result["summary"]["papers"]["hit_at_1"], 2)
+            self.assertEqual(result["summary"]["papers"]["supported_at_1"], 1)
+            self.assertEqual(result["summary"]["papers"]["excerpt_at_5"], 1)
+            self.assertEqual(result["summary"]["papers"]["excerpt_at_1"], 1)
+            self.assertEqual(corpus.retrieve.call_args_list[0].args, (first["question"], [], {}))
+            self.assertNotIn(second["quote"], json.dumps(result, ensure_ascii=False))
+            self.assertEqual(result["benchmark_sha256"], cases.digest([first, second]))
+            self.assertTrue(result["results"][0]["supported_at_5"])
+            self.assertFalse(result["results"][0]["excerpt_at_5"])
+            self.assertFalse(result["results"][1]["supported_at_5"])
+            self.assertTrue(result["results"][1]["excerpt_at_5"])
+
+    def test_independent_rejects_paths_duplicates_and_wrong_section(self):
+        row = dict(question="어떤 방법이야?", slug="a", quote=QUOTE)
+        invalid = [[], [{}], [dict(row, question=" ")], [dict(row, section="Achievement")],
+                   [dict(row, section="How 2")], [dict(row, section=None)], [dict(row, quote="")],
+                   [dict(row, quote=QUOTE + " 없는 부분")], [dict(row, slug="b")],
+                   [dict(row, slug="../papers/a")], [dict(row, slug=str(self.review.parent))],
+                   [row, dict(row, question=" 어떤   방법이야? ")]]
+        with patch("kg.chat.GraphCorpus") as cls:
+            for data in invalid:
+                with self.subTest(data=data), self.assertRaises(ValueError):
+                    ev.evaluate(data, self.root / "kg", self.folder)
+            with self.assertRaisesRegex(ValueError, "no questions"):
+                ev.evaluate([row], self.root / "kg", self.folder, "dev")
+            (self.folder / "b").symlink_to(self.folder / "a", target_is_directory=True)
+            with self.assertRaises(ValueError):
+                ev.evaluate([dict(row, slug="b")], self.root / "kg", self.folder)
+            cls.assert_not_called()
+
+    def test_recheck_wrapped_verbatim_excludes_private_and_nonreview_text(self):
+        papers, inputs = cases.records(self.folder, self.db)
+        ref = dict(field="verbatim", slug="a", quote=QUOTE)
+        q = question()
+        q["expected"]["evidence"] = [ref]
+        data = dict(cases=[q], inputs=inputs)
+        self.assertTrue(ev._verbatim(self.folder, ref, papers))
+        self.assertTrue(ev._verbatim(self.folder, dict(ref, section="How", line=2), papers))
+        self.assertFalse(ev._verbatim(self.folder, dict(ref, line=1), papers))
+        phrase = "메모리 사용량과 Recall@5를 기록했다."
+        self.review.write_text("## How\n" + phrase)
+        self.assertTrue(ev._verbatim(self.folder, dict(ref, quote=phrase), papers))
+        with patch("kg.chat.GraphCorpus") as cls:
+            for prefix in ["## Personal Notes", "## Related Papers", "## How\n### 개인 메모",
+                           "## How\n**개인 의견**", "## How\n### Data Artifacts", "## How\n<!--",
+                           "## How\n~~~", "---\n## How", "## Other"]:
+                self.review.write_text(prefix + "\n" + QUOTE)
+                with self.subTest(prefix=prefix), self.assertRaisesRegex(ValueError, "invalid verbatim"):
+                    ev.evaluate(data, self.root / "kg", self.folder)
+            cls.assert_not_called()
 
     def test_private_write(self):
         out = self.root / "answer.json"
@@ -218,6 +282,24 @@ class GradeTests(unittest.TestCase):
         self.cites[0]["url"] = "/papers/b/index.html"
         self.assertTrue(self.score(q)["hit_at_5"])
         self.assertFalse(self.score(q)["cited_at_5"])
+
+    def test_actual_card_must_match_the_target_at_rank_one_or_through_five(self):
+        q = question()
+        self.cites[0].update(quote=QUOTE, label=QUOTE)
+        self.cites[1]["excerpt"] = QUOTE
+        row = self.score(q)
+        self.assertTrue(row["supported_at_1"])
+        self.assertFalse(row["excerpt_at_1"])
+        self.assertFalse(row["excerpt_at_5"])
+        self.cites[0]["excerpt"] = QUOTE
+        self.assertTrue(self.score(q)["excerpt_at_1"])
+        self.cites.insert(4, self.cites.pop(0))
+        row = self.score(q)
+        self.assertFalse(row["hit_at_1"])
+        self.assertFalse(row["excerpt_at_1"])
+        self.assertTrue(row["excerpt_at_5"])
+        self.cites.append(self.cites.pop(4))
+        self.assertFalse(self.score(q)["excerpt_at_5"])
 
     def test_rank_distinct_papers_and_require_both_targets(self):
         q = question("comparison")

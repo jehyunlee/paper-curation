@@ -58,6 +58,29 @@ class SearchTests(unittest.TestCase):
         self.view["nodes"].pop("a")
         self.assertFalse(retrieval._title_matches(self.view, "단백질설계"))
 
+    def test_korean_quantities_only_boost_the_correct_magnitude(self):
+        self.view["adjacent"].clear()
+        self.assertEqual(retrieval._quantity_terms("15억 매개변수와 250만 건"), {"1.5b", "2.5m"})
+        self.assertEqual(retrieval._quantity_terms("1,200만 개, 2024 조사, 5조합"), {"12m"})
+        self.assertEqual(retrieval._tokens("Quantized 1.5B"), ["quantized", "1.5b"])
+        self.view["nodes"]["a"]["label"] = "ProteinBERT 1.5B"
+        self.view["nodes"]["b"]["label"] = "ProteinBERT 11.5B"
+        for key in ("a", "b"):
+            self.view["searchable"][key] = self.view["nodes"][key]["label"].lower()
+        scores, paths, _ = retrieval.fuse(self.view, "15억 매개변수", ["15억"], {"a": 1, "b": 1}, root=self.root)
+        self.assertGreater(scores["a"], scores["b"])
+        self.assertIn("환산", paths["a"])
+        self.assertNotIn("환산", paths.get("b", ""))
+
+    def test_semantic_rank_uses_corroboration_from_another_section(self):
+        def vectors(*args, agreement, evidence, **kwargs):
+            evidence.update(a="How", b="Essence")
+            agreement.update(a=.52, b=.75)
+            return {"a":.77, "b":.76}, "local"
+        with patch.dict(os.environ, KG_LOCAL_EMBED="1"), patch.object(retrieval, "inspect_vectors", vectors):
+            scores, _, _ = retrieval.fuse(self.view, "natural question", ["question"], {}, root=self.root)
+        self.assertGreater(scores["b"], scores["a"])
+
     def test_named_organization_and_restricted_view(self):
         scores, _, _ = retrieval.fuse(self.view, "Example Lab", ["example", "lab"], {"org": 1},
                                       root=self.root)

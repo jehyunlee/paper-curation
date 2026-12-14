@@ -149,7 +149,7 @@ _STOP = {"the", "and", "what", "how", "this", "that", "with", "from", "about", "
          "어떻게", "무엇이", "뭐가", "뭐야", "알려", "정리", "주세요", "방법", "방식", "쓰이"}
 # One particle, then one verb ending, comes off a Korean word, so ‘추출하는’ finds ‘추출’ in any form.
 _PARTICLE = re.compile(r"(?:에서는|에서|으로는|으로|들을|들과|들이|들의|에는|에게|까지|부터|처럼|보다|이란|란|엔|에|의|은|는|을|를|와|과|이|가|도|만|로)$")
-_ENDING = re.compile(r"(?:해주세요|주세요|해줘|줘|하려면|하는지|는지|은지|하는|하기|하여|해서|하고|하면|한다|했다|할|해|하|"
+_ENDING = re.compile(r"(?:해주세요|주세요|해줘|줘|하려면|하는지|는지|은지|하면서|하려고|해야|했어|됐어|했던|하는|하기|하여|해서|하고|하면|한다|했다|할|해|하|"
                      r"되는|된|되어|되|인가요|인가|일까|나요|까요)$")
 
 
@@ -506,9 +506,7 @@ class GraphCorpus:
         return scores, coverage
 
     def _review(self, node, terms, *, raw=False, limit=2200, known=(), field=""):
-        """Up to three review paragraphs that hold the most terms, the best first until `limit`, shown in
-        review order. A paragraph that one of the `known` texts already holds, or that holds the start of
-        one (the node's summary), is left out."""
+        """Select literal review lines for general retrieval. Dedicated readers may request raw text."""
         path, url = self._review_path(node)
         if path is None:
             return "", None
@@ -517,24 +515,7 @@ class GraphCorpus:
                 text = stream.read(64000)
             if raw:
                 return text, url
-            if field:
-                return query_intent.passage(text, field, limit), url
-            known = [" ".join(value.split()) for value in known if value and value.strip()]
-            paragraphs = []
-            for part in re.split(r"\n\s*\n", text):
-                flat = " ".join(part.split())
-                if flat and not any(flat[:60] in value or value[:60] in flat for value in known):
-                    paragraphs.append(part.strip())
-            held = [sum(_has(term, folded) for term in terms) for folded in (part.casefold() for part in paragraphs)]
-            ranked = sorted(enumerate(paragraphs), key=lambda pair: (-held[pair[0]], pair[0]))
-            chosen, size = [], 0
-            for index, part in ranked[:3]:
-                part = part[:1000]
-                if chosen and size + len(part) > limit:
-                    break
-                chosen.append((index, part))
-                size += len(part) + 2
-            return "\n\n".join(part for _, part in sorted(chosen))[:limit], url
+            return query_intent.passage(text, field or "auto", limit, terms, known), url
         except (OSError, UnicodeError):
             return "", url
 
@@ -635,8 +616,10 @@ class GraphCorpus:
         named = query_intent.named_papers(view, question)
         if (specialized and not (named and (len(named) != 2 or not comparison._names(question)))
                 and not query_intent.identifier(question)):
-            kind = inquiry.classify(question)
-            pair = comparison.retrieve(self, view, question, selected, context.copy(), MAX_SOURCE_CHARS) if kind in ("", "contrast") else None
+            background = query_intent.comparison_as_context(question)
+            kind = inquiry.classify(query_intent.focus(question) if background else question)
+            pair = (comparison.retrieve(self, view, question, selected, context.copy(), MAX_SOURCE_CHARS)
+                    if not background and kind in ("", "contrast") else None)
             if pair is not None and (not pair[2].get("comparison_error") or not kind or "논문" in question):
                 return pair
             # A named conference survey keeps its track screening and full population.
@@ -800,8 +783,13 @@ class GraphCorpus:
             source_id = "G" + str(len(sources) + 1)
             text = text[:min(remaining - 200, limit)]
             sources.append({"id": source_id, "title": str(node.get("label", key))[:500], "text": text})
+            # The candidate passage is for retrieval inspection only. An answer
+            # will replace it with the quotes actually checked for that claim.
+            excerpt = text.partition("\n로컬 리뷰 발췌 (원문 전체가 아닌 보유 리뷰):\n")[2]
+            excerpt = excerpt.partition("\n로컬 리뷰 추가 발췌")[0]
             citations.append({"id": source_id, "node_id": key, "label": str(node.get("label", key)),
                               "kind": node.get("kind", "unknown"), "in_scope": key in in_view,
+                              **({"excerpt": excerpt} if excerpt and node.get("kind") == "paper" else {}),
                               **({"evidence_path": paths[key]} if key in paths else {}),
                               "date": node.get("date") or "",
                               **({"url": url} if url else {})})
@@ -825,6 +813,8 @@ def _quoted(quote, text):
     """The worker's citation rule (pipeline `text_task.quoted`): a passage of `text` as given, as the decoded
     content of a JSON string in it (evidence facts are JSON and models copy them unescaped), or with the same
     words once Unicode composition, markdown emphasis markers and the length of whitespace are set aside."""
+    if query_intent.PASSAGE_BREAK in text:
+        return any(_quoted(quote, part) for part in text.split(query_intent.PASSAGE_BREAK))
     encoded = json.dumps(quote, ensure_ascii=False)[1:-1]
     if quote in text or encoded in text:
         return True
@@ -974,7 +964,7 @@ class ChatService:
             raise ChatError(503, (selected or {}).get("reason", "사용 가능한 대화 모델이 없습니다. 모델 서버와 설정을 확인해 주세요."))
         return provider, selected, validate_settings(selected, value)
 
-    def _prepare(self, value, question, history, scope, provider, attached):
+    def _prepare(self, value, question, history, scope, provider, attached, *, on_candidates=None):
         """Gather everything the answer can draw on, then plan from all of it. A dedicated route's fixed
         procedure settles its own evidence; a general question is planned by the model from the question,
         the conversation, the evidence its keywords found, attached-file excerpts and web results.
@@ -1000,6 +990,9 @@ class ChatService:
             raise ChatError(422, "등록 논문 수나 확인된 DOI를 직접 조회할 수 있습니다. 이 질문에는 대화 모델이 필요합니다.")
         provider, _, settings = self._provider(value, provider)
         general = context["retrieval"] == answer_plan.GENERAL
+        if (on_candidates and general and not attached and not value.get("web_search")
+                and not context.get("plan_error")):
+            on_candidates(citations)
         asked, earlier = (context["query"], []) if context.get("filter_topics") else (question, history)
         if attached and context["retrieval"] != "research-landscape":
             # The planner reads every node the keywords found beside the file excerpts.
@@ -1070,7 +1063,7 @@ class ChatService:
             result["snapshot_id"] = context["snapshot_id"] = scope["snapshot_id"]
         return result
 
-    def plan(self, value, *, inline_graph=False):
+    def plan(self, value, *, inline_graph=False, on_candidates=None):
         """Gather the evidence and plan the answer from it; the page shows the plan while the answer is made."""
         if isinstance(value, dict) and "plan_id" in value:
             raise ChatError(400, "지원하지 않는 대화 요청입니다.")
@@ -1079,7 +1072,8 @@ class ChatService:
         if not self.slots.acquire(blocking=False):
             raise ChatError(429, BUSY)
         try:
-            record = self._prepare(value, question, history, scope, provider, attached)
+            record = self._prepare(value, question, history, scope, provider, attached,
+                                   on_candidates=on_candidates)
             self.corpus.check_revision(scope, record["revision"], inputs=True)
             if inline_graph and record["provider"] == "kg":
                 return self._graph_answer(record, scope)
@@ -1331,12 +1325,13 @@ class ChatService:
                         prefix = " · ".join(filter(None, (reference["date"], reference.get("publication"))))
                         paragraph = "**" + prefix + " · " + paragraph[2:]
                 lines.append(paragraph + " [" + claim["source_id"] + "]")
-                used.setdefault(claim["source_id"], claim["quote"])
+                if claim["quote"] not in excerpts[claim["source_id"]]:
+                    excerpts[claim["source_id"]].append(claim["quote"])
             if pair:
                 lines.insert(1, "**지식그래프에서 확인한 관계**\n" + source_map["G1"].split("\n", 2)[-1] + " [G1]")
                 used["G1"] = source_map["G1"]
-                for sid, passages in excerpts.items():
-                    used[sid] = "\n\n".join(passages)
+            for sid, passages in excerpts.items():
+                used[sid] = "\n\n".join(passages)
             if survey:
                 lines.append("**검색 범위**\n" + sources[0]["text"] + " [G1]")
                 used["G1"] = sources[0]["text"]

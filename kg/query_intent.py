@@ -5,9 +5,9 @@ import re
 import unicodedata
 
 if __package__:
-    from . import period, research, works
+    from . import period, research, review_passages, works
 else:
-    import period, research, works
+    import period, research, review_passages, works
 
 
 _QUOTED = re.compile(r'''[“‘"'「《]([^”’"」》\n]{5,360})[”’"'」》]''')
@@ -109,9 +109,41 @@ def count(corpus, view, question, topics, mode):
                   excerpt=evidence, in_scope=False)], context)
 
 
+_BACKGROUND = re.compile(r"(?:비교|대조|분석|평가|연구|조사|제안|검증|적용|사용|다룬|개발|제시)(?:한|했던|하는|된)?\s*(?:논문|연구|실험|사례)(?:에서(?:는)?|의|가|는|은|를|에선|인데|인데요)")
+
+
+def focus(question):
+    """A comparison described as background need not request a comparison."""
+    text = _QUOTED.sub(" ", question)
+    tail = _BACKGROUND.split(text)[-1].strip(" ,，")
+    return tail if len(tail) >= 5 else text
+
+
+def comparison_as_context(question):
+    tail = focus(question)
+    return (bool(re.search(r"비교|대조", question)) and tail != _QUOTED.sub(" ", question).strip(" ,，")
+            and not re.search(r"비교|차이|대조|공통|대비|다른\s*점", tail)
+            and len(_QUOTED.findall(question)) < 2)
+
+
 def section(question):
     """Pick a passage type from the request, ignoring quoted titles."""
-    text = _QUOTED.sub(" ", question)
+    text = focus(question)
+    # Prefer the actual ask over "model", "results", etc. in its subject.
+    if re.search(r"한계|미검증|어려운|주의할|제약|취약|후속\s*(?:연구|과제)|근거가?\s*부족|"
+                 r"(?:남는|남아|남은)\s*(?:문제|위험|한계|이유|과제)|"
+                 r"(?:확인|측정|관측|검증|수집|구분|확보|파악|설명|일반화|평가)하지\s*못|"
+                 r"(?:봐도|보아도|해석해도|단정해도|믿어도|주장해도|적용해도)\s*될|"
+                 r"(?:까지|에도|도)\s*(?:일반화|적용|검증|입증)(?:됐|되|했|할|된)|"
+                 r"(?:증거|근거|검증|입증).{0,15}(?:충분|부족|한정|어렵|어려)|\bcaveats?\b", text, re.I):
+        return "limitation"
+    if re.search(r"(?:얼마나|몇\s*(?:배|점|퍼센트|건|명)|어느\s*정도).{0,22}(?:올랐|줄[었였]|늘었|개선|향상|달성|증가|감소|높|낮)|"
+                 r"(?:결과|수치|성과|성적|성능|정확도|차이)(?:가|는|를)?\s*(?:얼마|몇|어땠|어떠|뭐|어떻게\s*(?:나|바뀌|달라))", text):
+        return "achievement"
+    if re.search(r"(?:어떤|무슨|어느)\s*(?:형태|형식|방식|과정|정보|자료|데이터|도구|기준|절차|구조|단위|표현|설정|연산|장치|단계|원리|방법|조건|지표)|"
+                 r"어떻게.{0,30}(?:만들|측정|구성|분리|나누|나눠|처리|추정|설계|탐지|검사|학습|구현|계산|정의|전달|비교|입력|조절|변환|수집|선정|평가)|"
+                 r"(?:사용|이용|도입|적용|활용|처리|구성|가공|전달|선택|선정)(?:했|한\s*방식|하나)|썼(?:어|나|을)", text):
+        return "how"
     if re.search(r"한계|약점|후속 과제|남긴 과제|일반화하기 어려|어려운 이유|개선 과제|후속 연구|더 검증|개선할|추가 검증|부족|제약|향후|남은 문제|취약|미해결|limitation|shortcoming|caveat"
                  r"|(?:판단|파악|추론|확인|평가)하기\s*어려|(?:주의|유의)할\s*점|검증\s*과제|주의사항|불확실", text, re.I):
         return "limitation"
@@ -123,39 +155,62 @@ def section(question):
     return ""
 
 
-def passage(text, field, limit):
-    """Verbatim evidence, retaining Markdown. Ignore notes, links and artifacts."""
-    if not field:
+PASSAGE_BREAK = "\n[…]\n"
+
+
+def _sentences(text):
+    for section_name, first, block in review_passages.blocks(text, legacy=True):
+        for number, line in enumerate(block.splitlines(), first):
+            if len(line.strip()) >= 12:
+                yield section_name, number, line.strip()
+
+
+def passage(text, field, limit, terms=(), known=()):
+    """Rank complete source lines by intent and query coverage within a fixed budget."""
+    if not field or limit < 1:
         return ""
-    chunks = []
-    active = fenced = False
-    for raw in text.splitlines():
-        line = raw.strip()
-        if line.startswith(("```", "~~~")):
-            fenced = not fenced
-            continue
-        if fenced:
-            continue
-        if line.startswith("#"):
-            if line.startswith("## "):
-                active = bool(re.match(field + r"\b", line[3:].strip(), re.I))
-            elif not line.startswith("###") or re.search(r"artifacts?|notes?|related|메모|개인|참고|부록", line, re.I):
-                active = False
-            continue
-        if active and re.search(r"^(?:메모|개인|notes?|관련 논문|related papers?)\s*[:：]", line, re.I):
-            active = False
-        if not active or len(line) < 12 or line.startswith(("!", "|", ">", "*Fig", "<", "[[", "---")):
-            continue
-        if re.search(r"해당 내용 없음|zotero:|/Users/|mailto:|https?://|<!--", line, re.I):
-            continue
-        if not chunks and len(line) > limit:
-            stop = max((m.end() for m in re.finditer(r"[.!?](?=\s)", line[:limit])), default=0)
-            if stop:
-                chunks.append(line[:stop])
-            continue
-        if sum(map(len, chunks)) + len(chunks) + len(line) <= limit:
-            chunks.append(line)
-    return "\n".join(chunks)
+    words = {w.casefold() for w in terms if len(w) >= 2}
+    bounded = {w: re.compile(r"(?<![a-z0-9])" + re.escape(w) + r"(?![a-z0-9])")
+               for w in words if w.isascii() and len(w) <= 3}
+    ranked = []
+    for section_name, number, line in _sentences(text):
+        parts = [line] if len(line) <= limit else re.split(r"(?<=[.!?])\s+", line)
+        for part in parts:
+            if len(part) > limit or len(part) < 8 or any(part in seen for seen in known):
+                continue
+            folded = part.casefold()
+            overlap = sum(1 for w in words if w in folded and (w not in bounded or bounded[w].search(folded)))
+            primary = section_name == field or field == "auto"
+            if not primary and (overlap < 2 or section_name not in {"how", "limitation", "achievement"}):
+                continue
+            # A neighbouring section may contribute a strongly relevant detail
+            # but cannot displace the best line in the requested section.
+            ranked.append((primary, overlap, part, number if len(parts) == 1 else None))
+    if not any(row[0] for row in ranked):
+        return ""
+    # Retain the opening definition along with the best matching detail.
+    # Identifiers copied from a title may occur in many later examples.
+    opening = next(i for i, row in enumerate(ranked) if row[0])
+    best = max(range(len(ranked)), key=lambda i: (ranked[i][0], ranked[i][1]))
+    order = sorted(range(len(ranked)), key=lambda i: (i == best, i == opening and field != "auto",
+                                                     ranked[i][1] + 3 * ranked[i][0]), reverse=True)
+    chosen, seen = [], set()
+    for i in order:
+        part = ranked[i][2]
+        cost = len(part) + (len(PASSAGE_BREAK) if chosen else 0)
+        if cost <= limit and part not in seen:
+            chosen.append(i)
+            seen.add(part)
+            limit -= cost
+    chunks, previous = [], None
+    for i in sorted(chosen):
+        _, _, part, number = ranked[i]
+        if chunks:
+            contiguous = previous is not None and number == previous + 1
+            chunks.append("\n" if contiguous else PASSAGE_BREAK)
+        chunks.append(part)
+        previous = number
+    return "".join(chunks)
 
 
 _DOI = re.compile(r"(?<!\w)10\.\d{4,9}/[-a-zA-Z0-9.:_()/+]+")

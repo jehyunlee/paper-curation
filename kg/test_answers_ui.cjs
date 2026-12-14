@@ -407,7 +407,8 @@ function testPng(width,height) {
     assert.ok(await chatPage.locator('.landscape-method-families .chat-citation').count()>0);
     await chatPage.locator('.chat-message.assistant .answer-table .chat-citation').first().click();
     assert.equal(await chatPage.locator('.chat-message.assistant details.chat-evidence').evaluate(item=>item.open),true);
-    assert.equal(await chatPage.locator('.chat-message.assistant details.chat-evidence li[data-ref="G2"]').count(),1);
+    const citedRow=chatPage.locator('.chat-message.assistant details.chat-evidence li[data-ref="G2"]');
+    assert.ok(await citedRow.evaluate(item=>document.activeElement===item));
     assert.equal(await chatPage.locator('.chat-message.assistant details.chat-evidence ol li').count(),3);
     assert.equal(chatRequests.length,1);
     assert.equal(planRequests.length,1);

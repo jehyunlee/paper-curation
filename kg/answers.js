@@ -616,18 +616,23 @@
     link.href='#ref-'+id;
     return link;
   }
+  function focusEvidence(message,id) {
+    // Citation IDs restart in every reply. Keep the lookup inside this answer.
+    const evidence=message?.querySelector('.chat-evidence');
+    if(!evidence)return;
+    evidence.open=true;
+    const item=[...evidence.querySelectorAll('li[data-ref]')].find(entry=>entry.dataset.ref===id)
+      || evidence.querySelector('summary');
+    if(!item)return;
+    item.focus({preventScroll:true});
+    item.scrollIntoView({block:'start',inline:'nearest'});
+  }
   function answerReferenceMark(id,view,citations,full) {
     if(full)return referenceMark(id);
     const source=citations?.find(item=>item.id===id),citation=tag('button','chat-citation','['+id+']');
     citation.type='button';citation.title=source?.label||id;
     citation.setAttribute('aria-label','['+id+'] '+(source?.label||'근거 보기'));
-    citation.onclick=()=>{
-      const message=citation.closest('.chat-message'),evidence=message?.querySelector('.chat-evidence');
-      if(!evidence)return;
-      evidence.open=true;
-      const item=[...evidence.querySelectorAll('[data-ref]')].find(entry=>entry.dataset.ref===id);
-      (item||evidence).scrollIntoView({block:'nearest'});
-    };
+    citation.onclick=()=>focusEvidence(citation.closest('.chat-message'),id);
     return citation;
   }
   function appendReferenceMarks(parent,ids) {
@@ -997,5 +1002,5 @@
     }
     return wrap;
   }
-  window.KGAnswers={mount,webSection,insightsBlock,mainText,representativePoints};
+  window.KGAnswers={mount,webSection,insightsBlock,mainText,representativePoints,focusEvidence};
 })();

@@ -98,3 +98,41 @@ class IntentTests(unittest.TestCase):
         path, _ = self.corpus._review_path(node)
         path.write_text("## Personal Notes\nprivate calculations or guesses")
         self.assertEqual(self.corpus._review(node, ["private"], field="how")[0], "")
+
+    def test_ask_takes_precedence_over_research_background(self):
+        for text, field in (
+                ("두 실험 결과를 어떤 방식으로 처리했나?", "how"),
+                ("특허 수를 비교한 연구에서 생산성이 올랐다고 단정해도 될까?", "limitation"),
+                ("예측 모델의 정확도는 얼마나 올랐나?", "achievement"),
+                ("변환 절차를 설명한 연구가 어떤 기록을 확보하지 못했나?", "limitation")):
+            self.assertEqual(query_intent.section(text), field)
+        self.assertTrue(query_intent.comparison_as_context("두 방법을 비교한 논문에서 속도는 어떻게 측정했어?"))
+        self.assertFalse(query_intent.comparison_as_context("A와 B의 실제 성능을 비교해 줘"))
+
+    def test_passage_finds_late_details_and_omits_private_text(self):
+        opening = "The metric is measured over fixed intervals."
+        detail = "A blue sensor detects the change in temperature."
+        review = ("## Methods\n" + opening + "\n" + "Unrelated detail for calibration.\n" * 14
+                  + detail + "\n### Personal notes\nblue sensor temperature private material"
+                  + "\n## Results\n<!--\nblue sensor temperature hidden\n-->\n"
+                  + "~~~\nblue sensor temperature code\n~~~\n")
+        for field in ("how", "auto"):
+            text = query_intent.passage(review, field, 105, ["blue", "sensor", "temperature"])
+            self.assertIn(detail, text)
+            self.assertLessEqual(len(text), 105)
+            self.assertNotRegex(text, "private|hidden|code")
+            if field == "how":
+                self.assertIn(opening, text)
+                self.assertFalse(chat._quoted(opening + " " + detail, text))
+                self.assertTrue(chat._quoted(detail, text))
+        self.assertNotIn(detail, query_intent.passage(review, "how", 160, ["sensor"], [detail]))
+
+    def test_private_blocks_and_short_english_substrings(self):
+        for marker in ("### Private", "### 내 생각", "### 관련 논문", "1. **개인 메모**:",
+                       "### 사견", "### 나의 생각", "### 개인", "<!-- note --> <!--", "~~~~\n~~~",
+                       "### 비공개 노트", "### 내부용", "### 개인적 의견", "### 나의 의견", "### Confidential"):
+            raw = ("---\n## How\nfront matter only\n---\n## How\n메모리 사용량은 30% 감소했다.\n"
+                   "see [local report](private.txt)\nme@example.net\n" + marker + "\nprivate stuff here\n"
+                   "## Results\nRainfall was reported in spring.\n")
+            found = query_intent.passage(raw, "how", 700, ["ai", "in"])
+            self.assertEqual(found, "메모리 사용량은 30% 감소했다.")

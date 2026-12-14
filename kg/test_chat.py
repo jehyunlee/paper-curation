@@ -146,6 +146,20 @@ class ChatTests(unittest.TestCase):
         which is why one selected node means the same node in every view and on the server."""
         return "n" + str(next(number for number, node in enumerate(self.nodes) if node["id"] == archival_id))
 
+    def test_each_distinct_verified_quote_survives_for_the_same_paper(self):
+        plan = self.runtime.generate
+        def respond(request):
+            if request.get("answer_plan"):
+                return plan(request)
+            sid = next(s["id"] for s in request["sources"] if s["title"] == "Agent chemistry")
+            return {"status": "completed", "data": {"claims": [
+                dict(source_id=sid, text="분석 결과입니다.", quote=quote)
+                for quote in ["Agent chemistry", "Agents improve chemistry.", "Agent chemistry"]]}}
+        self.runtime.generate = respond
+        result = self.service.answer({"question": "Agent chemistry"})
+        self.assertEqual(len(result["citations"]), 1)
+        self.assertEqual(result["citations"][0]["excerpt"], "Agent chemistry\n\nAgents improve chemistry.")
+
     def test_attached_file_is_real_citable_evidence_and_remains_separate_from_graph(self):
         document = self.root / "실험 메모.txt"
         document.write_text("실험 참가자는 17명이었고 관측 기간은 8일이었다.")

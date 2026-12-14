@@ -151,6 +151,24 @@ python -B -m kg.recover_evidence --report .cache/kg-maintenance/recovery-run.jso
 - 마지막 명령은 원문·서지 자료로 확인한 저자 순번과 관계 방향, 미해결 항목과 검토 방법을
   새 보고서에 저장합니다. KG를 만들 때만 DOI와 순번·날짜 근거를 보완하며 원본 색인과 DB는 유지합니다.
 
+### 새 질문으로 확인하기
+
+이미 개선에 사용한 문항과 다른 질문을 별도 JSON 배열로 저장해 같은 검색기를 평가할 수 있습니다.
+각 항목에 `question`(자연어 질문), `slug`(논문 폴더명), `quote`(리뷰에 그대로 존재하는 연속 인용문)를
+넣습니다. 선택 항목 `section`으로 `How`, `Achievement`, `Limitation` 등 해당 절을 명시할 수 있습니다.
+검사기는 질문 중복, 등록되지 않은 논문, 원문과 다른 인용, 메모·코드 영역을 거부합니다.
+질문과 정답은 논문 자료와 함께 비공개 경로에 보관하세요.
+
+```bash
+python -B -m kg.benchmark evaluate --input .cache/kg-maintenance/followup/blind.json --output .cache/kg-maintenance/followup/new-basic.json
+python -B -m kg.benchmark evaluate --input .cache/kg-maintenance/followup/blind.json --local-embed --output .cache/kg-maintenance/followup/new-local.json
+```
+
+평가 결과의 `hit_at_1`은 첫 논문이 정답 중 하나인 질문 수입니다. `all_at_5`는 지정 논문 전부가
+상위 5편에 포함된 질문 수입니다. `supported_at_5`는 링크와 본문 근거까지, `excerpt_at_5`는
+검색 후보에 담긴 발췌문까지 확인합니다. 최종 답변의 문장과 인용은 별도로 확인해야 합니다.
+첫 질의에서 임베딩 모델이 준비되지 않아 기본 검색으로 전환됐는지 `semantic.states`도 확인하세요.
+
 ### 로컬 모델 점검
 
 ```bash
@@ -233,8 +251,13 @@ python -m unittest kg.test_server kg.test_report_bridge -v
 선택한 노드나 첨부·웹 검색 없이 “2024년 등록 논문 수”나 “‘정확한 논문 제목’의 DOI”를
 질문하면 그래프가 근거와 함께 바로 답할 수 있습니다. “#ai4s #scisci 공통 논문 수”처럼
 범위를 명시할 수 있습니다. 모델 미연결 상태에서도 이 조회를 사용할 수 있습니다.
-일반 질문은 계획과 근거를 먼저 보여 주고 인용 검사를 통과한 결론과 상세 단락을 순차 표시합니다.
+일반 질문은 모델이 계획을 작성하는 동안 **먼저 찾은 논문**을 최대 3편까지 보여 줍니다.
+제목과 리뷰 발췌를 먼저 읽거나 논문 리뷰를 열 수 있습니다. 첨부·웹 검색에는 이 미리보기를
+사용하지 않습니다. 후보 목록은 일시적으로만 표시하며 답변에 채택된 근거는 따로 표시합니다.
+계획을 작성한 뒤 인용 검사를 통과한 결론과 상세 단락을 순차 표시합니다.
 진행 중 취소하거나 그래프 버전이 바뀌면 미완성 답변은 대화 이력에 넣지 않습니다.
+본문과 표에서 인용 번호를 누르면 그 답변의 해당 근거로 이동합니다. 같은 자료에서 인용한
+서로 다른 문장은 함께 표시합니다. 그래프를 보려면 근거의 제목이나 **그래프에서 보기**를 누르세요.
 
 **KG 대화**의 **대화 기준**에서 질문에 적용할 그래프와 선택 노드를 확인합니다.
 다른 그래프를 확대해도 읽던 답변과 작성 중인 질문은 유지됩니다. **기준으로 전환**을 누르거나

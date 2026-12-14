@@ -42,7 +42,9 @@ def main():
     build.add_argument("--seed", type=int, default=41)
     build.add_argument("--output", type=Path, default=PRIVATE / "benchmark.json")
     run = sub.add_parser("evaluate")
-    run.add_argument("--input", type=Path, default=PRIVATE / "benchmark.json")
+    run.add_argument("--input", type=Path, default=PRIVATE / "benchmark.json",
+                     help="Generated benchmark or a JSON list of question/slug/quote objects "
+                          "with optional review section. Lists are held out.")
     run.add_argument("--output", type=Path, default=PRIVATE / "results.json")
     run.add_argument("--kg-root", type=Path, default=ROOT / "kg")
     run.add_argument("--split", choices=["all", "dev", "heldout"], default="all")
@@ -58,8 +60,11 @@ def main():
         from .benchmark_eval import evaluate
         if args.output.resolve() == args.input.resolve():
             parser.error("keep the benchmark and evaluation in separate files")
-        data = evaluate(json.loads(args.input.read_bytes()), args.kg_root, args.papers_dir, args.split,
-                        local_embed=args.local_embed)
+        try:
+            data = evaluate(json.loads(args.input.read_bytes()), args.kg_root, args.papers_dir, args.split,
+                            local_embed=args.local_embed)
+        except ValueError as exc:
+            parser.error(str(exc))
         summary = data["summary"]
     write_private(args.output, data)
     print(json.dumps(summary, ensure_ascii=False))

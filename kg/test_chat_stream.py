@@ -24,10 +24,13 @@ class ChatStreamTests(unittest.TestCase):
         self.enterContext(patch.object(serve.KnowledgeGraphHandler, "log_message"))
         self.enrich = self.enterContext(patch.object(serve.paper_refs, "enrich"))
 
-    def request(self, accept=serve.CHAT_STREAM, *, origin="http://127.0.0.1:8888", disconnect=False):
+    def request(self, accept=serve.CHAT_STREAM, *, origin="http://127.0.0.1:8888", disconnect=False,
+                planning=False):
         self.output = []
         data = json.dumps(self.body).encode()
-        raw = (f"POST /api/chat HTTP/1.1\r\nHost: 127.0.0.1:8888\r\nOrigin: {origin}\r\n"
+        route = "/api/chat/plan" if planning else "/api/chat"
+        raw = (f"POST {route} HTTP/1.1\r\nHost: 127.0.0.1:8888\r\nOrigin: {origin}\r\n"
+               "Prefer: return=representation\r\n"
                f"Accept: {accept}\r\nContent-Type: application/json\r\nContent-Length: {len(data)}\r\n\r\n")
         sock = Mock()
         sock.makefile.return_value = BytesIO(raw.encode() + data)
@@ -43,6 +46,39 @@ class ChatStreamTests(unittest.TestCase):
         headers, body = b"".join(self.output).split(b"\r\n\r\n", 1)
         self.headers = headers.decode()
         return [json.loads(line) for line in body.splitlines()]
+
+    def test_planning_shows_public_matches_before_model_call(self):
+        alpha = self.case.papers / "Alpha"
+        alpha.mkdir()
+        (alpha / "review.md").write_text("## How\nAlpha sensor was tested with a reference signal.\n"
+                                         "### 개인 메모\nprivate detail")
+        self.body = dict(self.case.body, question="Alpha sensor 측정 방법")
+        generate = self.case.runtime.generate
+        seen = []
+        def during_plan(request):
+            seen.append(json.loads(self.output[-1]))
+            return generate(request)
+        with patch.object(self.case.runtime, "generate", side_effect=during_plan):
+            early, final = self.request(planning=True)
+        self.assertEqual(seen, [early])
+        self.assertEqual(early["type"], "candidates")
+        self.assertEqual(early["snapshot_id"], self.case.first.name)
+        self.assertEqual(early["papers"], [dict(label="Alpha sensor", url="/papers/Alpha/index.html",
+                                                  excerpt="Alpha sensor was tested with a reference signal.")])
+        self.assertEqual(final["type"], "complete")
+        self.assertIn("plan_id", final["result"])
+        with patch.object(self.case.runtime, "generate") as model:
+            self.assertFalse(self.request(planning=True, disconnect=True))
+            model.assert_not_called()
+
+    def test_direct_lookup_in_plan_stream_never_needs_a_provider(self):
+        self.body = dict(self.case.body, question="전체 등록 논문 수", provider="kg")
+        with patch.object(self.case.runtime, "generate") as model:
+            event, = self.request(planning=True)
+        model.assert_not_called()
+        self.assertEqual(event["type"], "complete")
+        self.assertEqual(event["result"]["provider"], "kg")
+        self.assertIn("1편", event["result"]["answer"])
 
     def test_evidence_precedes_generation_and_cited_lead_precedes_details(self):
         checkpoints = []

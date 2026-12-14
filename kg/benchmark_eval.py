@@ -11,6 +11,7 @@ from time import perf_counter
 import unicodedata
 from urllib.parse import unquote
 
+from . import review_passages
 from .benchmark_cases import digest, records, review_quote
 
 
@@ -31,6 +32,67 @@ def offline(*, local_embed=False):
 
 def _plain(text):
     return " ".join(re.sub(r"\*\*|__|`", "", unicodedata.normalize("NFC", text)).split())
+
+
+def _verbatim(folder, ref, papers):
+    slug, quote = ref.get("slug"), ref.get("quote")
+    if (not isinstance(slug, str) or slug not in papers or not slug or slug.startswith((".", "_"))
+            or Path(slug).name != slug or re.search(r"[\\/\x00-\x1f]", slug)
+            or not isinstance(quote, str) or not _plain(quote)):
+        return False
+    path = folder / slug / "review.md"
+    if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
+        return False
+    section = ref.get("section")
+    if "section" in ref and (not isinstance(section, str) or section.strip().casefold() not in review_passages.SECTIONS):
+        return False
+    line = ref.get("line")
+    if "line" in ref and (type(line) is not int or line < 1):
+        return False
+    text = path.read_text(encoding="utf-8-sig")
+    for _, number, passage in review_passages.blocks(text, review_passages.SECTIONS[section.strip().casefold()] if section else None):
+        if line is None and quote in passage:
+            return True
+        if line and 0 <= line - number <= passage.count("\n"):
+            tail = passage.split("\n", line - number)[-1]
+            if 0 <= tail.find(quote) <= len(tail.partition("\n")[0]):
+                return True
+    return False
+
+
+def _independent(rows):
+    if not rows:
+        raise ValueError("empty independent question list")
+    cases = []
+    for i, item in enumerate(rows, 1):
+        if (not isinstance(item, dict) or set(item) - {"question", "slug", "quote", "section"}
+                or not {"question", "slug", "quote"} <= item.keys()):
+            raise ValueError(f"invalid independent question at row {i}")
+        ref = {k: v for k, v in item.items() if k != "question"}
+        cases.append(dict(id=f"independent-{i:03}", task="verbatim", split="heldout",
+                          question=item["question"], scope={},
+                          expected=dict(slugs=[item["slug"]], evidence=[dict(field="verbatim", **ref)],
+                                        conditions=dict(topics=[], years=[]))))
+    return cases
+
+
+def _check_cases(cases, folder, papers):
+    seen = set()
+    for i, case in enumerate(cases, 1):
+        question = case.get("question")
+        if not isinstance(question, str) or not question.strip() or len(question) > 4000:
+            raise ValueError(f"invalid question at row {i}")
+        key = " ".join(unicodedata.normalize("NFKC", question).casefold().split())
+        if key in seen:
+            raise ValueError(f"duplicate question at row {i}")
+        seen.add(key)
+        expected = case["expected"]
+        for r in expected["evidence"]:
+            if r["field"] == "verbatim":
+                if r.get("slug") not in expected["slugs"] or not _verbatim(folder, r, papers):
+                    raise ValueError(f"invalid verbatim review evidence at row {i}")
+            elif r["field"] == "review.md" and r != review_quote(folder, r["slug"], r["section"]):
+                raise ValueError("review evidence changed; regenerate the benchmark")
 
 
 def supports(quote, source):
@@ -67,7 +129,7 @@ def grade(case, response, slug_by_node, papers):
     topics, years = set(cond["topics"]), set(cond["years"])
     conditions = (topics == set(ctx.get("filter_topics") or [])
                   and years == set(ctx.get("filter_years") or []))
-    ranks, links = [], {}
+    ranks, links, cards = [], {}, {}
     for c in citations:
         if c.get("kind") != "paper":
             continue
@@ -78,9 +140,11 @@ def grade(case, response, slug_by_node, papers):
             conditions = False
         if slug and slug not in ranks:
             ranks.append(slug)
-            if (c["id"] in by_id and by_id[c["id"]].get("text")
-                    and unquote(c.get("url") or "") == f"/papers/{slug}/index.html"):
-                links[slug] = by_id[c["id"]]
+            if unquote(c.get("url") or "") == f"/papers/{slug}/index.html":
+                if c["id"] in by_id and by_id[c["id"]].get("text"):
+                    links[slug] = by_id[c["id"]]
+                if isinstance(c.get("excerpt"), str):
+                    cards[slug] = _plain(c["excerpt"])
     result = dict(id=case["id"], task=case["task"], split=case["split"],
                   filtered=bool(topics or years), partial_title="clues" in expected,
                   route=ctx.get("retrieval"), top5=ranks[:5], conditions_ok=conditions)
@@ -100,7 +164,14 @@ def grade(case, response, slug_by_node, papers):
         covered = found.intersection(links)
         quotes = {r["slug"] for r in expected["evidence"] if r["slug"] in covered
                   and supports(r["quote"], links[r["slug"]])}
+        # The citation card renders excerpt, not the source title, hidden
+        # model context, or a fallback quote. Check every top-five paper.
+        shown = {r["slug"] for r in expected["evidence"] if r["slug"] in found
+                 and _plain(r["quote"]) and _plain(r["quote"]) in cards.get(r["slug"], "")}
+        first = ranks[0] if ranks else None
         result.update(targets=len(targets), found=len(found), linked=len(covered),
+                      hit_at_1=first in targets, supported_at_1=first in quotes,
+                      excerpt_at_1=first in shown, excerpt_at_5=targets == shown, excerpted=len(shown),
                       quoted=len(quotes), hit_at_5=bool(found), all_at_5=targets == found,
                       cited_at_5=targets == covered, supported_at_5=targets == quotes)
     return result
@@ -125,11 +196,14 @@ def summarize(results):
     if closed:
         summary["papers"] = dict(n=len(closed),
                                  **{k: sum(r[k] for r in closed) for k in (
+                                     "hit_at_1", "supported_at_1", "excerpt_at_1",
                                      "hit_at_5", "all_at_5", "cited_at_5", "supported_at_5",
-                                     "found", "linked", "quoted", "targets")})
+                                     "excerpt_at_5", "found", "linked", "quoted", "excerpted", "targets")})
     if examples:
         summary["illustrative_only"] = dict(n=len(examples),
+                                            example_hit_at_1=sum(r["hit_at_1"] for r in examples),
                                             example_hit_at_5=sum(r["hit_at_5"] for r in examples),
+                                            excerpted=sum(r["excerpted"] for r in examples),
                                             linked=sum(r["linked"] for r in examples),
                                             quoted=sum(r["quoted"] for r in examples))
     if counts:
@@ -151,13 +225,18 @@ def evaluate(dataset, root, folder, split="all", *, local_embed=False):
     root = Path(root).resolve()
     folder = Path(folder).resolve()
     papers, inputs = records(folder, root.parent / ".cache/bibliography.sqlite3")
-    if inputs != dataset["inputs"]:
-        raise ValueError("registry or bibliography changed; regenerate the benchmark")
-    cases = [c for c in dataset["cases"] if split == "all" or c["split"] == split]
-    for case in cases:
-        for r in case["expected"]["evidence"]:
-            if r["field"] == "review.md" and r != review_quote(folder, r["slug"], r["section"]):
-                raise ValueError("review evidence changed; regenerate the benchmark")
+    if isinstance(dataset, list):
+        items = _independent(dataset)
+    elif isinstance(dataset, dict) and isinstance(dataset.get("cases"), list):
+        if inputs != dataset.get("inputs"):
+            raise ValueError("registry or bibliography changed; regenerate the benchmark")
+        items = dataset["cases"]
+    else:
+        raise ValueError("expected a benchmark object or an independent question list")
+    cases = [c for c in items if split == "all" or c["split"] == split]
+    if not cases:
+        raise ValueError("no questions in selected split")
+    _check_cases(cases, folder, papers)
     active = snapshots.resolve(root)
     snapshot_id = active.name if active != root else None
     scope = {"snapshot_id": snapshot_id} if snapshot_id else {}

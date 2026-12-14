@@ -139,8 +139,8 @@ class KnowledgeGraphHandler(SimpleHTTPRequestHandler):
         except Exception:
             return json_error(500, "대화 요청을 처리하지 못했습니다. 그래프와 모델 상태를 확인해 주세요.")
 
-    def _stream_answer(self, request):
-        """A single close-delimited POST. The plan is consumed exactly once."""
+    def _stream_answer(self, request, *, planning=False):
+        """Send preliminary review matches during planning and verified claims during answering."""
         started = False
         scope = request.get("scope") or {}
         revision = None
@@ -169,10 +169,36 @@ class KnowledgeGraphHandler(SimpleHTTPRequestHandler):
             first = next(({"id": p["id"], "label": p["label"]} for p in papers if p.get("label")), None)
             emit("evidence", paper_count=len(papers), first=first)
 
+        def candidates(citations):
+            # Only public review excerpts selected by GraphCorpus, never
+            # prompt text, attached files, source JSON or model output.
+            papers = []
+            for item in citations:
+                if item.get("kind") != "paper" or not item.get("label") or not item.get("excerpt"):
+                    continue
+                text = item["excerpt"]
+                paper = {"label": item["label"][:300],
+                         "excerpt": text if len(text) <= 320 else text[:319] + "…"}
+                if re.fullmatch(r"/papers/[^/?#]+/index\.html", item.get("url") or ""):
+                    paper["url"] = item["url"]
+                papers.append(paper)
+                if len(papers) == 3:
+                    break
+            if papers:
+                emit("candidates", papers=papers)
+
         try:
             if not isinstance(scope, dict):
                 raise ChatError(400, "그래프 범위를 확인해 주세요.")
             revision = corpus.revision(scope)
+            if planning:
+                result = self.chat_service.plan(request, on_candidates=candidates,
+                    inline_graph=self.headers.get("Prefer") == "return=representation")
+                if result.get("provider") == "kg" and result.get("status") == "completed":
+                    paper_refs.enrich(self.papers_root, result)
+                    result = self.server.outputs.register(request.get("question", ""), result)
+                emit("complete", result=result)
+                return
             answer = self.chat_service.answer(request, on_evidence=evidence)
             for event, fields in _chat_sections(answer):
                 emit(event, **fields)
@@ -256,9 +282,10 @@ class KnowledgeGraphHandler(SimpleHTTPRequestHandler):
             response = self.server.outputs.request(self.path, json.loads(body))
         elif is_files:
             response = self._chat_files_response(body)
-        elif (self.path == "/api/chat" and self.headers.get("Accept", "").strip().lower() == CHAT_STREAM
+        elif (self.path in {"/api/chat", "/api/chat/plan"}
+              and self.headers.get("Accept", "").strip().lower() == CHAT_STREAM
               and isinstance(self.chat_service, ChatService)):
-            return self._stream_answer(json.loads(body))
+            return self._stream_answer(json.loads(body), planning=self.path == "/api/chat/plan")
         elif is_chat:
             response = self._chat_response("POST", self.path, body,
                                            inline_graph=self.headers.get("Prefer") == "return=representation")
