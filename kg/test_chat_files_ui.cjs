@@ -40,7 +40,7 @@ const base=process.env.KG_TEST_URL || 'http://127.0.0.1:8888';
       assert.ok(!body.question.includes('/Users/'),'Absolute path must not reach the plan');
       assert.ok(!JSON.stringify(body.history).includes('/Users/'),'Absolute path must not reach the plan history');
       const names=(body.attachments || []).map(()=>'첨부 자료');
-      return json(route,{plan_id:'plan'+String(plans.length).padStart(28,'0'),status:'planned',provider:'local',plan:names.length
+      return json(route,{snapshot_id:body.scope.snapshot_id,plan_id:'plan'+String(plans.length).padStart(28,'0'),status:'planned',provider:'local',plan:names.length
         ?{source:'model',route:'whole-kg-and-files',title:'첨부파일 질문',goal:'첨부한 자료와 그래프 연구의 차이',method:'비교',
           reviewed:['지식그래프 전체에서 찾은 근거 2건','그래프 집계',...names.map(name=>'첨부파일 ‘'+name+'’')],
           scope:'검토한 근거 2건 중 계획이 고른 1건은 그대로 쓰고 나머지는 뺌. 첨부파일 발췌도 근거로 씀.',
@@ -56,7 +56,7 @@ const base=process.env.KG_TEST_URL || 'http://127.0.0.1:8888';
       assert.ok(!body.question.includes('/Users/'),'Absolute path must not reach chat/web search');
       assert.ok(!JSON.stringify(body.history).includes('/Users/'),'Absolute path must not reach follow-up history');
       assert.ok(!body.question.includes('@"'),'Relative file references must be removed');
-      return json(route,{answer:'첨부 근거를 확인했습니다. [G2]',citations:[{id:'G2',kind:'file',node_id:null,label:'첨부 자료',excerpt:'확인된 내용'}],
+      return json(route,{snapshot_id:body.scope.snapshot_id,answer:'첨부 근거를 확인했습니다. [G2]',citations:[{id:'G2',kind:'file',node_id:null,label:'첨부 자료',excerpt:'확인된 내용'}],
         provider:'local',model:'mock-model',context:{attachments:body.attachments?.length?[{name:'첨부 자료',chars:42,partial:true}]:[]}});
     }
     throw new Error('Unexpected mutation: '+url.pathname);

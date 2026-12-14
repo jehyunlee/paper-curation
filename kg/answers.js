@@ -366,6 +366,34 @@
     }
     return frame;
   }
+  function claimEvidence(view,citations,full) {
+    if(!Array.isArray(view.claim_evidence))return null;
+    const sources=new Map((citations||[]).map(c=>[c.id,c.label]));
+    const items=view.claim_evidence.filter(item=>item && sources.has(item.source_id)
+      && /^G\d+:S[1-9]\d*$/.test(item.sentence_id)
+      && item.sentence_id.startsWith(item.source_id+':')
+      && typeof item.claim==='string' && typeof item.quote==='string');
+    if(!items.length)return null;
+    const block=tag('details','answer-links claim-evidence');
+    block.append(tag('summary','','주장별 근거 문장 '+items.length+'건'),
+      tag('p','answer-hint','문장 번호는 인용 자료의 발췌문 순서입니다. 정성적 해석은 인용 대목과 직접 대조해 주세요.'));
+    for(const item of items) {
+      const detail=tag('details','claim-passage');
+      detail.append(tag('summary','','['+item.sentence_id+'] '+item.claim));
+      const source=tag('p','answer-hint');
+      source.append(answerReferenceMark(item.source_id,view,citations,full),
+        document.createTextNode(' '+sources.get(item.source_id)));
+      detail.append(source,tag('blockquote','',item.quote));
+      for(const fact of Array.isArray(item.measurements)?item.measurements:[]) {
+        const labels=[fact.metric,String(fact.value)+(fact.unit||''),fact.direction];
+        if(fact.comparison?.length)labels.push('비교 대상 '+fact.comparison.join(', '));
+        if(fact.condition?.length)labels.push('조건 '+fact.condition.join(', '));
+        detail.append(tag('p','answer-hint',labels.filter(Boolean).join(' · ')));
+      }
+      block.append(detail);
+    }
+    return block;
+  }
   function figures(m,full) {
     const section=tag('div','answer-figures');
     // A figure made online leads. The evidence-linked SVG diagrams follow only under 오프라인 · SVG.
@@ -422,6 +450,8 @@
       section.append(f);
     }
     if(m.view.rows.length)section.append(table(m.view,full,m.citations));
+    const evidence=claimEvidence(m.view,m.citations,full);
+    if(evidence)section.append(evidence);
     return section;
   }
   function download(blob,filename) {
@@ -587,7 +617,7 @@
     return link;
   }
   function answerReferenceMark(id,view,citations,full) {
-    if(!view.landscape || full)return referenceMark(id);
+    if(full)return referenceMark(id);
     const source=citations?.find(item=>item.id===id),citation=tag('button','chat-citation','['+id+']');
     citation.type='button';citation.title=source?.label||id;
     citation.setAttribute('aria-label','['+id+'] '+(source?.label||'근거 보기'));

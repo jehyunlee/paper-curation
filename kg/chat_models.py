@@ -23,8 +23,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 if __package__:
-    from . import comparison, research, landscape_report, inquiry, insights, answer_plan
+    from . import comparison, research, landscape_report, inquiry, insights, answer_plan, claim_evidence
 else:
+    import claim_evidence
     import answer_plan
     import insights
     import inquiry
@@ -54,7 +55,8 @@ SLOW_EFFORTS = frozenset({"max", "ultra"})
 # does not hold; those are left out and counted. More means the answer is not grounded and is not shown.
 MAX_UNVERIFIED_SHARE = 0.25
 # Why a general answer's citations failed, by the most common kind among its unverifiable claims.
-CLAIM_REASONS = frozenset({"quote_not_found", "unknown_source", "citation_marker", "malformed_claim"})
+CLAIM_REASONS = frozenset({"quote_not_found", "unknown_source", "citation_marker", "malformed_claim",
+                           "measurement_mismatch"})
 # The longest claim text or quote the chat service shows (kg/chat.py checks every claim against it again).
 MAX_CLAIM_CHARS = 6000
 _HEADING = re.compile(r"\*\*[^*\n]+\*\*")
@@ -270,7 +272,9 @@ def _diagnostic_error_message(error, phase, run_id, *, logged, cause=None):
         return f"{cause} {reference} {run_id} ({phase}: {code}). 다른 모델로 자동 전환하지 않았습니다."
     # A ModelError carries a fixed, safe message that says more than its code.
     cause = str(error) if isinstance(error, ModelError) else causes.get(code, "모델 요청 처리 중 오류가 발생했습니다.")
-    if code == "evidence_invalid" and getattr(error, "reason", None) in CLAIM_REASONS:
+    if code == "evidence_invalid" and getattr(error, "reason", None) == "measurement_mismatch":
+        cause = "인용 문장과 지표·수치·비교 조건이 일치하지 않아 답변을 표시하지 않았습니다."
+    elif code == "evidence_invalid" and getattr(error, "reason", None) in CLAIM_REASONS:
         cause = ("답변 문단의 인용문 중 근거 원문에서 찾을 수 없는 것이 너무 많아 답변을 표시하지 않았습니다 "
                  f"(허용 {round(MAX_UNVERIFIED_SHARE * 100)}% 초과, 사유 {error.reason}).")
     return f"{cause} {reference} {run_id} ({phase}: {code}). 다른 모델로 자동 전환하지 않았습니다."
@@ -770,17 +774,41 @@ def _codex_sections(request):
 
 def _validated(data, schema, part):
     from text_task import _validate_claims
-    from lib.text_providers import _validate_schema_shape
+    from lib.text_providers import TextProviderError, _validate_schema_shape
     _validate_schema_shape(data, schema)
     sources = part["params"]["sources"]
     if part.get("landscape"):
         data = landscape_report.cited(data, sources)
     elif part.get("inquiry"):
-        data = inquiry.cited(data, part)
-    elif part.get("institution_survey"):
-        data = research.cited_report(data, sources)
-    elif part.get("paper_comparison"):
-        data = comparison.cited(data, sources)
+        try:
+            data = inquiry.cited(data, part)
+        except claim_evidence.UnsupportedMeasurement as exc:
+            error = TextProviderError("unsupported comparison measurement")
+            error.reason = "measurement_mismatch"
+            raise error from exc
+    elif part.get("institution_survey") or part.get("paper_comparison"):
+        raw = data["claims"]
+        pair = part.get("paper_comparison")
+        data = comparison.cited(data, sources) if pair else research.cited_report(data, sources)
+        full = {s["id"]: s["text"] for s in sources}
+        for row, claim in zip(raw, data["claims"]):
+            passages = {claim["source_id"]: claim["quote"]}
+            if pair:
+                passages["G3"] = claim["other_quote"]
+                fields = [(row["first"], {"G2": claim["quote"]}),
+                          (row["second"], {"G3": claim["other_quote"]}),
+                          (row["synthesis"], passages), (row["heading"], passages)]
+            else:
+                fields = [(row[key], passages) for key in ("heading", "text", "findings", "significance")]
+            links = []
+            for text, own in fields:
+                found = claim_evidence.evidence(text, own, originals=full)
+                if found is None:
+                    error = TextProviderError("unsupported measurement in cited passage")
+                    error.reason = "measurement_mismatch"
+                    raise error
+                links.extend(found)
+            claim["claim_evidence"] = claim_evidence.unique(links)
     else:
         return _verified(data, sources)
     return _validate_claims(data, sources)
@@ -817,6 +845,13 @@ def _verified(data, sources):
         elif not quoted(claim["quote"], index[claim["source_id"]]):
             failures["quote_not_found"] += 1
         else:
+            links = claim_evidence.evidence(text, {claim["source_id"]: claim["quote"]}, originals=index)
+            if links is None:
+                failures["measurement_mismatch"] += 1
+                continue
+            # A verbatim answer already shows its own quotation.
+            if links and (text != claim["quote"] or any(item["measurements"] for item in links)):
+                claim = {**claim, "claim_evidence": links}
             if heading and not _HEADING.fullmatch(first):
                 claim = {**claim, "text": heading + "\n" + claim["text"]}
             heading = None
@@ -1114,7 +1149,7 @@ def _triage(request, generate, deadline, *, run_id=None):
 
     with ThreadPoolExecutor(max_workers=1 if provider == "local" else LANDSCAPE_WORKERS) as pool:
         results = list(pool.map(run, prepared))
-    return landscape_report.merge_triage(results), spent["calls"]
+    return landscape_report.merge_triage(results, request), spent["calls"]
 
 
 def _remote(request, generate, *, run_id=None):

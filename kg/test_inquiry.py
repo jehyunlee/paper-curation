@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from kg import chat, chat_models, inquiry
 from kg.build_knowledge_graph import browser_views
@@ -92,6 +93,60 @@ class InquiryTests(unittest.TestCase):
         s, refs, ctx = self.search("Example Lab의 최근 2년간 연구 동향은?")
         self.assertEqual(ctx["retrieval"], "institution-survey")
         self.assertEqual([r["date"] for r in refs[1:]], ["2024", "2025"])
+
+    def test_ranking_filters_papers_before_grouping_by_institution(self):
+        for period, years in (
+            ("2024년", ["2024"]),
+            ("2023~2025년", ["2023", "2024", "2025"]),
+            ("2023년부터 2025년까지", ["2023", "2024", "2025"]),
+            ("2023년과 2025년", ["2023", "2025"]),
+            ("최근 2년", ["2024", "2025"]),
+        ):
+            # An unrelated, newer weather paper must not anchor the recent window.
+            with self.subTest(period=period), patch.object(
+                inquiry.research, "_metadata", return_value={"e": ("2030", "", "")}
+            ):
+                _, refs, ctx = self.search(period + " 단백질 분야에서 가장 활발한 기관은?")
+                self.assertEqual(ctx["retrieval"], "ranking")
+                self.assertEqual(ctx["filter_years"], years)
+                self.assertEqual(ctx["ranking"], [["1", "Example Lab", str(len(years))]])
+                self.assertCountEqual([r["date"] for r in refs[1:]], years)
+
+    def test_year_scopes_institution_survey_and_method_recommendations(self):
+        for question, route in (
+            ("Example Lab의 2024년 연구 성과", "institution-survey"),
+            ("2024년 단백질 구조 예측을 하기 위한 최선의 방법", "method"),
+        ):
+            with self.subTest(question=question):
+                _, refs, ctx = self.search(question)
+                self.assertEqual(ctx["retrieval"], route)
+                self.assertEqual(ctx["filter_years"], ["2024"])
+                self.assertEqual(ctx["matched_count"], 1)
+                self.assertEqual([r["date"] for r in refs[1:]], ["2024"])
+
+    def test_transfer_requires_donor_papers_from_the_same_period(self):
+        subject = "단백질 구조 예측을 해결하기 위해 다른 분야에서 활용할 수 있는 아이디어는?"
+        _, refs, ctx = self.search("2025년 " + subject)
+        self.assertEqual(ctx["retrieval"], "transfer")
+        self.assertEqual({r["date"] for r in refs[1:]}, {"2025"})
+        self.assertTrue(ctx["evidence_groups"]["타 분야"])
+        # There is a 2024 target paper, but the weather example is from 2025.
+        result = self.service.answer({"question": "2024년 " + subject})
+        self.assertEqual(result["status"], "insufficient-data")
+        self.assertFalse(self.runtime.calls)
+
+    def test_missing_year_never_falls_back_to_all_years_or_calls_model(self):
+        for question in (
+            "2017년 단백질 분야에서 가장 활발한 기관은?",
+            "2017년 단백질 구조 예측을 하기 위한 최선의 방법",
+            "Example Lab의 2017년 연구 성과",
+        ):
+            with self.subTest(question=question):
+                calls_before = len(self.runtime.calls)
+                result = self.service.answer({"question": question})
+                self.assertEqual(result["status"], "insufficient-data")
+                self.assertFalse(result["citations"])
+                self.assertEqual(len(self.runtime.calls), calls_before)
 
     def test_grouped_evidence_is_not_interchangeable(self):
         question = "단백질과 날씨의 비교/대조 분석"

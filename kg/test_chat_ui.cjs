@@ -19,7 +19,7 @@ const live=survey || compare || landscape || process.argv.includes('--live-local
   page.on('pageerror',error=>errors.push(error.message));
   const json=(route,value,status=200)=>route.fulfill({status,contentType:'application/json',body:JSON.stringify(value)});
   // Echoes back what the browser asked for, the way the server's response reports the settings it used.
-  const answer=(body={})=>({answer:'선택한 논문의 확인된 근거입니다. [G2]\n\n<script>window.__unsafe=true</script>',citations:[citation],
+  const answer=(body={})=>({snapshot_id:body.scope?.snapshot_id,answer:'선택한 논문의 확인된 근거입니다. [G2]\n\n<script>window.__unsafe=true</script>',citations:[citation],
     provider:body.provider||'local',model:'test-model',settings:{max_output_tokens:body.provider==='google'?16384:body.max_output_tokens ?? null,
       calls:body.provider==='google'?2:1,sections:1,effort:body.effort ?? null,
       ...(body.provider==='google'?{estimated_cost_usd:0.00001234,cost_basis:'upper_estimate'}:
@@ -83,9 +83,10 @@ const live=survey || compare || landscape || process.argv.includes('--live-local
       plans.push(body);
       if (holdPlan) {holdPlan=false;heldPlan=route;return;}
       if (mode==='plan-error') return json(route,{error:'답변 계획을 세우지 못했습니다.'},502);
-      if (mode==='plan-failed') return json(route,{plan_id:planId(plans.length),status:'planned',provider:body.provider||'local',
+      if (mode==='stale-plan') return json(route,{snapshot_id:'other-version',plan_id:planId(plans.length),plan:planCard});
+      if (mode==='plan-failed') return json(route,{snapshot_id:body.scope.snapshot_id,plan_id:planId(plans.length),status:'planned',provider:body.provider||'local',
         plan:{...planCard,source:'keywords',goal:'',queries:[],groups:[],checks:[],outline:[],failure:planFailure}});
-      return json(route,{plan_id:planId(plans.length),status:'planned',provider:body.provider||'local',plan:planCard});
+      return json(route,{snapshot_id:body.scope.snapshot_id,plan_id:planId(plans.length),status:'planned',provider:body.provider||'local',plan:planCard});
     }
     if (url.pathname==='/api/chat' && request.method()==='POST') {
       const {plan_id:id,...body}=request.postDataJSON();
@@ -99,11 +100,12 @@ const live=survey || compare || landscape || process.argv.includes('--live-local
           {id:'W2',label:'unsafe',url:'javascript:alert(1)',excerpt:'forbidden'}]}}});
       if (holdNext) {holdNext=false;held=route;return;}
       if (mode==='error') return json(route,{error:'모델 응답에 실패했습니다. 잠시 후 다시 시도해 주세요.'},502);
+      if (mode==='stale-answer') return json(route,{...answer(body),snapshot_id:'other-version'});
       if (mode==='comparison') return json(route,{...answer(body),answer:'두 연구의 검증 방식을 비교합니다. [G2]',
         context:{shared_nodes:[{node_id:'n32',label:'공통 기관'}, {node_id:'invalid',label:'누락'}]}});
       if (mode==='survey') return json(route,{...answer(body),answer:'**연구 동향**\n'+('연구 결과와 한계를 비교합니다. [G2]\n\n').repeat(80),
         context:{additional_papers:[{node_id:'n32',label:'추가 후보',affiliations:['Google DeepMind'],url:'/papers/extra/index.html'}]}});
-      if (mode==='insufficient') return json(route,{answer:'현재 그래프에서 답할 근거가 충분하지 않습니다.',citations:[],status:'insufficient-data'});
+      if (mode==='insufficient') return json(route,{snapshot_id:body.scope.snapshot_id,answer:'현재 그래프에서 답할 근거가 충분하지 않습니다.',citations:[],status:'insufficient-data'});
       if (mode==='plan-failed') {
         const reply=answer(body);
         return json(route,{...reply,settings:{...reply.settings,plan_calls:2,plan_failed:true}});
@@ -307,6 +309,7 @@ const live=survey || compare || landscape || process.argv.includes('--live-local
       assert.equal(requests.length,1);
       assert.equal(plans.length,1,'A waiting question is not planned again');
       assert.equal(requests[0].scope.selected_id,selected.selected_id);
+      assert.equal(requests[0].scope.snapshot_id,selected.snapshot_id);
       assert.equal(requests[0].scope.mode,'overview');
       // The dials the server published for this provider are already in the first request.
       assert.equal(requests[0].effort,'low');
@@ -400,7 +403,7 @@ const live=survey || compare || landscape || process.argv.includes('--live-local
       await waitText('#chatPending','답변 계획을 세우고');
       await page.click('#chatStop');await done();
       assert.ok(heldPlan,'The plan request is held');
-      await json(heldPlan,{plan_id:planId(plans.length),status:'planned',provider:'local',plan:planCard}).catch(()=>{});heldPlan=null;
+      await json(heldPlan,{snapshot_id:plans.at(-1).scope.snapshot_id,plan_id:planId(plans.length),status:'planned',provider:'local',plan:planCard}).catch(()=>{});heldPlan=null;
       await page.waitForTimeout(300);
       assert.equal(requests.length,4);
       assert.equal(await planBox.count(),3);
@@ -608,6 +611,16 @@ const live=survey || compare || landscape || process.argv.includes('--live-local
       await ask('기본 모드 확인');await done();
       assert.equal('web_search' in requests.at(-1),false);
       await page.click('#chatNew');
+      const beforeStale=requests.length;
+      for (mode of ['stale-plan','stale-answer']) {
+        await ask('버전 교체 확인');await done();
+        await waitText('#chatError','지식그래프 버전');
+        assert.equal(requests.length,beforeStale+Number(mode==='stale-answer'));
+        assert.equal(await page.locator('.chat-message').count(),0);
+        assert.equal(await page.inputValue('#chatQuestion'),'버전 교체 확인');
+        await page.click('#chatNew');
+      }
+      mode='ok';
       await page.setViewportSize({width:390,height:844});
       assert.equal(await page.locator('.right-sidebar').evaluate(el=>el.scrollWidth<=el.clientWidth+1),true);
       await page.locator('.right-sidebar').screenshot({path:path.join(__dirname,'chat-mobile-verified.png')});

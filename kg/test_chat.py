@@ -416,7 +416,7 @@ class ChatTests(unittest.TestCase):
         nodes = [p, {"id": "i1", "kind": "institution", "label": "Lab One"},
                  {"id": "i2", "kind": "institution", "label": "Lab Two"},
                  {"id": "kr", "kind": "country", "label": "Korea"}]
-        edges = [{"source": "p", "target": key, "relation": "affiliated_with"} for key in ("i1", "i2")]
+        edges = [{"source": "p", "target": key, "relation": "affiliated_with", "provenance": ["pdf"]} for key in ("i1", "i2")]
         edges += [{"source": key, "target": "kr", "relation": "located_in"} for key in ("i1", "i2")]
         self.set_graph(nodes, edges)
         sources, citations, context = self.corpus.retrieve("어떤 기관과 국가에 논문이 많이 연결되어 있나요?", [], {"mode": "geography"})
@@ -479,9 +479,9 @@ class ChatTests(unittest.TestCase):
         claim = {"text": "이 범위의 그래프 집계입니다.", "source_id": "G1", "quote": '"논문 수": '}
         self.runtime.response = {"status": "completed", "model": "test-model", "data": {"claims": [claim]},
                                  "unverified_claims": 2}
-        self.assertEqual(self.service.answer({"question": "논문 수"})["settings"]["unverified_claims"], 2)
+        self.assertEqual(self.service.answer({"question": "논문 수를 근거로 분야를 설명해 줘"})["settings"]["unverified_claims"], 2)
         self.runtime.response = {**self.runtime.response, "unverified_claims": 0}
-        self.assertNotIn("unverified_claims", self.service.answer({"question": "논문 수"})["settings"])
+        self.assertNotIn("unverified_claims", self.service.answer({"question": "논문 수를 근거로 분야를 설명해 줘"})["settings"])
 
     def test_the_service_and_the_worker_apply_the_same_citation_rule(self):
         import unicodedata

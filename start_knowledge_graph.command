@@ -38,6 +38,15 @@ done
 [[ -f "$KG_REPO/kg/serve.py" ]] || kg_fail "KG 서버 파일을 찾을 수 없습니다: $KG_REPO/kg/serve.py"
 cd "$KG_REPO" || kg_fail "paper-curation 디렉토리를 찾을 수 없습니다: $KG_REPO"
 
+# Only the desktop launcher opts into local query embeddings on machines
+# already provisioned for offline search. The server validates model and data.
+if [[ -r docs/_cross/_search_index.offline.json && -r docs/_cross/_search_index_offline_emb.bin ]]; then
+  export KG_LOCAL_EMBED="${KG_LOCAL_EMBED:-1}"
+fi
+
+print -- "KG 생성본과 최신 논문·서지 자료를 대조합니다."
+"$KG_PYTHON" "$KG_REPO/kg/build_knowledge_graph.py" --refresh || kg_fail "KG 갱신에 실패했습니다. 기존 생성본은 유지됩니다."
+
 "$KG_PYTHON" "$KG_REPO/kg/serve.py" --port "$KG_PORT" --probe >/dev/null
 KG_PROBE=$?
 case "$KG_PROBE" in
@@ -47,20 +56,11 @@ case "$KG_PROBE" in
     exit 0
     ;;
   3)
-    open "$KG_URL"
-    print -- "기존 KG 정적 서버를 열었습니다: $KG_URL"
-    print -- "로컬 논문 리뷰까지 열려면 기존 서버 창에서 Ctrl-C로 종료한 후 이 바로가기를 다시 실행하세요."
-    exit 0
+    kg_fail "기존 KG 서버가 새 그래프 버전을 지원하지 않습니다. 기존 서버 창에서 Ctrl-C로 종료한 뒤 바로가기를 다시 실행하세요."
     ;;
   5) ;;
   *) kg_fail "8888 포트를 다른 프로그램이 사용 중입니다. 해당 프로그램을 확인한 뒤 다시 실행해 주세요. 기존 서버는 종료하지 않았습니다." ;;
 esac
-
-if [[ ! -f "$KG_REPO/kg/catalog.json" ]]; then
-  print -- "그래프 화면에 필요한 데이터를 준비합니다."
-  "$KG_PYTHON" "$KG_REPO/kg/build_knowledge_graph.py" --output "$KG_REPO/kg" || kg_fail "그래프 데이터를 만들지 못했습니다. 위 오류를 확인해 주세요."
-  [[ -f "$KG_REPO/kg/catalog.json" ]] || kg_fail "KG catalog.json이 생성되지 않았습니다. 그래프 빌더를 확인해 주세요."
-fi
 
 print -- "Paper Curation Knowledge Graph 서버를 시작합니다."
 print -- "브라우저 주소: $KG_URL"

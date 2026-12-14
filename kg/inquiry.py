@@ -8,14 +8,18 @@ import re
 import json
 
 if __package__:
-    from . import comparison, landscape, research, answer_text
+    from . import period, works, comparison, institutions, landscape, research, answer_text, claim_evidence
 else:
+    import claim_evidence
+    import period
+    import works
     import comparison
+    import institutions
     import landscape
     import research
     import answer_text
 
-YEAR = re.compile(r"(?<!\d)(?:19|20)\d\d(?!\d)")
+YEAR = period.YEAR
 RANK = re.compile(r"가장|최다|제일|상위|최고|선도|순위|랭킹|활발|top\b|leading", re.I)
 ORG = re.compile(r"기관|대학|연구소|기업|연구팀|institution|universit|organization", re.I)
 TRANSFER = re.compile(
@@ -96,7 +100,7 @@ def classify(question):
 
 
 def _terms(text):
-    text = YEAR.sub(" ", text)
+    text = period.subject(text)
     text = re.sub(r"(?:다른\s*)?(?:년|연)도(?:와의|와|의|별)?(?=\s|[?.!)]|$)", " ", text)
     text = re.sub(
         r"(?:비교|분석|정리|설명|요약|대조|알려)(?:해|해줘|해주세요|하세요|해서|하라|줘|주세[요])?(?=\s|[?.!/]|$)",
@@ -155,34 +159,23 @@ def _score(node, terms, scientist, science):
     return 2 if len(terms) == 1 and any(pat.search(text) for pat in patterns) else 0
 
 
-def _affiliations(view, eligible):
-    nodes = view["nodes"]
-
-    def parents(k):
-        return [
-            e["target"]
-            for e in view["adjacent"].get(k, ())
-            if e["source"] == k
-            and e["relation"] == "part_of"
-            and nodes[e["target"]]["kind"] in {"institution", "institution_parent"}
-        ]
-
-    members, labels = defaultdict(set), {}
+def _affiliations(view, eligible, countries=()):
+    directory = institutions.Directory(view)
+    members = defaultdict(set)
+    ancestors = {}
     for k in eligible:
         for e in view["adjacent"].get(k, ()):
             if e["source"] != k or e["relation"] != "affiliated_with":
                 continue
             key = e["target"]
-            if nodes[key]["kind"] not in {"institution", "institution_parent"}:
+            if key not in directory.identity or not research.confirmed(e):
                 continue
-            if not research.confirmed(e):
-                continue
-            for org in parents(key) or [key]:
-                name = nodes[org]["label"]
-                canonical = research._institution(name)
-                members[canonical].add(k)
-                labels[canonical] = min(labels.get(canonical, name), name, key=len)
-    return sorted(((labels[n], s) for n, s in members.items()), key=lambda x: (-len(x[1]), x[0]))
+            if key not in ancestors:
+                ancestors[key] = directory.roots(key)
+            for org in ancestors[key]:
+                if not countries or directory.country.get(org) in countries:
+                    members[org].add(k)
+    return sorted(((directory.label(n), s) for n, s in members.items()), key=lambda x: (-len(x[1]), x[0]))
 
 
 def _rank(groups):
@@ -203,7 +196,7 @@ def _domain(node):
 
 def retrieve(corpus, view, question, selected, context, kind, limit, budget):
     """Find the two populations independently. Counts never come from the model."""
-    if not kind:
+    if not kind or (kind == "year" and not period.explicit(question)):
         return None
     nodes = view["nodes"]
     names = comparison._names(question) if kind == "contrast" else None
@@ -215,17 +208,49 @@ def retrieve(corpus, view, question, selected, context, kind, limit, budget):
         kind == "contrast" and (not names or terms[0] == terms[1])
     ):
         return None
-    venue = next((v for v, pat in landscape.VENUES.items() if landscape._alias(pat).search(question)), None)
-    org = research._intent(view, question, selected) if kind == "year" else None
+    conferences = [v for v, pat in landscape.VENUES.items() if landscape._alias(pat).search(question)]
+    venue = " · ".join(conferences)
+    org = research._intent(view, question, selected, purpose=kind) if kind in {"year", "ranking"} else None
+    if org and not org[1]:
+        context.update(retrieval=kind, plan_error=org[0], matched_count=0)
+        return [], [], context
     allowed = research._publications(view, org[1])[0] if org else None
-    if org:
+    countries = set()
+    if kind == "ranking" and not org:
+        words = set(research._norm(question).split()) | terms[0]
+        before = words.copy()
+        countries = institutions.ranking_countries(words, view)
+        terms[0].difference_update(before - words)
+    if countries:
+        context["filter_countries"] = sorted(countries)
+    if org and kind == "ranking":
+        terms[0] &= org[2]
+    elif org:
         terms[0] = {t for t in org[2] if not YEAR.search(t) and t not in NOISE}
+    track_filter = landscape._track(question)
     if venue:
-        terms[0].discard(venue.casefold())
-        terms[0] -= {"본회의", "워크숍", "발표된", "발표한"}
+        remove = {"본회", "본회의", "워크숍", "워크샵", "제외", "발표된", "발표한", "main", "track", "workshop", "nips"}
+        for v in conferences:
+            remove.add(v.casefold())
+            for mention in landscape._alias(landscape.VENUES[v]).finditer(question):
+                remove.update(research._norm(mention[0]).split())
+        for term_set in terms:
+            term_set.difference_update(remove)
+
+    def screen(node, date, pub, type_):
+        if not conferences:
+            return date, pub
+        header = landscape._header(corpus, node)
+        for name in conferences:
+            track, yr = landscape._venue(node, pub if type_ != "preprint" else "", date[:4], header, name)
+            if track in {"본회의", "워크숍"} and (not track_filter or track_filter == track):
+                return yr, name + " · " + track
+        return None
+
     records = research._metadata(corpus.root, {n.get("slug") for n in nodes.values() if n["kind"] == "paper"})
     dates, venues, groups = {}, {}, defaultdict(list)
-    years = list(dict.fromkeys(YEAR.findall(question)))
+    years = period.explicit(question)
+    matches = []
     seen = set()
     for key, node in nodes.items():
         if node["kind"] != "paper" or allowed is not None and key not in allowed:
@@ -242,18 +267,23 @@ def retrieve(corpus, view, question, selected, context, kind, limit, budget):
         if not any(scores):
             continue
         date = date or research._date(node.get("date"))
-        if venue:
-            track, yr = landscape._venue(
-                node, pub if type_ != "preprint" else "", date[:4], landscape._header(corpus, node), venue
-            )
-            if track not in {"본회의", "워크숍"} or any(
-                t in question and t != track for t in ("본회의", "워크숍")
-            ):
-                continue
-            date, pub = yr, venue + " · " + track
-        identity = re.sub(r"^https?://(?:dx\.)?doi.org/", "", node.get("doi", "").lower()) or research._norm(
-            node["label"]
-        )
+        evidence = screen(node, date, pub, type_)
+        if evidence is None:
+            continue
+        date, pub = evidence
+        matches.append((key, date, pub, scores))
+    compare_adjacent = (kind == "year" and len(years) == 1
+                        and re.search(r"다른\s*연도|전년|직전|인접|비교|대비|compare|versus", question, re.I)
+                        and not re.search(r"부터|이후|이전|까지|since", question, re.I))
+    window = None if compare_adjacent else period.resolve(question, [row[1] for row in matches], context)
+    if kind == "year" and window and years:
+        years += [year for year in window if year not in years]
+    if venue:
+        context.update(filter_venue=venue, filter_track=track_filter)
+    for key, date, pub, scores in matches:
+        if window is not None and date[:4] not in window:
+            continue
+        identity = works.key(nodes[key])
         if identity in seen:
             continue
         seen.add(identity)
@@ -261,7 +291,7 @@ def retrieve(corpus, view, question, selected, context, kind, limit, budget):
         for i, score in enumerate(scores):
             if score:
                 groups[i].append((score, key))
-    if kind == "contrast" and (not groups[0] or not groups[1]):
+    if kind == "contrast" and window is None and (not groups[0] or not groups[1]):
         return None
     context.update(retrieval=kind, answer_plan=GOALS[kind][0], matched_count=len(dates))
 
@@ -269,30 +299,36 @@ def retrieve(corpus, view, question, selected, context, kind, limit, budget):
         context["plan_error"] = reason
         return [], [], context
 
-    if not groups[0]:
-        return missing("지정한 범위에서 목표에 맞는 논문을 확인할 수 없어 결론을 유보함.")
+    if not groups[0] or (kind == "contrast" and not groups[1]):
+        return missing(period.describe(context) + "지정한 범위에서 목표에 맞는 논문을 확인할 수 없어 결론을 유보함.")
     ordered = [
         sorted(group, key=lambda item: (-item[0], -int(dates[item[1]][:4] or 0), item[1]))
         for group in (groups[i] for i in range(len(queries)))
     ]
     candidates = [k for _, k in ordered[0]]
-    scope = f"검색 범위에서 주제에 부합한 고유 논문 {len(dates):,}편 확인."
+    scope = period.describe(context) + f"검색 범위에서 주제에 부합한 고유 논문 {len(dates):,}편 확인."
+    if venue:
+        scope += " · ".join(filter(None, (venue, track_filter))) + " 범위. "
     sides = {}
     if kind == "year":
         counts = Counter(dates[k][:4] for k in candidates if dates[k])
-        if not counts[years[0]]:
+        target = next((y for y in years if counts[y]), None)
+        if not target:
             return missing(f"{years[0]}년 자료가 없어 해당 연도 동향을 판단하기 어려움.")
-        target = years[0]
-        comparison_years = years[1:] or [str(int(target) - 1), str(int(target) + 1)]
+        comparison_years = [y for y in years if y != target] or [str(int(target) - 1), str(int(target) + 1)]
         if len(years) == 1 and re.search(r"전년|직전|이전\s*연도", question):
             comparison_years = comparison_years[:1]
         available = [y for y in comparison_years if counts[y]]
-        if len(years) == 1 and len(comparison_years) > 1 and not available:
+        if not compare_adjacent and len(years) == 1:
+            available = []
+        if compare_adjacent and len(comparison_years) > 1 and not available:
             available = sorted((y for y in counts if y != target), key=lambda y: abs(int(target) - int(y)))[
                 :1
             ]
-        report_years = sorted(set([target] + (years[1:] or available)))
+        report_years = sorted(set(years + available))
+        context["filter_years"] = report_years
         context["year_counts"] = {y: counts[y] for y in report_years}
+        context["matched_count"] = sum(context["year_counts"].values())
         scope = (
             " · ".join(f"{y}년 {counts[y]:,}편" for y in report_years)
             + ". 서지 연도가 확인된 소장 논문 수로 전체 출판 동향과 차이가 있을 수 있음."
@@ -305,10 +341,12 @@ def retrieve(corpus, view, question, selected, context, kind, limit, budget):
                 for k in row
                 if k
             ]
-        else:
+        elif compare_adjacent or len(years) > 1:
             scope += " 비교 연도 자료 미확인으로 연도 간 증감 판단 유보."
     elif kind == "ranking":
-        ranked = _affiliations(view, candidates)
+        ranked = _affiliations(view, candidates, countries)
+        if countries:
+            scope += " · ".join(sorted(countries)) + " 소재 기관으로 제한함. "
         if not ranked:
             return missing("해당 분야에서 논문별로 소속을 확인할 수 없어 기관 순위를 매기지 않음.")
         rows = _rank(ranked)
@@ -359,7 +397,14 @@ def retrieve(corpus, view, question, selected, context, kind, limit, budget):
                 or (domain in landscape.DOMAINS and field not in landscape.DOMAINS)
             ):
                 continue
-            dates[key], venues[key] = date or research._date(node.get("date")), pub
+            evidence = screen(node, date or research._date(node.get("date")), pub, type_)
+            if evidence is None or works.key(node) in seen:
+                continue
+            date, pub = evidence
+            if window is not None and date[:4] not in window:
+                continue
+            dates[key], venues[key] = date, pub
+            seen.add(works.key(node))
             donors[field].append(key)
         if not donors:
             return missing("현재 검색 범위 안에서 같은 병목을 다룬 다른 분야의 연구를 확인하지 못함.")
@@ -503,6 +548,28 @@ def prompt(request):
     )
 
 
+def _statement(fields, groups):
+    return ("**" + fields[0] + "**\n" + "\n".join(
+        ((name + " · ") if len(groups) > 1 else "") + finding
+        for name, finding in zip(groups, fields[1:-1])) + "\n" + fields[-1])
+
+
+def _check_fields(fields, groups, ids, sources):
+    """Each finding cites its own group. A conclusion may cite either group."""
+    if len(ids) != len(groups) or any(sid not in group for sid, group in zip(ids, groups.values())):
+        raise ValueError("inconsistent comparison sources")
+    passages = {sid: sources[sid] for sid in ids}
+    links = []
+    for i, field in enumerate(fields):
+        own = {ids[i-1]: sources[ids[i-1]]} if 0 < i <= len(ids) else passages
+        matches = claim_evidence.evidence(field, own)
+        if matches is None:
+            raise claim_evidence.UnsupportedMeasurement("unsupported comparison measurement")
+        if i or any(item["measurements"] for item in matches):
+            links.extend(matches)
+    return links
+
+
 def cited(data, request):
     sources = {s["id"]: s["text"] for s in request["params"]["sources"]}
     groups = request["inquiry"]["groups"]
@@ -521,23 +588,14 @@ def cited(data, request):
             or any(re.search(r"\[[ABGS]\d+\]|…|\.{3}", x) for x in fields)
         ):
             raise ValueError("unverified inquiry")
-        text = (
-            "**"
-            + fields[0]
-            + "**\n"
-            + "\n".join(
-                ((name + " · ") if len(ids) > 1 else "") + finding
-                for name, finding in zip(groups, fields[1:-1])
-            )
-            + "\n"
-            + fields[-1]
-        )
+        _check_fields(fields, groups, ids, sources)
         claims.append(
             {
                 "source_id": ids[0],
-                "text": text,
+                "text": _statement(fields, groups),
                 "quote": sources[ids[0]],
                 "columns": fields,
+                "column_refs": ids,
                 "support": {sid: sources[sid] for sid in ids},
             }
         )
@@ -551,17 +609,21 @@ def compose(sources, citations, context, claims):
     used = {"G1"}
     lines = ["**분석 범위**\n" + index["G1"] + " [G1]"]
     rows = []
+    links = []
     for claim in claims:
         evidence = claim["support"]
         cells = claim["columns"]
+        ids = claim.get("column_refs", list(evidence))
         if (
             len(cells) != len(groups) + 2
-            or not all(any(s in group for s in evidence) for group in groups.values())
+            or set(ids) != set(evidence) or not ids or claim["source_id"] != ids[0]
+            or claim["quote"] != index[ids[0]] or claim["text"] != _statement(cells, groups)
             or any(k == "G1" or v != index[k] for k, v in evidence.items())
             or re.search(r"\[G\d+\]", claim["text"])
             or len(claim["text"]) > 6000
         ):
             raise ValueError("inconsistent comparison")
+        links.extend(_check_fields(cells, groups, ids, index))
         used.update(evidence)
         lines.append(claim["text"] + " " + " ".join("[" + sid + "]" for sid in evidence))
         rows.append(dict(cells=[cells[0], *map(answer_text.notes, cells[1:])], refs=list(evidence)))
@@ -585,5 +647,6 @@ def compose(sources, citations, context, claims):
     return dict(
         answer="\n\n".join(lines),
         citations=refs,
-        presentation=dict(title=context["answer_plan"], columns=columns, rows=rows, figures=figures),
+        presentation=dict(title=context["answer_plan"], columns=columns, rows=rows, figures=figures,
+                          claim_evidence=claim_evidence.unique(links)),
     )

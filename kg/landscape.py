@@ -11,8 +11,10 @@ import unicodedata
 from urllib.parse import unquote
 
 if __package__:
-    from . import research, answer_text
+    from . import period, works, research, answer_text
 else:
+    import period
+    import works
     import research
     import answer_text
 
@@ -85,15 +87,18 @@ def intent(question):
     fields = {name for name in DOMAINS if name in question} | {p[0] for p in subjects}
     if not venues and not science and not fields:
         return None
-    years = sorted({int(y) for y in re.findall(r"(?:19|20)\d\d", question)})
-    if len(years) == 2 and re.search(r"\d{4}년?\s*(?:[-~–—]|부터|to)\s*\d{4}", question):
-        years = list(range(years[0], years[1]+1))
+    years = sorted(map(int, period.explicit(question)))
+    track = _track(question)
+    return dict(venues=venues, science=science, fields=fields, subjects=subjects, years=years, track=track)
+
+
+def _track(question):
     track = ""
     if re.search(r"본회(?:의)?|본\s*학회|메인\s*트랙|워크[숍샵]\s*제외|main (?:track|conference)", question, re.I) and not re.search(r"워크[숍샵].{0,6}(?:포함|함께|비교)|(?:및|와)\s*워크[숍샵]",question):
         track = "본회의"
     elif re.search(r"워크[숍샵]|workshop", question, re.I) and not re.search(r"본회|포함|비교|main track", question, re.I):
         track = "워크숍"
-    return dict(venues=venues, science=science, fields=fields, subjects=subjects, years=years, track=track)
+    return track
 
 
 @lru_cache(maxsize=8000)
@@ -359,6 +364,8 @@ def _select(corpus, view, query, records):
             continue
         title = node["label"]
         match = _classify(title, content)
+        if not match and query.get("venue_only"):
+            match = ("기타 분야", "분야 미확인", [])
         if (not match or query["fields"] and not query["fields"].intersection([match[0],*match[2]])
                 or query["subjects"] and not any(pat.search(title+" "+content[0]) for _,_,pat in query["subjects"])):
             counts["분야 미확인"]+=1
@@ -367,15 +374,13 @@ def _select(corpus, view, query, records):
         eligible.append(dict(id=key, slug=slug, title=title, year=year, venue=name, track=track,
                              group=group, sub=sub, secondary=secondary, content=content, url=url,
                              doi=re.sub(r"^https?://(?:dx\.)?doi.org/","",node.get("doi","").casefold())))
-    rows, dois, titles = [],set(),set()
+    rows, seen = [], set()
     for p in sorted(eligible,key=lambda p:(p["track"]=="워크숍", -sum(map(bool,p["content"])),p["id"])):
-        title = re.sub(r"\W+","", p["title"].casefold())
-        if title in titles or p["doi"] and p["doi"] in dois:
-            counts["중복"]+=1
+        work = works.key(view["nodes"][p["id"]])
+        if work in seen:
+            counts["중복"] += 1
             continue
-        titles.add(title)
-        if p["doi"]:
-            dois.add(p["doi"])
+        seen.add(work)
         rows.append(p)
     return rows,counts
 
@@ -445,19 +450,30 @@ def retrieve(corpus, view, question, context):
         if not query["journal"] and not query["science"]:
             return None
     if not query["science"] and not query["fields"]:
-        return None
+        if not query["venues"]:
+            return None
+        # A venue-only question still needs actual acceptance and track evidence.
+        query["venue_only"] = True
     label = " · ".join(query["venues"]) or query.get("journal") or ""
     label = " · ".join(filter(None, (context.get("filter_label"),label))) or "전체 KG"
-    org = research._intent(view, question, None)
+    org = research._intent(view, question, context.get("selected_id"))
+    if org and not org[1]:
+        context.update(retrieval="research-landscape", plan_error=org[0], landscape_label="선택할 기관")
+        return [], [], context
     if org:
         query["affiliated"], _ = research._publications(view, org[1])
         label += " · " + org[0]
-    if query["years"]:
-        label+=" "+"·".join(map(str,query["years"])) if len(query["years"])<4 else f" {min(query['years'])}–{max(query['years'])}"
     if query["track"]:
-        label+=" "+query["track"]
+        label += " " + query["track"]
+    if re.search(r"년\s*(?:부터|이후|이전|까지)|\bsince\s*\d{4}", question, re.I) and len(query["years"]) == 1:
+        query["years"] = []
     papers, counts = _select(corpus,view,query,records)
-    root = "AI Scientist" if re.search(r"AI[ -]Scientists?",question,re.I) else (
+    window = period.resolve(question, [p["year"] for p in papers], context)
+    if window is not None:
+        query["years"] = list(map(int, window))
+        papers = [p for p in papers if p["year"] in window]
+        label += " " + period.describe(context).strip()
+    root = label if query.get("venue_only") else "AI Scientist" if re.search(r"AI[ -]Scientists?",question,re.I) else (
         papers[0]["group"] if papers and all(p["group"]==papers[0]["group"] for p in papers) else "AI for Science")
     exclusions = ", ".join(f"{k} {v:,}편" for k,v in counts.items() if k!="candidates" and v)
     lead = (f"소장 자료 중 {label} 후보 {counts['candidates']:,}편을 검토. "
@@ -465,7 +481,7 @@ def retrieve(corpus, view, question, context):
     tail = (("학회 표기와 채택 정보를 기준으로 하며 현장 발표 여부는 미확인. " if query["venues"] else
              "토픽 수록과 학회 채택 여부는 별개. " if context.get("filter_topics") else "")
             + "소장 자료 기준이며 전체 출판물의 분포로 일반화하기 어려움.")
-    if (papers and len(query["years"])==1 and re.search(r"동향|변화|추이|흐름|trends?",question,re.I)
+    if (papers and len(query["years"])==1 and not period.RECENT.search(question) and re.search(r"동향|변화|추이|흐름|trends?",question,re.I)
             and not re.search(r"년\s*(?:만|한정)|비교\s*(?:없이|제외)",question)):
         target=query["years"][0]
         baseline,_=_select(corpus,view,{**query,"years":[target-1,target+1]},records)
@@ -643,7 +659,7 @@ def _assemble(corpus, view, question, context, papers, counts, *, label, root, a
     criterion = "주된 방법론" if axis == "method" else "주된 연구 질문"
     selection = (f"모델이 {len(papers):,}편의 리뷰 요약을 모두 검토해 흐름별 개관을 쓰고 상세 분석 논문을 선정. "
                  f"리뷰 비교 {sum(quota.values())}편, 흐름별 대표 논문 {len(groups)}편, 참고문헌 {len(papers)}편. "
-                 "대표 논문은 각 흐름에서 모델이 가장 먼저 꼽은 논문. " if triage else
+                 "한 흐름을 나눠 검토한 경우 전체 후보의 질문 적합성·검증 근거·모델 추천 순위를 대조해 대표 논문을 선정. " if triage else
                  f"리뷰 비교 {len(sources)-1}편, 흐름별 대표 논문 {len(groups)}편, 참고문헌 {len(papers)}편. "
                  "대표 논문은 각 흐름에서 가장 흔한 세부 과제의 주제 유사도, 관련 논문 연결, 리뷰 충실도를 기준으로 선정. ")
     scope = (lead

@@ -69,6 +69,28 @@ class KnowledgeGraphServerTests(unittest.TestCase):
         self.assertEqual(probe_server(self.port, self.kg), "running")
         self.assertEqual(probe_server(self.port, self.root / "other-kg"), "occupied")
 
+    def test_snapshot_edges_status_and_private_artifacts(self):
+        from kg import snapshots, build_knowledge_graph as builder
+        index = self.papers / "_papers_index.json"
+        index.write_text(json.dumps([{"slug": self.paper.name, "title": "Test", "topics": ["test"]}]))
+        version = snapshots.publish(self.kg, index, self.root / ".cache/bibliography.sqlite3",
+                                    builder.build, builder.write_snapshot)
+        status, body = self.request("/snapshot-status.json")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body), {"status": "fresh", "snapshot_id": version.name})
+        entry = json.loads(self.request("/views/overview.json")[1])
+        edge = entry["edges"][0]
+        query = f"/api/kg/edges?snapshot_id={version.name}&source={edge['source']}&target={edge['target']}"
+        status, body = self.request(query)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["edges"][0]["relation"], edge["relation"])
+        self.assertEqual(self.request(query.replace(version.name, "old"))[0], 409)
+        self.assertEqual(self.request(query + "&target=bad")[0], 400)
+        self.assertEqual(self.request_details(query, headers={"Origin": "https://example.org"})[0], 403)
+        self.assertEqual(self.request(f"/snapshots/{version.name}/graph.sqlite3")[0], 403)
+        index.write_text("[]")
+        self.assertEqual(json.loads(self.request("/snapshot-status.json")[1])["status"], "stale")
+
     def test_rejects_traversal_and_symlinks_outside_allowed_roots(self):
         prefix = "/papers/" + quote(self.paper.name)
         for path in (

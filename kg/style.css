@@ -6,3 +6,22 @@
 @media(max-width:1200px){.layout{grid-template-columns:226px minmax(0,1fr) 282px}.side{padding:15px}.detail{padding:18px}.top{gap:12px;padding:13px 18px}.brand h1{font-size:15px}.viewbar{top:92px;right:15px}.focusbar{top:140px}.stage-heading{left:18px}}
 @media(max-width:850px){html,body{height:auto;min-height:100%}.top{flex-wrap:wrap}.corpus-stats{margin-left:0}.brand{width:100%}.top #reload{margin-left:auto}.layout{display:grid;grid-template-columns:1fr;grid-template-rows:auto 68vh auto}.side{border-right:0;padding:15px}.side section{margin-bottom:15px}.modes{grid-template-columns:repeat(3,1fr);gap:4px}.mode{padding:7px;gap:5px}.mode-number,.mode-arrow,.mode small{display:none}.side section:nth-of-type(n+3){display:none}.side>.wide,.side>.footnote{display:none}.stage{min-height:470px;border-top:1px solid var(--line);border-bottom:1px solid var(--line)}.detail{border-left:0;max-height:550px}.detail-empty{padding-top:10px}.detail-guide{margin-top:15px}.stage-heading h2{font-size:18px}.viewbar{top:85px}.focusbar{top:127px}.search-results{max-height:180px}}
 @media(prefers-reduced-motion:reduce){.loading-mark{animation:none}}
+
+/* Shared controls and relationship evidence in both graph renderers. */
+.kg-tools, .kg-route, .kg-evidence {font-size:12px;line-height:1.6;overflow-wrap:anywhere}
+.kg-years {display:flex;align-items:center;gap:8px;margin:6px 0}
+.kg-years[hidden] {display:none}
+.kg-years input[type="range"] {padding:0;margin:0;cursor:pointer}
+.kg-years input {flex:1;min-width:0;border:1px solid var(--line,#cedcdf);border-radius:6px;padding:6px;font:inherit}
+.kg-tools summary {cursor:pointer;margin-top:12px;font-weight:600;color:var(--accent)}
+.kg-tools button, .kg-route button, .kg-tools output {font-size:12px;padding:5px 8px}
+.kg-tools output {display:inline-block}
+.kg-route:not(:empty), .kg-evidence:not(:empty) {border-left:3px solid var(--accent);margin:10px 0;padding:10px;background:#f0f8f6;border-radius:5px}
+.kg-route button, .kg-evidence a, .kg-evidence small {display:block;margin-top:6px;text-align:left;overflow-wrap:anywhere;white-space:normal}
+.kg-evidence a, .links button.kg-evidence-button {color:var(--accent);font-size:12px}
+.kg-evidence small {color:var(--muted)}
+.kg-evidence blockquote {margin:8px 0;background:#fff;padding:8px}
+.kg-evidence h4 {margin:12px 0 4px}
+#detail .links li {display:flex;align-items:center;gap:6px}
+#detail .links button[data-neighbor] {min-width:0;overflow-wrap:anywhere}
+#detail .links button.kg-evidence-button {flex:0 0 auto;width:auto;padding:7px 5px;background:#f0f8f6;border-radius:5px}

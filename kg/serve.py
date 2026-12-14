@@ -6,34 +6,65 @@ import argparse
 import json
 import mimetypes
 import os
+import re
 import socket
 import sys
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import URLError
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 from urllib.request import urlopen
 
 try:  # Module tests and the double-click script both use this entrypoint.
-    from . import answer_service, chat_files, paper_refs
+    from . import answer_service, chat_files, paper_refs, snapshots
     from .report_bridge import (
         DEFAULT_UPSTREAM, MAX_REQUEST_BYTES, BridgeResponse, ReportBridge, json_error,
         request_origin_error, route_error, trusted_host,
     )
     from .chat import ChatError, ChatService, route_error as chat_route_error
+    from . import graph_store
 except ImportError:
     import answer_service
     import chat_files
     import paper_refs
+    import snapshots
     from report_bridge import (
         DEFAULT_UPSTREAM, MAX_REQUEST_BYTES, BridgeResponse, ReportBridge, json_error,
         request_origin_error, route_error, trusted_host,
     )
     from chat import ChatError, ChatService, route_error as chat_route_error
+    import graph_store
 
 KG_ROOT = Path(__file__).resolve().parent
 PAPERS_ROOT = KG_ROOT.parent / "docs" / "papers"
 APP = "paper-curation-kg"
+GRAPH_ASSETS = {"catalog.json", "metadata.json", "graph.json"}
+CHAT_STREAM = "application/x-ndjson"
+
+
+def _chat_sections(answer):
+    """Only preview complete, cited paragraphs accepted by ChatService.answer."""
+    if answer.get("status") != "completed":
+        return
+    labels = {item["id"]: item["label"] for item in answer["citations"]
+              if item.get("label") and item.get("excerpt")}
+    sections = []
+    for paragraph in answer["answer"].split("\n\n"):
+        ids = dict.fromkeys(re.findall(r"\[(G\d+)\]", paragraph))
+        if ids and ids.keys() <= labels.keys() and re.search(r"\[G\d+\]\s*$", paragraph):
+            sections.append(dict(text=paragraph, citations=[dict(id=s, label=labels[s]) for s in ids]))
+    if not sections:
+        return
+    # Keep the complete answer in its authored order for citations and exports.
+    headline = next((s for s in sections if re.match(
+        r"^\*\*(?:결론|핵심 답변?|핵심 요약|종합 판단|흐름 간 접점)\*\*", s["text"])), None)
+    if not headline:
+        headline = next((s for s in sections if not s["text"].startswith(("**분석 범위**", "**검색 범위**"))),
+                        sections[0])
+    yield "conclusion", headline
+    for part in sections:
+        if part is not headline:
+            yield "section", part
 
 
 def accepts_gzip(header: str) -> bool:
@@ -81,11 +112,18 @@ class KnowledgeGraphHandler(SimpleHTTPRequestHandler):
     def _origin_error(self):
         return request_origin_error(self.headers, self.server.server_address[1])
 
-    def _chat_response(self, method, target, body=None):
+    def _chat_response(self, method, target, body=None, *, inline_graph=False):
         try:
             chat_route_error(method, target)
             if method == "POST" and target == "/api/chat/plan":
-                payload = self.chat_service.plan(json.loads(body))
+                request = json.loads(body)
+                if inline_graph:
+                    payload = self.chat_service.plan(request, inline_graph=True)
+                    if payload.get("provider") == "kg" and payload.get("status") == "completed":
+                        paper_refs.enrich(self.papers_root, payload)
+                        payload = self.server.outputs.register(request.get("question", ""), payload)
+                else:
+                    payload = self.chat_service.plan(request)
             elif method == "POST":
                 request = json.loads(body)
                 payload = self.chat_service.answer(request)
@@ -100,6 +138,63 @@ class KnowledgeGraphHandler(SimpleHTTPRequestHandler):
             return json_error(exc.status, str(exc))
         except Exception:
             return json_error(500, "대화 요청을 처리하지 못했습니다. 그래프와 모델 상태를 확인해 주세요.")
+
+    def _stream_answer(self, request):
+        """A single close-delimited POST. The plan is consumed exactly once."""
+        started = False
+        scope = request.get("scope") or {}
+        revision = None
+        corpus = self.chat_service.corpus
+
+        def emit(event, **data):
+            nonlocal started
+            if event != "error":
+                corpus.check_revision(scope, revision)
+            if scope.get("snapshot_id"):
+                data["snapshot_id"] = scope["snapshot_id"]
+            line = json.dumps(dict(type=event, **data), ensure_ascii=False, allow_nan=False) + "\n"
+            if not started:
+                self.send_response(200)
+                self.send_header("Content-Type", CHAT_STREAM + "; charset=utf-8")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                started = True
+            self.wfile.write(line.encode("utf-8"))
+            self.wfile.flush()
+
+        def evidence(citations):
+            # This hook runs after scope and plan validation, before the answer model.
+            # Do not forward raw sources, attached documents, prompts or credentials.
+            papers = [item for item in citations if item.get("kind") == "paper"]
+            first = next(({"id": p["id"], "label": p["label"]} for p in papers if p.get("label")), None)
+            emit("evidence", paper_count=len(papers), first=first)
+
+        try:
+            if not isinstance(scope, dict):
+                raise ChatError(400, "그래프 범위를 확인해 주세요.")
+            revision = corpus.revision(scope)
+            answer = self.chat_service.answer(request, on_evidence=evidence)
+            for event, fields in _chat_sections(answer):
+                emit(event, **fields)
+            paper_refs.enrich(self.papers_root, answer)
+            corpus.check_revision(scope, revision, inputs=True)
+            result = self.server.outputs.register(request.get("question", ""), answer)
+            emit("complete", result=result)
+            return
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, socket.timeout):
+            return  # Never retry a provider call after a disconnect.
+        except ChatError as exc:
+            status, message = exc.status, str(exc)
+        except Exception:
+            status, message = 500, "대화 요청을 처리하지 못했습니다. 그래프와 모델 상태를 확인해 주세요."
+        try:
+            if started:
+                emit("error", status=status, error=message)
+            else:
+                with self._bridge_response(json_error(status, message)) as stream:
+                    self.copyfile(stream, self.wfile)
+        except (ConnectionError, socket.timeout):
+            return
 
     def _chat_files_response(self, body):
         try:
@@ -161,8 +256,12 @@ class KnowledgeGraphHandler(SimpleHTTPRequestHandler):
             response = self.server.outputs.request(self.path, json.loads(body))
         elif is_files:
             response = self._chat_files_response(body)
+        elif (self.path == "/api/chat" and self.headers.get("Accept", "").strip().lower() == CHAT_STREAM
+              and isinstance(self.chat_service, ChatService)):
+            return self._stream_answer(json.loads(body))
         elif is_chat:
-            response = self._chat_response("POST", self.path, body)
+            response = self._chat_response("POST", self.path, body,
+                                           inline_graph=self.headers.get("Prefer") == "return=representation")
         else:
             response = self.report_bridge.request("POST", self.path, body)
         with self._bridge_response(response) as stream:
@@ -176,11 +275,16 @@ class KnowledgeGraphHandler(SimpleHTTPRequestHandler):
         if any(part.startswith(".") for part in parts):
             raise ValueError("hidden paths and traversal are not served")
         root = self.kg_root
+        first = parts[0].casefold() if parts else ""
         if parts and parts[0] == "papers":
             parts = parts[1:]
             if not parts or parts[0].startswith("_"):
                 raise ValueError("a paper directory is required")
             root = self.papers_root
+        elif first in {"snapshots", "current.json"}:
+            raise ValueError("only the active graph is served")
+        elif first == "views" or first.removesuffix(".gz") in GRAPH_ASSETS:
+            root = snapshots.resolve(root)
         path = root.joinpath(*parts).resolve()
         if not path.is_relative_to(root):
             raise ValueError("path escapes the served directory")
@@ -189,6 +293,39 @@ class KnowledgeGraphHandler(SimpleHTTPRequestHandler):
             if not path.is_relative_to(root):
                 raise ValueError("index escapes the served directory")
         return path
+
+    @staticmethod
+    def _kg_json(payload):
+        return BridgeResponse(200, json.dumps(payload, ensure_ascii=False).encode(),
+                              {"Content-Type": "application/json; charset=utf-8"})
+
+    def _edge_response(self):
+        try:
+            args = parse_qs(urlsplit(self.path).query, strict_parsing=True,
+                            keep_blank_values=True, max_num_fields=3)
+            if set(args) != {"snapshot_id", "source", "target"} or not all(v[0] for v in args.values()):
+                raise ValueError("Invalid arguments")
+            result = graph_store.evidence(self.kg_root, args["snapshot_id"][0],
+                                          args["source"][0], args["target"][0])
+            return self._kg_json(result)
+        except LookupError:
+            return json_error(409, "그래프 버전이 변경됐습니다. 새로고침 후 다시 선택해 주세요.")
+        except ValueError:
+            return json_error(400, "그래프 버전과 두 노드의 ID를 확인해 주세요.")
+        except (OSError, graph_store.sqlite3.Error):
+            return json_error(503, "연결 근거를 불러올 수 없습니다.")
+
+    def _snapshot_response(self):
+        try:
+            folder = snapshots.resolve(self.kg_root)
+            status = snapshots.freshness(self.kg_root, self.papers_root / "_papers_index.json",
+                                         self.papers_root.parent.parent / ".cache/bibliography.sqlite3")
+            if folder != snapshots.resolve(self.kg_root):
+                status = "stale"
+            version = folder.name if folder != self.kg_root else None
+        except (OSError, ValueError):
+            status, version = "unavailable", None
+        return self._kg_json({"status": status, "snapshot_id": version})
 
     def send_head(self):
         hosts = self.headers.get_all("Host", [])
@@ -201,16 +338,22 @@ class KnowledgeGraphHandler(SimpleHTTPRequestHandler):
         if route.startswith("/api/") or route == "/reports":
             if error := self._origin_error():
                 return self._bridge_response(error)
+            if route == "/api/kg/edges":
+                return self._bridge_response(self._edge_response())
+            if route.startswith("/api/kg/"):
+                return self._bridge_response(json_error(404, "알 수 없는 그래프 요청입니다."))
             if route.startswith("/api/chat/files"):
                 status = 405 if self.path in chat_files.ROUTES else 404
                 return self._bridge_response(json_error(status, "파일 첨부 API는 KG 대화창의 POST 요청만 허용합니다."))
             if route.startswith("/api/chat"):
                 return self._bridge_response(self._chat_response(self.command, self.path))
             return self._bridge_response(self.report_bridge.request(self.command, self.path))
-        if urlsplit(self.path).path == "/healthz":
+        if route == "/snapshot-status.json":
+            return self._bridge_response(self._snapshot_response())
+        if route == "/healthz":
             from io import BytesIO
 
-            body = json.dumps({"app": APP, "kg_root": str(self.kg_root)}).encode()
+            body = json.dumps({"app": APP, "kg_root": str(self.kg_root), "snapshot_routing": True, "answer_stream": True}).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
@@ -229,10 +372,9 @@ class KnowledgeGraphHandler(SimpleHTTPRequestHandler):
         stat = os.fstat(stream.fileno())
         gzip_encoded = False
         if path.suffix == ".json" and accepts_gzip(self.headers.get("Accept-Encoding", "")):
-            root = self.papers_root if path.is_relative_to(self.papers_root) else self.kg_root
             try:
                 compressed = path.with_name(path.name + ".gz").resolve()
-                if compressed.is_relative_to(root):
+                if compressed == path.with_name(path.name + ".gz"):
                     compressed_stream = compressed.open("rb")
                     compressed_stat = os.fstat(compressed_stream.fileno())
                     if compressed_stat.st_mtime_ns >= stat.st_mtime_ns:
@@ -271,6 +413,7 @@ def create_server(port: int = 8888, *, kg_root=KG_ROOT, papers_root=PAPERS_ROOT,
     handler = partial(KnowledgeGraphHandler, kg_root=Path(kg_root), papers_root=Path(papers_root),
                       report_bridge=bridge, chat_service=chat_service)
     server = ThreadingHTTPServer(("127.0.0.1", port), handler)
+    server.chat_service = chat_service
     server.outputs = answer_service.AnswerService(papers_root=Path(papers_root).resolve())
     return server
 
@@ -287,12 +430,14 @@ def probe_server(port: int, kg_root: Path = KG_ROOT) -> str:
         with urlopen(base + "/healthz", timeout=1) as response:
             health = json.loads(response.read(65536))
         if health.get("app") == APP and health.get("kg_root") == str(kg_root.resolve()):
+            if not health.get("answer_stream") or (not health.get("snapshot_routing") and (kg_root / "current.json").exists()):
+                return "legacy"
             return "running"
     except (OSError, URLError, ValueError, AttributeError):
         pass
     # Recognize the old static KG server, but never stop it or any unknown server.
     try:
-        metadata = json.loads((kg_root / "metadata.json").read_text(encoding="utf-8"))
+        metadata = json.loads((snapshots.resolve(kg_root) / "metadata.json").read_text(encoding="utf-8"))
         if not str(metadata.get("schema_version", "")).startswith("paper-curation-kg-"):
             return "occupied"
         with urlopen(base + "/metadata.json", timeout=1) as response:
@@ -326,6 +471,15 @@ def main():
     except (OSError, ValueError) as exc:
         print(f"KG 서버를 시작하지 못했습니다: {exc}", file=sys.stderr)
         return 1
+    from threading import Thread
+
+    def warm_search():
+        try:
+            server.chat_service.corpus.prepare_search()
+        except (OSError, ValueError, ChatError):
+            print("검색 색인을 미리 읽지 못해 첫 질문에서 다시 확인합니다.", file=sys.stderr)
+
+    Thread(target=warm_search, name="kg-search", daemon=True).start()
     print(f"Paper Curation Knowledge Graph: http://127.0.0.1:{args.port}", flush=True)
     print("종료하려면 Ctrl-C를 누르세요.", flush=True)
     try:

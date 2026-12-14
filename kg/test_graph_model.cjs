@@ -60,3 +60,59 @@ test('a cited paper remains visible beyond the display budget and neighbourhood'
   const filtered=M.project(idx,{...filters,kinds:new Set(['institution']),references});
   assert.deepEqual(filtered.nodes.map(n=>n.id),['i1']);
 });
+
+const evidence = M.index({nodes:[
+  {id:'p1',kind:'paper',date:'2023-08-06',work_id:'a'},
+  {id:'p2',kind:'paper',date:'2024',work_id:'a'},
+  {id:'p3',kind:'paper',date:'2025',work_id:'b'},
+  {id:'p4',kind:'paper'},
+  {id:'i1',kind:'institution'},{id:'i2',kind:'institution'},
+  {id:'i3',kind:'institution'},{id:'parent',kind:'institution_parent'},
+  {id:'country',kind:'country'},{id:'a1',kind:'author'},
+],edges:[
+  {source:'p1',target:'p2',relation:'related_paper',direction_status:'conflict'},
+  {source:'p2',target:'p3',relation:'related_paper',direction_status:'supported'},
+  {source:'p1',target:'i1',relation:'affiliated_with',confirmed:true},
+  {source:'p1',target:'i2',relation:'affiliated_with',confirmed:true},
+  {source:'p2',target:'i1',relation:'affiliated_with',confirmed:true},
+  {source:'p2',target:'i2',relation:'affiliated_with',confirmed:true},
+  {source:'p2',target:'i3',relation:'affiliated_with',confirmed:false},
+  {source:'p2',target:'a1',relation:'authored'},
+  {source:'p3',target:'i3',relation:'affiliated_with',confirmed:true},
+  {source:'a1',target:'i1',relation:'author_affiliated_with'},
+  {source:'i1',target:'parent',relation:'part_of'},
+  {source:'parent',target:'country',relation:'located_in'},
+  {source:'i3',target:'country',relation:'located_in'},
+]});
+
+test('date bounds retain ancestors, exclude unknown years and do not expand to other papers or countries',()=>{
+  assert.equal(M.restrict(evidence,{}),evidence);
+  const filtered=M.restrict(evidence,{from:2024,to:2024,trusted:true});
+  assert.deepEqual([...filtered.nodes.keys()],['p2','i1','i2','parent','country','a1']);
+  assert.equal(filtered.data.edges.some(e=>e.relation==='author_affiliated_with'),false);
+  assert.equal(M.restrict(evidence,{from:2026}).nodes.size,0);
+  assert.equal(evidence.data.nodes.length,10);
+});
+test('strict mode drops uncertain links and unmarked related papers, retaining neutral links',()=>{
+  assert.equal(M.held({relation:'related_paper'}),true);
+  assert.equal(M.held({relation:'related_paper',direction_status:'neutral'}),false);
+  const filtered=M.restrict(evidence,{trusted:true});
+  assert.deepEqual(filtered.data.edges.filter(e=>e.relation==='related_paper').map(e=>e.source),['p2']);
+  assert.ok(filtered.nodes.has('p4'));
+});
+test('shortest path respects kinds, allowed edge labels and both orientations',()=>{
+  const path=M.pathBetween(idx,'p2','a1',filters);
+  assert.deepEqual(path.map(s=>s.to),['i1','p1','a1']);
+  assert.equal(path[1].edge.source,'p1');
+  assert.deepEqual(M.pathBetween(idx,'p2','a1',{...filters,relations:new Set(['authored'])}),[]);
+  assert.deepEqual(M.pathBetween(idx,'p2','a1',{...filters,kinds:new Set(['paper','author'])}),[]);
+});
+test('period and institution summaries count each work once and only trust recorded co-affiliations',()=>{
+  const result=M.analyze(evidence.data);
+  assert.equal(result.works,3);
+  assert.deepEqual(result.comparison,[{start:2023,end:2024,works:1,institutions:2},{start:2025,end:2025,works:1,institutions:1}]);
+  assert.deepEqual(result.collaborations,[{pair:['i1','i2'],works:1}]);
+  const split=M.analyze({nodes:evidence.data.nodes,edges:evidence.data.edges.filter(e=>
+    (e.source==='p1'&&e.target==='i1')||(e.source==='p2'&&e.target==='i2'))});
+  assert.deepEqual(split.collaborations,[]);
+});

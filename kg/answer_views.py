@@ -6,8 +6,10 @@ from datetime import date
 
 if __package__:
     from .answer_text import notes
+    from . import claim_evidence
 else:
     from answer_text import notes
+    import claim_evidence
 
 GUIDANCE = """
 답변에 표와 도식을 함께 표시합니다. 비교·목록·수치에는 항목별로 claim을 분리하세요.
@@ -147,5 +149,7 @@ def build(question, context, claims, citations):
             title = ("근거에 명시된 인과관계" if kind == "directed" else
                      "두 연구의 공통 연결" if pair else "관련 개념과 자료")
             figures.append({"kind": kind, "title": title, "edges": edges})
+    evidence = claim_evidence.unique(link for c in claims for link in c.get("claim_evidence", []))
     return {"columns": columns, "rows": rows, "figures": figures,
+            **({"claim_evidence": evidence} if evidence else {}),
             "title": "나란히 비교" if pair or contrasts else "연구별 주요 결과" if survey else "핵심 내용"}

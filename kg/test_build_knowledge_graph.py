@@ -78,6 +78,35 @@ class KnowledgeGraphTests(unittest.TestCase):
         affiliations = {(e["source"], e["target"]): e for e in graph["edges"] if e["relation"] == "author_affiliated_with"}
         self.assertEqual(set(affiliations), {("author:db:10", "institution:20"), ("author:db:11", "institution:21")})
         self.assertEqual(affiliations[("author:db:10", "institution:20")]["provenance"], ["pdf.byline-marker", "openalex"])
+        self.assertEqual(affiliations[("author:db:10", "institution:20")]["papers"],
+                         {"one": {"date": "", "sources": ["pdf.byline-marker", "openalex"]}})
+
+    def test_disagreeing_names_never_create_two_authors_at_one_position(self):
+        rows = json.loads(self.index.read_text())
+        rows[0]["authors"] = ["Actual Writer", "Second Writer"]
+        self.index.write_text(json.dumps(rows))
+        for confirmed in (False, True):
+            if confirmed:
+                (self.root / "one").mkdir()
+                (self.root / "one/text.md").write_text("# Title\nActual Writer¹, Second Writer²\nAbstract")
+            findings = []
+            graph = build(self.index, self.db, findings=findings)
+            self.assertEqual(next(f["choice"] for f in findings if f["slug"] == "one"),
+                             "index" if confirmed else "conflict")
+            links = [e for e in graph["edges"] if e["source"] == "paper:one" and e["relation"] == "authored"]
+            self.assertEqual([e["target"] for e in links], ["author:index:one:1", "author:index:one:2"])
+            self.assertFalse(any(e["source"] == "author:db:10" for e in graph["edges"]))
+
+    def test_truncated_review_and_initials_keep_db_ids(self):
+        rows = json.loads(self.index.read_text())
+        rows[0]["authors"] = ["S. Name"]
+        self.index.write_text(json.dumps(rows))
+        with sqlite3.connect(self.db) as db:
+            db.execute("INSERT INTO authors VALUES (12,'Another Writer')")
+            db.execute("INSERT INTO paper_authors VALUES (1,12,2,0,0)")
+        graph = build(self.index, self.db)
+        links = [e for e in graph["edges"] if e["source"] == "paper:one" and e["relation"] == "authored"]
+        self.assertEqual([e["target"] for e in links], ["author:db:10", "author:db:12"])
 
     def test_source_cannot_overwrite_endpoint(self):
         edges = {}
@@ -120,7 +149,7 @@ class KnowledgeGraphTests(unittest.TestCase):
                  {"id": "i:2", "kind": "institution"}, {"id": "country", "kind": "country"}]
         edges = [{"source": "i:2", "target": "country", "relation": "located_in"},
                  {"source": "i:1", "target": "i:2", "relation": "part_of"},
-                 {"source": "paper:one", "target": "i:1", "relation": "affiliated_with"}]
+                 {"source": "paper:one", "target": "i:1", "relation": "affiliated_with", "provenance": ["pdf"]}]
         annotate(nodes, edges)
         self.assertTrue(all(node["paper_count"] == 1 for node in nodes))
 

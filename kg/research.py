@@ -7,6 +7,16 @@ import unicodedata
 from collections import defaultdict
 from contextlib import closing
 from datetime import datetime
+from functools import lru_cache
+
+if __package__:
+    from . import institutions, works, period as period_filter
+    from .affiliations import confirmed
+else:
+    import institutions
+    import period as period_filter
+    import works
+    from affiliations import confirmed
 
 
 SURVEY = re.compile(r"현황|동향|흐름|추이|변천|연구사|성과|지금까지|이제까지|시간순|연도별|주제별|주제순|연대기|연구.{0,12}(?:정리|종합|요약)|\b(?:overview|progress|trends?|timeline|survey|state of the art)\b", re.I)
@@ -40,49 +50,26 @@ CONCEPTS = (
 )
 
 
-def _norm(text):
-    return " ".join(re.findall(r"[^\W_]+", unicodedata.normalize("NFKC", str(text)).casefold()))
+_norm = institutions.normalize
 
 
-def _institution(label):
-    # ROR can give the same parent both a plain name and a country-qualified name.
-    return _norm(re.sub(r"\s+\([^()]+\)$", "", label))
-
-
-def _intent(view, question, selected):
-    if not SURVEY.search(question):
+def _intent(view, question, selected, *, purpose=""):
+    if not purpose and not SURVEY.search(question):
         return None
-    text = _norm(question)
+    text = _norm(period_filter.subject(question))
     for alias, canonical in ALIASES.items():
         text = text.replace(alias, canonical)
     text = re.sub(r"(?<=[a-z0-9가-힣])(?:에서의|에서는|에서|으로|의|은|는|을|를)(?= |$)", "", text)
     text = re.sub(r"(?<=[a-z0-9])(?:이|가)(?= |$)", "", text)
     text = re.sub(r"(?<!google )\bdeepmind\b", "google deepmind", text)
-    groups = defaultdict(list)
-    for key, node in view["nodes"].items():
-        if node["kind"] in {"institution", "institution_parent"}:
-            groups[_institution(node["label"])].append(key)
-    matches = [name for name in groups if len(name) >= 2 and name not in NOISE and name != "ai"
-               and " " + name + " " in " " + text + " "]
-    if matches:
-        name = max(matches, key=len)
-    elif selected and view["nodes"][selected]["kind"] in {"institution", "institution_parent"}:
-        name = _institution(view["nodes"][selected]["label"])
-    else:
+    match = institutions.Directory(view).resolve(text, selected, NOISE, named_only=purpose == "ranking")
+    if not match:
         return None
-    subject = (" " + text + " ").replace(" " + name + " ", " ")
+    label, roots, subject = match
     subject = re.sub(r"(?:최근|최신)\s*(?:\d+\s*년(?:간)?)?", " ", subject)
     subject = re.sub(r"\b\d+(?: \d+)?\s*(?:단어|어절|words?)\b|(?:현황|동향|성과|흐름|추이|연구사)(?:인가요|입니다|이야|이니)?", " ", subject)
     terms = {t for t in subject.split() if _subject_term(t)}
-    label = min((view["nodes"][k]["label"] for k in groups[name]), key=len)
-    return label, groups[name], terms, bool(SCIENTIST.search(subject))
-
-
-def confirmed(edge):
-    provenance = edge.get("provenance") or []
-    if isinstance(provenance, str):
-        provenance = [provenance]
-    return "scopus-unconfirmed" not in provenance or any("pdf" in p for p in provenance)
+    return label, roots, terms, bool(SCIENTIST.search(subject))
 
 
 def _publications(view, roots):
@@ -131,9 +118,10 @@ def _score(node, terms, scientist):
     return sum(values) if sum(bool(v) for v in values) * 3 >= len(values) * 2 else 0
 
 
+@lru_cache(maxsize=16384)
 def _date(raw):
     text = str(raw or "").strip().split("T")[0]
-    for fmt, precision in (("%Y-%m-%d", 10), ("%Y/%m/%d", 10), ("%m/%d/%Y", 10), ("%B %d, %Y", 10),
+    for fmt, precision in (("%Y-%m-%d", 10), ("%Y/%m/%d", 10), ("%m/%d/%Y", 10), ("%m/%Y", 7), ("%B %d, %Y", 10),
                            ("%Y.%m.%d", 10), ("%Y.%m", 7), ("%Y-%m", 7), ("%Y", 4)):
         try:
             return datetime.strptime(text, fmt).date().isoformat()[:precision]
@@ -150,7 +138,8 @@ def _metadata(root, slugs):
     try:
         with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)) as conn:
             rows = conn.execute("SELECT slug, publication_date, journal_name, document_type FROM papers")
-            return {slug: (_date(date), venue or "", kind or "") for slug, date, venue, kind in rows if slug in slugs}
+            return {slug: (_date(date), venue or "", kind or "") for raw, date, venue, kind in rows
+                    if (slug := unicodedata.normalize('NFC', raw)) in slugs}
     except sqlite3.Error:
         return {}
 
@@ -174,6 +163,10 @@ def survey(corpus, view, question, selected, context, max_sources, max_chars):
     if not intent:
         return None
     label, roots, terms, scientist = intent
+    if not roots:
+        context.update(retrieval="institution-survey", institution="선택할 기관",
+                       plan_error=label, matched_count=0)
+        return [], [], context
     papers, total = _publications(view, roots)
     nodes = view["nodes"]
     scored = {k: score for k in papers if (score := _score(nodes[k], terms, scientist)) > 0}
@@ -188,18 +181,17 @@ def survey(corpus, view, question, selected, context, max_sources, max_chars):
         if re.search(r"\bblog\b", venue, re.I):
             publication = "소개 글"
         venues[key] = " · ".join(filter(None, (venue, publication)))
-    period = ""
-    if re.search(r"최근|최신|recent|latest",question,re.I):
-        duration = re.search(r"최근\s*(\d{1,2})\s*년",question)
-        depth = max(1,int(duration[1])) if duration else 3
-        dated = [int(d[:4]) for d in dates.values() if d]
-        if dated:
-            end = max(dated)
-            start = end-depth+1
-            scored = {k:s for k,s in scored.items() if dates[k] and start<=int(dates[k][:4])<=end}
-            period = f" 주제의 최신 수록 연도 기준 {start}~{end}년으로 제한함. 연도 미상은 제외함."
+    years = period_filter.resolve(question, dates.values(), context)
+    if years is not None:
+        scored = {k: score for k, score in scored.items() if dates[k][:4] in years}
+    period = period_filter.describe(context)
     # Cover the timeline first, then fill the remaining slots by topical relevance.
     ranked = sorted(scored, key=lambda k: (-scored[k], -int(dates[k].replace("-", "").ljust(8, "0")), k))
+    representatives = {}
+    for key in ranked:
+        representatives.setdefault(works.key(nodes[key]), key)
+    ranked = list(representatives.values())
+    scored = {k: scored[k] for k in ranked}
     by_year = {}
     for k in ranked:
         if dates[k]:

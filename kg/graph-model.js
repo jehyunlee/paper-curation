@@ -70,7 +70,94 @@
     }
     return {nodes: [...visible].map(id => idx.nodes.get(id)), edges: allEdges.slice(0, 6500), available: candidates.length, availableEdges: allEdges.length};
   }
-  const api = {index, search, project, other};
+  const year = n => Number(String(n.date || '').match(/^(?:19|20)\d{2}/)?.[0]) || null;
+  const held = e => (e.relation === 'related_paper' || !!e.direction_status)
+    && !['supported', 'neutral'].includes(e.direction_status);
+  function restrict(idx, {from, to, trusted = false}) {
+    if (!from && !to && !trusted) return idx;
+    const included = new Set(), queue = [];
+    function include(id) {
+      if (!included.has(id)) { included.add(id); queue.push(id); }
+    }
+    for (const node of idx.data.nodes) {
+      if (node.kind !== 'paper') continue;
+      const y = year(node);
+      if ((!from && !to) || (y && (!from || y >= from) && (!to || y <= to))) include(node.id);
+    }
+    // Compact views omit the paper supporting an author–institution edge.
+    // Never attribute such an edge to the selected period or confirmed set.
+    const eligible = e => e.relation !== 'author_affiliated_with' && (!trusted ||
+      (!held(e) && e.confirmed !== false && (e.relation !== 'affiliated_with' || e.confirmed === true)));
+    for (let i = 0; i < queue.length; i++) {
+      const id = queue[i];
+      for (const e of idx.adjacency.get(id)) {
+        if (!eligible(e)) continue;
+        const target = other(e, id);
+        if (idx.nodes.get(target).kind === 'paper') continue;
+        if (idx.nodes.get(id).kind === 'paper' ||
+            (e.source === id && ['located_in', 'part_of'].includes(e.relation))) include(target);
+      }
+    }
+    return index({...idx.data, nodes:idx.data.nodes.filter(n => included.has(n.id)),
+      edges:idx.data.edges.filter(e => included.has(e.source) && included.has(e.target) && eligible(e))});
+  }
+  function pathBetween(idx, start, end, {kinds, relations}) {
+    if (![start, end].every(id => kinds.has(idx.nodes.get(id)?.kind))) return [];
+    const parents = new Map([[start, null]]), queue = [start];
+    for (let i = 0; i < queue.length; i++) {
+      const id = queue[i];
+      if (id === end) {
+        const result = [];
+        for (let to = end; to !== start;) {
+          const edge = parents.get(to), from = other(edge, to);
+          result.push({from, to, edge});
+          to = from;
+        }
+        return result.reverse();
+      }
+      for (const e of idx.adjacency.get(id)) {
+        const next = other(e,id);
+        if (parents.has(next) || !relations.has(e.relation) || !kinds.has(idx.nodes.get(next).kind)) continue;
+        parents.set(next,e);
+        queue.push(next);
+      }
+    }
+    return [];
+  }
+  function analyze({nodes, edges}, {from, to} = {}) {
+    const papers = nodes.filter(n => n.kind === 'paper'), years = papers.map(year).filter(Boolean);
+    const first = from || (years.length ? Math.min(...years) : null);
+    const last = to || (years.length ? Math.max(...years) : null);
+    const middle = first && last && first < last ? Math.floor((first+last)/2) : null;
+    const byWork = new Map(), orgs = new Map(), pairs = new Map();
+    for (const e of edges) if (e.relation === 'affiliated_with' && e.confirmed === true) {
+      if (!orgs.has(e.source)) orgs.set(e.source,new Set());
+      orgs.get(e.source).add(e.target);
+    }
+    for (const p of papers) {
+      const key = p.work_id || p.slug || p.id;
+      if (!byWork.has(key)) byWork.set(key, {year:year(p), institutions:new Set()});
+      const work = byWork.get(key);
+      if (year(p) && (!work.year || year(p) < work.year)) work.year = year(p);
+      const ids = [...(orgs.get(p.id) || [])].sort();
+      for (const id of ids) work.institutions.add(id);
+      // Co-affiliation requires an actual shared record, even across versions.
+      for (let i = 0; i < ids.length; i++) for (let j = i+1; j < ids.length; j++) {
+        const pair = [ids[i],ids[j]], k = JSON.stringify(pair);
+        if (!pairs.has(k)) pairs.set(k,{pair, works:new Set()});
+        pairs.get(k).works.add(key);
+      }
+    }
+    const periods = middle ? [[first,middle],[middle+1,last]] : [];
+    const comparison = periods.map(([start,end]) => {
+      const works = [...byWork.values()].filter(w => w.year && w.year >= start && w.year <= end);
+      return {start,end,works:works.length,institutions:new Set(works.flatMap(w => [...w.institutions])).size};
+    });
+    const collaborations = [...pairs.values()].map(({pair,works}) => ({pair,works:works.size}))
+      .sort((a,b) => b.works-a.works);
+    return {works:byWork.size,comparison,collaborations};
+  }
+  const api = {index, search, project, other, restrict, pathBetween, analyze, held, year};
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.KGModel = api;
 })(typeof window !== 'undefined' ? window : globalThis);

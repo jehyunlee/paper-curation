@@ -1,6 +1,6 @@
 """Read-only retrieval and evidence-checked chat over the whole KG snapshot.
 
-The browser's view choice only frames the answer: retrieval indexes graph.json, so a question asked
+The browser's view choice only frames the answer: retrieval indexes a complete snapshot, so a question asked
 in front of any displayed view still reaches every node and relation the graph holds.
 Attached documents are resolved through server-owned, temporary file handles.
 Credentials and model names are never accepted from the browser.
@@ -26,12 +26,18 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 if __package__:
-    from . import inquiry, insights, chat_files
+    from .affiliations import paper_members as _paper_members, confirmed
+    from . import relations, retrieval, graph_store, query_intent, concepts
+    from . import period, inquiry, insights, chat_files, snapshots
     from . import answer_plan
     from . import comparison, research, answer_views, landscape, landscape_report, chat_topics, chat_web, review_figures
 else:
+    from affiliations import paper_members as _paper_members, confirmed
     import answer_plan
     import inquiry
+    import period
+    import relations, retrieval, graph_store, query_intent, concepts
+    import snapshots
     import chat_files
     import insights
     import comparison
@@ -65,32 +71,33 @@ FIELD_WEIGHTS = (3, 2, 0.5)
 # The page shows the plan, then asks for the answer at once; a plan is used once and kept briefly.
 PLAN_TTL = 600
 MAX_PLANS = 8
-DIGEST_CHARS = 4000
-DIGEST_SECTION = re.compile(r"(?i)##\s+(?:essence|motivation|achievement|how|originality|limitation)\b")
-# graph.json is the archival whole-knowledge-graph snapshot; views/*.json are projections of it.
-# Retrieval reads only graph.json so an answer can reach the whole graph from any displayed view.
+# The size cap applies to JSON fallback for older graphs without a SQLite projection.
 MAX_INDEX_BYTES = 200_000_000
 WORKER_INPUT_CHARS = 4_000_000
 
 # Node kinds and relations kept in each browser view, mirroring
 # build_knowledge_graph.browser_views(). Kept here so the displayed view can be re-derived from
 # the whole graph instead of being loaded as a second, smaller index.
-VIEW_KINDS = {"overview": {"paper", "author", "institution", "institution_parent", "topic"},
+VIEW_KINDS = {"overview": {"paper", "author", "institution", "institution_parent", "topic", *concepts.RELATIONS},
               "geography": {"paper", "institution", "institution_parent", "country"}}
 VIEW_RELATIONS = {"overview": None, "geography": {"affiliated_with", "located_in", "part_of"}}
-TOPIC_RELATIONS = {"classified_in", "category", "subcategory", "has_category", "has_subcategory", "related_paper"}
+TOPIC_RELATIONS = {"classified_in", "category", "subcategory", "has_category", "has_subcategory", "related_paper", "cites", *concepts.RELATIONS.values()}
 # What retrieval reads on a node or a relation. The archival snapshot also carries provenance
 # records and full abstracts; keeping them in the index would cost RAM the local model needs.
-NODE_FIELDS = ("kind", "label", "slug", "date", "doi", "topics", "topic", "category", "subcategory",
-               "paper_count", "identity_scope")
-EDGE_FIELDS = ("relation", "relation_label", "reason")
-PROVENANCE_RELATIONS = {"affiliated_with", "author_affiliated_with", "located_in", "part_of", "related_paper"}
+NODE_FIELDS = ("kind", "label", "slug", "date", "doi", "doi_status", "doi_evidence", "work_id", "topics", "topic", "category", "subcategory",
+               "paper_count", "identity_scope", "ror_id", "institution_id", "author_id", "country", "country_hint")
+EDGE_FIELDS = ("relation", "relation_label", "reason", "direction_status", "topics", "doi", "line", "reference_number")
+PROVENANCE_RELATIONS = {"affiliated_with", "author_affiliated_with", "located_in", "part_of", "related_paper", "cites", *concepts.RELATIONS.values()}
 
 
 class ChatError(Exception):
     def __init__(self, status, message):
         super().__init__(message)
         self.status = status
+
+
+STALE_SNAPSHOT = "화면과 서버의 지식그래프 버전이 다릅니다. 새로고침한 뒤 질문을 다시 보내 주세요."
+STALE_INPUTS = "지식그래프와 현재 논문 자료의 일치 여부를 확인할 수 없습니다. 그래프를 갱신하고 화면을 새로고침한 뒤 다시 질문해 주세요."
 
 
 def validate_request(value):
@@ -114,15 +121,15 @@ def validate_request(value):
     if sum(len(item["content"]) for item in history) > 24000:
         raise ChatError(400, "대화 이력이 너무 깁니다. 새 대화로 시작해 주세요.")
     scope = value.get("scope", {})
-    if (not isinstance(scope, dict) or set(scope) - {"mode", "topic", "selected_id"}
+    if (not isinstance(scope, dict) or set(scope) - {"mode", "topic", "selected_id", "snapshot_id"}
             or not isinstance(scope.get("mode", "overview"), str)
             or scope.get("mode", "overview") not in {"overview", "geography", "topic"}):
         raise ChatError(400, "그래프 범위가 올바르지 않습니다.")
-    for key in ("topic", "selected_id"):
+    for key in ("topic", "selected_id", "snapshot_id"):
         if scope.get(key) is not None and (not isinstance(scope[key], str) or len(scope[key]) > 255):
             raise ChatError(400, "그래프 범위가 올바르지 않습니다.")
     provider = value.get("provider")
-    if provider is not None and (not isinstance(provider, str) or provider not in PROVIDERS):
+    if provider is not None and (not isinstance(provider, str) or provider not in (*PROVIDERS, "kg")):
         raise ChatError(400, "지원하지 않는 대화 모델입니다.")
     if "max_output_tokens" in value and (type(value["max_output_tokens"]) is not int or not 256 <= value["max_output_tokens"] <= 16384):
         raise ChatError(400, "최대 출력 토큰 설정이 올바르지 않습니다.")
@@ -206,28 +213,6 @@ def _read_graph(path, limit):
         return json.load(stream)
 
 
-def _paper_members(nodes, edges):
-    """Papers uniquely reachable from each non-paper node over the relations that were recorded."""
-    members = defaultdict(set)
-    for edge in edges:
-        source, target = nodes[edge["source"]], nodes[edge["target"]]
-        if source.get("kind") == "paper" and target.get("kind") != "paper":
-            members[edge["target"]].add(edge["source"])
-        if target.get("kind") == "paper" and source.get("kind") != "paper":
-            members[edge["source"]].add(edge["target"])
-    # Countries are reached by recorded institution-location links, never by names.
-    countries = defaultdict(set)
-    for edge in edges:
-        if edge.get("relation") != "located_in":
-            continue
-        source, target = nodes[edge["source"]], nodes[edge["target"]]
-        if source.get("kind") == "institution" and target.get("kind") == "country":
-            countries[edge["target"]].update(members[edge["source"]])
-    for key, papers in countries.items():
-        members[key].update(papers)
-    return members
-
-
 def _slim_node(node, short):
     """Retrieval copy of one archival node: identifiers and text, without provenance or full abstracts."""
     copy = {"id": short}
@@ -258,7 +243,7 @@ def _top_by_papers(nodes, members, universe, kind, limit=8):
 
 def _haystack(node):
     parts = [node.get("label"), node.get("essence"), node.get("category"), node.get("subcategory"),
-             node.get("doi"), node.get("topics"), node.get("topic"), node.get("authors")]
+             node.get("doi"), node.get("ror_id"), node.get("topics"), node.get("topic"), node.get("authors")]
     for pair in (node.get("classifications") or {}).values():
         parts.append(pair)
     return " ".join(str(part) for part in parts if part).casefold()
@@ -269,48 +254,75 @@ def _review_digest(path, mtime_ns):
     """Casefolded Essence/Motivation/Achievement/How/Originality/Limitation text of one review.
 
     mtime_ns is only the cache key: a rewritten review is read again."""
-    try:
-        with open(path, "r", encoding="utf-8") as stream:
-            text = stream.read(64000)
-    except (OSError, UnicodeError):
-        return ""
-    parts = []
-    for block in re.split(r"(?m)^(?=## )", text):
-        head, _, body = block.partition("\n")
-        if DIGEST_SECTION.match(head):
-            parts.append(" ".join(body.split())[:700])
-    return " ".join(parts)[:DIGEST_CHARS].casefold()
+    return graph_store.digest(path)
 
 
 class GraphCorpus:
-    """Read-only retrieval over graph.json: the whole knowledge graph, whatever view is on screen."""
+    """Read-only retrieval over the active generation, whatever view is on screen."""
 
     def __init__(self, kg_root, papers_root):
         self.root = Path(kg_root).resolve()
         self.papers_root = Path(papers_root).resolve()
         self.cache = OrderedDict()     # whole-graph index, one snapshot
+        self.rankings = OrderedDict()  # bounded cache of full-snapshot keyword scores only
         self.frames = OrderedDict()    # per-view framing derived from that snapshot, at most two views
         self.lock = threading.Lock()
 
-    def _catalog(self):
-        catalog_path = (self.root / "catalog.json").resolve()
-        if not catalog_path.is_relative_to(self.root):
-            raise ValueError
-        return _read_json(catalog_path, 1_000_000)
+    def revision(self, scope):
+        """Resolve a server-owned path once. Even legacy plans expire on graph replacement."""
+        try:
+            root = snapshots.resolve(self.root)
+            if scope.get("snapshot_id") != (root.name if root != self.root else None):
+                raise ChatError(409, STALE_SNAPSHOT)
+            path = root / "graph.json"
+            if path.resolve() != path:
+                raise ValueError
+            stat = path.stat()
+            return str(path), stat.st_mtime_ns, stat.st_size, stat.st_ino
+        except (OSError, ValueError, RuntimeError):
+            raise ChatError(503, "KG 색인을 읽을 수 없습니다. 그래프를 새로고침하거나 다시 생성해 주세요.") from None
 
-    def _entry(self, scope):
+    def check_revision(self, scope, revision, *, inputs=False):
+        if self.revision(scope) != revision:
+            raise ChatError(409, STALE_SNAPSHOT)
+        if not inputs or not scope.get("snapshot_id"):
+            return
+        # Full input validation is for request boundaries. Internal graph
+        # projections still use the cheap pointer and file revision above.
+        folder = Path(revision[0]).parent
+        try:
+            meta = _read_json(folder / "metadata.json", 1_000_000)
+            if not isinstance(meta, dict) or meta.get("snapshot_id") != folder.name:
+                raise ValueError
+            if "input_stamp" not in meta and not (folder / "manifest.json").exists():
+                return  # Older, unstamped snapshots only have a version.
+            status = snapshots.freshness(self.root, self.papers_root / "_papers_index.json",
+                                         self.papers_root.parent.parent / ".cache/bibliography.sqlite3")
+        except (OSError, ValueError, TypeError, KeyError):
+            status = "unavailable"
+        if status != "fresh":
+            raise ChatError(409, STALE_INPUTS)
+        if self.revision(scope) != revision:
+            raise ChatError(409, STALE_SNAPSHOT)
+
+    def _entry(self, scope, root):
         """Resolve the browser's view choice. The browser names a view, never a path."""
-        catalog = self._catalog()
+        catalog_path = root / "catalog.json"
+        if catalog_path.resolve() != catalog_path:
+            raise ValueError
+        catalog = _read_json(catalog_path, 1_000_000)
+        if catalog.get("snapshot_id") != scope.get("snapshot_id"):
+            raise ChatError(409, STALE_SNAPSHOT)
         mode = scope.get("mode", "overview")
         identifier = scope.get("topic") if mode == "topic" else mode
         entry = next((item for item in catalog["topics" if mode == "topic" else "views"]
                       if item.get("id") == identifier), None)
         if entry is None:
             raise ChatError(400, "선택한 그래프 또는 토픽을 찾을 수 없습니다. 그래프를 새로고침해 주세요.")
-        path = (self.root / entry["file"]).resolve()
-        if not path.is_relative_to(self.root / "views") or path.suffix != ".json":
+        path = (root / entry["file"]).resolve()
+        if not path.is_relative_to(root / "views") or path.suffix != ".json":
             raise ValueError
-        return mode, identifier, entry
+        return mode, identifier, entry, catalog["topics"]
 
     def _frame(self, key, mode, identifier, index):
         """What the selected view shows, re-derived from the whole graph so both can be reported."""
@@ -325,12 +337,15 @@ class GraphCorpus:
                         if (node.get("kind") == "paper" and identifier in node.get("topics", []))
                         or (node.get("kind") in {"topic", "category", "subcategory"}
                             and node.get("topic") == identifier)}
+                keep.update(edge["target"] for edge in edges if edge["source"] in keep
+                            and edge["relation"] in {*concepts.RELATIONS.values()})
                 relations = TOPIC_RELATIONS
             else:
                 keep = {node["id"] for node in nodes.values() if node.get("kind") in VIEW_KINDS[mode]}
                 relations = VIEW_RELATIONS[mode]
             members = [edge for edge in edges if edge["source"] in keep and edge["target"] in keep
-                       and (relations is None or edge.get("relation") in relations)]
+                       and (relations is None or edge.get("relation") in relations)
+                       and (mode != "topic" or not edge.get("topics") or identifier in edge["topics"])]
             frame = {"nodes": keep, "edges": members, "paper_members": _paper_members(nodes, members),
                      "counts": Counter(nodes[node].get("kind", "unknown") for node in keep)}
             self.frames[frame_key] = frame
@@ -344,12 +359,13 @@ class GraphCorpus:
             if key in self.cache:
                 self.cache.move_to_end(key)
                 return self.cache[key]
-            payload = _read_graph(Path(key[0]), key[2])
+            folder = Path(key[0]).parent
+            payload = (graph_store.load(folder) if folder.parent == self.root / "snapshots"
+                       and (folder / graph_store.DATABASE).is_file() else _read_graph(Path(key[0]), key[2]))
+            digests = payload.get("digests")
             metadata = payload.get("metadata", {})
-            # Short ids are positional over the whole snapshot, exactly as
-            # build_knowledge_graph.browser_views assigns them, so an id the browser sends from any
-            # view names the same node here.
-            identifiers = {node["id"]: "n" + str(number) for number, node in enumerate(payload["nodes"])}
+            # Use the builder's exact ID scheme for both legacy and versioned views.
+            identifiers = snapshots.node_ids(payload)
             nodes = {identifiers[node["id"]]: _slim_node(node, identifiers[node["id"]])
                      for node in payload["nodes"]}
             edges = []
@@ -358,23 +374,29 @@ class GraphCorpus:
                     source, target = identifiers[link["source"]], identifiers[link["target"]]
                 except KeyError:
                     raise ValueError("dangling edge") from None
+                link = relations.for_answer(link)
                 edge = {"source": source, "target": target}
                 edge.update({field: link[field] for field in EDGE_FIELDS if link.get(field)})
+                if link["relation"] in {*concepts.RELATIONS.values()}:
+                    edge["evidence"] = link.get("evidence", {})
                 if link["relation"] in PROVENANCE_RELATIONS:
                     edge["provenance"] = link.get("provenance", [])
                 edges.append(edge)
+            if digests is not None and (len(nodes) != metadata["counts"]["nodes"] or len(edges) != metadata["counts"]["edges"]):
+                raise ValueError("Truncated KG store")
             del payload
             adjacent = defaultdict(list)
             for edge in edges:
                 adjacent[edge["source"]].append(edge)
                 if edge["target"] != edge["source"]:
                     adjacent[edge["target"]].append(edge)
-            value = {"nodes": nodes, "edges": edges, "adjacent": adjacent,
+            value = {"nodes": nodes, "edges": edges, "adjacent": adjacent, "digests": digests,
                      "searchable": {node_id: _haystack(node) for node_id, node in nodes.items()},
                      "paper_members": _paper_members(nodes, edges),
                      "counts": Counter(node.get("kind", "unknown") for node in nodes.values()),
                      "metadata": metadata}
             self.cache[key] = value
+            self.rankings.clear()
             self.frames.clear()             # frames are derived from the snapshot they were built with
             while len(self.cache) > 1:      # one whole-graph index is already this server's RAM budget
                 self.cache.popitem(last=False)
@@ -383,28 +405,37 @@ class GraphCorpus:
     def _view(self, scope):
         """Whole-graph index plus the framing of the view on screen; the view never limits retrieval."""
         try:
-            mode, identifier, entry = self._entry(scope)
-            path = (self.root / "graph.json").resolve()
-            if not path.is_relative_to(self.root) or path.suffix != ".json":
-                raise ValueError
-            stat = path.stat()
-            key = (str(path), stat.st_mtime_ns, stat.st_size)
+            key = self.revision(scope)
+            mode, identifier, entry, topics = self._entry(scope, Path(key[0]).parent)
             index = self._whole_graph(key)
+            if index["metadata"].get("snapshot_id") != scope.get("snapshot_id"):
+                raise ChatError(409, STALE_SNAPSHOT)
             frame = self._frame(key, mode, identifier, index)
+            self.check_revision(scope, key)
         except ChatError:
             raise
-        except (OSError, ValueError, TypeError, KeyError):
+        except (OSError, ValueError, TypeError, KeyError, graph_store.sqlite3.Error):
             raise ChatError(503, "KG 색인을 읽을 수 없습니다. 그래프를 새로고침하거나 다시 생성해 주세요.") from None
         declared = (entry.get("node_count"), entry.get("edge_count"))
         if None not in declared and declared != (len(frame["nodes"]), len(frame["edges"])):
             raise ChatError(503, "화면의 그래프와 서버의 지식그래프가 서로 다른 생성본입니다. "
                                  "KG를 다시 생성한 뒤 서버를 재시작해 주세요.")
         return {"nodes": index["nodes"], "edges": index["edges"], "adjacent": index["adjacent"],
-                "searchable": index["searchable"], "paper_members": index["paper_members"],
+                "searchable": index["searchable"], "paper_members": index["paper_members"], "digests": index.get("digests"),
                 "counts": index["counts"], "metadata": index.get("metadata", {}),
                 "view_nodes": frame["nodes"], "view_edges": frame["edges"],
                 "view_paper_members": frame["paper_members"], "view_counts": frame["counts"],
-                "entry": entry, "mode": mode, "topic": identifier if mode == "topic" else None}
+                "entry": entry, "catalog_topics": topics, "mode": mode, "topic": identifier if mode == "topic" else None}
+
+    def prepare_search(self):
+        """Build the first view and BM25 postings locally as the server starts."""
+        folder = snapshots.resolve(self.root)
+        scope = {"snapshot_id": folder.name} if folder != self.root else {}
+        view = self._view(scope)
+        retrieval._index(view)
+        if os.getenv("KG_LOCAL_EMBED") == "1":
+            retrieval.inspect_vectors(view, self.root)
+        return view["metadata"].get("snapshot_id")
 
     def _review_path(self, node):
         return review_figures.review_path(self.papers_root, node.get("slug", ""))
@@ -419,6 +450,24 @@ class GraphCorpus:
             return ""
 
     def _scores(self, view, terms, planned=()):
+        """Reuse keyword ranks, never answers, passages, provider output or scoped subsets."""
+        def cacheable():
+            return (view.get("digests") is not None and not planned and
+                    any(view["searchable"] is index["searchable"] for index in self.cache.values()))
+        key = tuple(terms)
+        with self.lock:
+            if cacheable() and key in self.rankings:
+                self.rankings.move_to_end(key)
+                return self.rankings[key].copy(), []
+        scores, coverage = self._score_nodes(view, terms, planned)
+        with self.lock:
+            if cacheable():
+                self.rankings[key] = scores.copy()
+                while len(self.rankings) > 12:
+                    self.rankings.popitem(last=False)
+        return scores, coverage
+
+    def _score_nodes(self, view, terms, planned):
         """Relevance of every node to the question, plus how well it covers each planned query.
 
         A word counts by its rarity in the graph (idf) and by where it is found: the title, the node's
@@ -432,7 +481,8 @@ class GraphCorpus:
         found = {}
         for key, about in view["searchable"].items():
             node = nodes[key]
-            review = self._digest(node) if node.get("kind") == "paper" else ""
+            review = (view["digests"].get(key, "") if view.get("digests") is not None
+                      else self._digest(node) if node.get("kind") == "paper" else "")
             hits = [word for word in vocabulary if _has(word, about) or _has(word, review)]
             if hits:
                 found[key] = (hits, about)
@@ -455,7 +505,7 @@ class GraphCorpus:
                 scores[key] = score
         return scores, coverage
 
-    def _review(self, node, terms, *, raw=False, limit=2200, known=()):
+    def _review(self, node, terms, *, raw=False, limit=2200, known=(), field=""):
         """Up to three review paragraphs that hold the most terms, the best first until `limit`, shown in
         review order. A paragraph that one of the `known` texts already holds, or that holds the start of
         one (the node's summary), is left out."""
@@ -467,6 +517,8 @@ class GraphCorpus:
                 text = stream.read(64000)
             if raw:
                 return text, url
+            if field:
+                return query_intent.passage(text, field, limit), url
             known = [" ".join(value.split()) for value in known if value and value.strip()]
             paragraphs = []
             for part in re.split(r"\n\s*\n", text):
@@ -486,14 +538,14 @@ class GraphCorpus:
         except (OSError, UnicodeError):
             return "", url
 
-    def _node_text(self, view, key, selected_set, shown_edges, plan, terms, review_terms, topics):
+    def _node_text(self, view, key, selected_set, shown_edges, plan, terms, review_terms, topics, field=""):
         """One node as evidence: its facts, its links among the selected nodes and a review excerpt.
         Before a plan (`plan` is None) it is a short survey entry the planner chooses from; after it, a
         fuller entry whose review excerpt is found with the planned queries too."""
         nodes, in_view, node = view["nodes"], view["view_nodes"], view["nodes"][key]
         near = view["adjacent"][key]
         neighbour_ids = {edge["target"] if edge["source"] == key else edge["source"] for edge in near}
-        fields = ("label", "kind", "date", "doi", "essence", "category", "subcategory", "topic", "topics")
+        fields = ("label", "kind", "date", "doi", "doi_status", "ror_id", "country", "essence", "category", "subcategory", "topic", "topics")
         facts = {field: node[field] for field in fields if field in node}
         authors = node.get("authors")
         if not plan and authors:
@@ -508,13 +560,15 @@ class GraphCorpus:
         relations = []
         for edge in near:
             other = edge["target"] if edge["source"] == key else edge["source"]
+            if edge["relation"] == "affiliated_with" and not confirmed(edge):
+                continue
             if other not in selected_set:
                 continue
             relations.append({"source": nodes[edge["source"]].get("label"), "target": nodes[edge["target"]].get("label"),
-                              "현재 화면 표시 여부": (edge["source"], edge["target"], edge["relation"]) in shown_edges,
-                              **{field: edge[field] for field in ("relation", "relation_label", "reason", "provenance") if field in edge}})
+                              "현재 화면 표시 여부": id(edge) in shown_edges,
+                              **{field: edge[field] for field in ("relation", "relation_label", "reason", "provenance", "doi", "line", "reference_number", "direction_status", "evidence") if field in edge}})
         facts["검색된 노드 간 관계 발췌"] = relations[:4 if plan else 2]
-        review, url = (self._review(node, review_terms if plan else terms,
+        review, url = (self._review(node, review_terms if plan else terms, field=field,
                                     limit=PLAN_REVIEW_CHARS if plan else SURVEY_REVIEW_CHARS,
                                     known=(str(node.get("essence") or ""),))
                        if node.get("kind") == "paper" else ("", None))
@@ -525,7 +579,7 @@ class GraphCorpus:
             text += "\n로컬 리뷰 발췌 (원문 전체가 아닌 보유 리뷰):\n" + review
         return text, url
 
-    def retrieve(self, question, history, scope, *, specialized=True, files=(), plan=None, kept=None, skipped=()):
+    def retrieve(self, question, history, scope, *, specialized=True, files=(), plan=None, kept=None, skipped=(), local_rerank=False, allow_embeddings=True):
         """Evidence for the question. Dedicated routes collect their population by a fixed procedure.
         A general question is first answered from its keywords; with a plan made from that evidence,
         `kept` (node key -> the text the planner reviewed) comes first verbatim, the planned queries find
@@ -536,11 +590,25 @@ class GraphCorpus:
             raise ChatError(409, "선택한 노드를 지식그래프에서 찾을 수 없습니다. 노드를 다시 선택해 주세요.")
         try:
             tagged = "#" in question or chat_topics.BARE_TOPIC.search(question)
-            question, topics = chat_topics.resolve(question, self._catalog()["topics"]) if tagged else (question, [])
+            question, topics = chat_topics.resolve(question, view["catalog_topics"]) if tagged else (question, [])
         except ValueError as exc:
             raise ChatError(400,str(exc)) from None
+        scope_terms = query_intent.scope_text(question)
+        if not topics and re.search(r"(?:현재|이|선택한)\s*(?:토픽|분야)", scope_terms):
+            if view["mode"] != "topic" or not view["topic"]:
+                raise ChatError(400, "토픽 화면을 선택하거나 질문에 #토픽을 지정해 주세요.")
+            topics = [view["topic"]]
+        topic_mode = query_intent.topic_mode(scope_terms, topics)
+        if specialized and not selected and not files and query_intent.is_count(question):
+            if len(topics) < 2 and re.search(r"교집합|합집합|대칭차집합|두\s*(?:토픽|분야|곳)|둘\s*(?:다|중)|하나만\s*속|공통", scope_terms):
+                raise ChatError(400, "비교할 토픽을 #토픽 형식으로 두 개 이상 지정해 주세요.")
+            return query_intent.count(self, view, question, topics, topic_mode)
         if topics:
             view = chat_topics.restrict(view, topics, _paper_members, _haystack)
+            if topic_mode != "union":
+                matched = {k for k, n in view["nodes"].items() if n["kind"] == "paper"
+                           and query_intent.matches_topics(n.get("topics") or [], set(topics), topic_mode)}
+                view = chat_topics.restrict(view, topics, _paper_members, _haystack, paper_keys=matched)
             history = []
             if selected not in view["nodes"]:
                 selected = None
@@ -553,21 +621,27 @@ class GraphCorpus:
                    "view_paper_count": view_counts.get("paper", 0), "view_node_count": len(in_view),
                    "view_edge_count": len(view_edges), "generated_at": view["metadata"].get("generated_at", "")}
         if topics:
-            context.update(filter_topics=topics, filter_label=" · ".join("#"+t for t in topics), query=question)
+            label = ({"intersection": " ∩ ", "exclusive": " 중 하나만 "}.get(topic_mode, " · ")).join("#"+t for t in topics)
+            context.update(filter_topics=topics, filter_label=label, query=question, topic_mode=topic_mode)
         if files:
             # An attached list page that files papers under the category the question names
             # defines the survey population; its text is not a substitute for the reviews.
             listed = landscape.listed(self, view, question, context, files)
             if listed is not None:
                 return listed
-        if specialized:
+        field = query_intent.section(question)
+        if field:
+            context["evidence_section"] = field
+        named = query_intent.named_papers(view, question)
+        if (specialized and not (named and (len(named) != 2 or not comparison._names(question)))
+                and not query_intent.identifier(question)):
             kind = inquiry.classify(question)
             pair = comparison.retrieve(self, view, question, selected, context.copy(), MAX_SOURCE_CHARS) if kind in ("", "contrast") else None
             if pair is not None and (not pair[2].get("comparison_error") or not kind or "논문" in question):
                 return pair
             # A named conference survey keeps its track screening and full population.
             survey = landscape.intent(question) if kind=="year" else None
-            if (survey and survey["venues"] and (survey["fields"] or survey["science"])
+            if (survey and survey["venues"]
                     and not re.search(r"비교|대비",question)):
                 kind = ""
             planned = inquiry.retrieve(self, view, question, selected, context, kind, MAX_SOURCES, MAX_SOURCE_CHARS)
@@ -579,7 +653,7 @@ class GraphCorpus:
             if (topics and all(t=="ai4s" or t.startswith("ai4s-") for t in topics)
                     and not landscape.SCIENCE.search(question) and landscape.SURVEY.search(question)
                     and (chat_topics.general_survey(question) or any(pattern.search(question) for _,_,pattern in landscape.PATTERNS))
-                    and not research._intent(view,question,None)):
+                    and not research._intent(view,question,selected)):
                 survey_query = "AI for Science " + question
             overview = landscape.retrieve(self, view, survey_query, context)
             if overview is not None:
@@ -587,6 +661,37 @@ class GraphCorpus:
             survey = research.survey(self, view, question, selected, context, MAX_SOURCES, MAX_SOURCE_CHARS)
             if survey is not None:
                 return survey
+        # General keyword answers and a second pass using a plan must use the
+        # same time-constrained neighbourhood, including summary counts.
+        if not files and (period.YEAR.search(scope_terms) or period.RECENT.search(scope_terms)):
+            slugs = {k: n.get("slug") for k, n in nodes.items() if n["kind"] == "paper"}
+            records = research._metadata(self.root, set(slugs.values()))
+            dates = {k: records.get(slug, ("",))[0] or research._date(nodes[k].get("date"))
+                     for k, slug in slugs.items()}
+            window = period.resolve(scope_terms, dates.values(), context)
+            eligible = {key for key, date in dates.items() if date[:4] in window}
+            view = chat_topics.restrict(view, topics, _paper_members, _haystack, paper_keys=eligible)
+            nodes, edges, adjacent = view["nodes"], view["edges"], view["adjacent"]
+            # The projection has its own mapping. Never mutate cached graph nodes.
+            for key in eligible:
+                nodes[key] = {**nodes[key], "date": dates[key]}
+            in_view, view_edges = view["view_nodes"], view["view_edges"]
+            counts, view_counts = view["counts"], view["view_counts"]
+            if selected not in nodes:
+                selected = None
+            context.update(paper_count=len(eligible), node_count=len(nodes), edge_count=len(edges),
+                           view_paper_count=view_counts.get("paper", 0), view_node_count=len(in_view),
+                           view_edge_count=len(view_edges), selected_id=selected)
+            if not eligible:
+                context.update(retrieval=answer_plan.GENERAL, matched_count=0,
+                               plan_error=period.describe(context) + "해당 기간의 소장 자료가 없습니다.")
+                return [], [], context
+            question = period.subject(question)
+        named = [k for k in named if k in nodes]
+        if specialized and not files and not selected:
+            lookup = query_intent.exact_lookup(self, view, question, named, context)
+            if lookup:
+                return lookup
         kept = kept or {}
         terms = _terms(question)
         # Follow-up retrieval can reuse user wording; previous assistant claims are never evidence.
@@ -596,6 +701,15 @@ class GraphCorpus:
         # The whole graph is searched, so the question's own wording decides what is relevant and the
         # view on screen only breaks ties: an out-of-view node that matches still becomes evidence.
         scores, coverage = self._scores(view, terms, plan["queries"] if plan else ())
+        scores, paths, diagnostics = retrieval.fuse(
+            view, question, terms, scores, root=self.root, selected=selected,
+            semantic=False if files or not allow_embeddings else True if local_rerank else None)
+        for key in named:
+            if key not in nodes:
+                continue
+            scores[key] = max(scores.values(), default=0) + 1
+            paths[key] = "인용 부호 안의 논문 제목과 일치"
+        context["search"] = diagnostics
         ranked = sorted(scores, key=lambda key: (-scores[key], key not in in_view, key))
         if plan:
             ranked = sorted(scores, key=lambda key: (-scores[key], nodes[key].get("kind") != "paper", key not in in_view, key))
@@ -628,7 +742,8 @@ class GraphCorpus:
         else:
             # Before a plan: a wide survey of the best-scoring nodes for the planner to choose from.
             chosen += [key for key in ranked if key not in chosen][:SURVEY_SOURCES - len(chosen)]
-        context.update(matched_count=len(scores), retrieval=answer_plan.GENERAL)
+        context.update(matched_count=len(scores), retrieval=answer_plan.GENERAL,
+                       evidence_paths={k: paths[k] for k in chosen if k in paths})
         if plan:
             context["planned"] = True
         summary = {"그래프": context["label"],
@@ -643,13 +758,17 @@ class GraphCorpus:
                               "표시 범위 내 종류별 고유 논문 수 상위 항목": view_aggregate},
                    "고유 논문 집계 기준": "논문과 직접 연결된 분류·기관별 중복 제거 편수. 국가는 논문→소속기관→located_in 국가 경로의 고유 논문 수. 한 논문이 여러 기관·국가·분류·토픽에 속할 수 있어 합산하면 전체 편수와 다를 수 있음. 출판물 전체가 아닌 이 로컬 KG 안에서의 수치. '현재 화면' 안의 수치는 화면의 뷰에 표시된 관계로만 계산한 값임.",
                    "생성일": context["generated_at"],
-                   "제약": "인용 관계는 수집하지 않음. related_paper는 인용이 아닌 연관 관계. 논문 소속기관만으로 저자별 소속을 확정할 수 없음. 검색 근거는 부분 발췌임. 화면에 표시되지 않은 노드·관계도 근거로 쓰이며, 각 근거의 '현재 화면 표시 여부'로 구분됨."}
+                   "제약": "cites는 검증된 내부 참고문헌에 한정. related_paper는 주제 연관성만 나타냄. 연결이 없어도 미인용으로 단정할 수 없음. 논문 소속기관만으로 저자별 소속을 확정할 수 없음. 검색 근거는 부분 발췌임. 화면에 표시되지 않은 노드·관계도 근거로 쓰이며, 각 근거의 '현재 화면 표시 여부'로 구분됨."}
         if topics:
             summary["범위"] = context["filter_label"]+"에 속한 논문과 연결 정보만 집계함. 현재 화면 수치도 이 범위와의 교집합임."
+        if "filter_years" in context:
+            summary["범위"] = period.describe(context) + summary["범위"]
         domain = context.get("filter_label", context["label"] + " — 지식그래프 전체")
         sources = [{"id": "G1", "title": domain + " 집계", "text": json.dumps(summary, ensure_ascii=False)}]
         citations = [{"id": "G1", "node_id": None, "label": sources[0]["title"], "kind": "graph", "in_scope": True}]
-        shown_edges = {(edge["source"], edge["target"], edge["relation"]) for edge in view_edges}
+        # _frame and scoped views keep the original edge objects. Two parallel
+        # relationships can share endpoints and type but belong to different topics.
+        shown_edges = {id(edge) for edge in view_edges}
         selected_set = set(chosen)
         review_terms = list(dict.fromkeys(terms + [word for text in (plan or {}).get("queries", ()) for word in _terms(text)]))
         # Half of what the kept texts leave of the budget gives each of them more of its review, found with
@@ -665,12 +784,15 @@ class GraphCorpus:
                 path, url = self._review_path(node) if node.get("kind") == "paper" else (None, None)
                 text, url = kept[key], url if path is not None else None
                 if path is not None and more >= 300:
-                    extra, _ = self._review(node, review_terms, limit=more, known=(text, str(node.get("essence") or "")))
+                    extra, _ = self._review(node, review_terms, limit=more, field=field,
+                                            known=(text, str(node.get("essence") or "")))
+                    if extra in text:
+                        extra = ""
                     if extra:
                         text += "\n로컬 리뷰 추가 발췌 (계획의 검색어로 찾음):\n" + extra
                 limit = len(text)
             else:
-                text, url = self._node_text(view, key, selected_set, shown_edges, plan, terms, review_terms, bool(topics))
+                text, url = self._node_text(view, key, selected_set, shown_edges, plan, terms, review_terms, bool(topics), field=field)
                 limit = PLAN_NODE_CHARS if plan else SURVEY_FACT_CHARS + SURVEY_REVIEW_CHARS + 60
             remaining = PLAN_SOURCE_CHARS - sum(len(s["title"]) + len(s["text"]) + 20 for s in sources)
             if remaining < 700:
@@ -680,6 +802,7 @@ class GraphCorpus:
             sources.append({"id": source_id, "title": str(node.get("label", key))[:500], "text": text})
             citations.append({"id": source_id, "node_id": key, "label": str(node.get("label", key)),
                               "kind": node.get("kind", "unknown"), "in_scope": key in in_view,
+                              **({"evidence_path": paths[key]} if key in paths else {}),
                               "date": node.get("date") or "",
                               **({"url": url} if url else {})})
         context["retrieved_nodes"] = len(sources) - 1
@@ -856,17 +979,40 @@ class ChatService:
         procedure settles its own evidence; a general question is planned by the model from the question,
         the conversation, the evidence its keywords found, attached-file excerpts and web results.
         The record is what the answer is built from."""
+        revision = self.corpus.revision(scope)
+        graph_only = provider == "kg"
+        if graph_only and (attached or value.get("web_search")):
+            raise ChatError(400, "첨부 자료나 웹 검색을 사용하려면 대화 모델을 선택해 주세요.")
+        local_rerank = provider == "local" and os.getenv("KG_LOCAL_RERANK") == "1" and not attached
+        if local_rerank or (not graph_only and not attached and os.getenv("KG_LOCAL_EMBED") == "1"):
+            self.corpus.check_revision(scope, revision, inputs=True)
         sources, citations, context = self.corpus.retrieve(question, history, scope, specialized=not attached,
-                                                           files=attached)
+                                                           files=attached, local_rerank=local_rerank,
+                                                           allow_embeddings=not graph_only and not attached)
+        if context.get("direct_answer") and not value.get("web_search"):
+            # Both plan() and _answer() validate the full inputs before returning
+            # a direct result. There is no provider or web call to guard here.
+            return dict(revision=revision, provider="kg", plan=None, info=None,
+                        retrieved=(sources, citations, context), web=None, kept={}, skipped=frozenset(),
+                        attempted=False, card=answer_plan.procedure(sources, context, method=context["answer_plan"]))
+        self.corpus.check_revision(scope, revision, inputs=True)
+        if graph_only:
+            raise ChatError(422, "등록 논문 수나 확인된 DOI를 직접 조회할 수 있습니다. 이 질문에는 대화 모델이 필요합니다.")
         provider, _, settings = self._provider(value, provider)
         general = context["retrieval"] == answer_plan.GENERAL
         asked, earlier = (context["query"], []) if context.get("filter_topics") else (question, history)
         if attached and context["retrieval"] != "research-landscape":
             # The planner reads every node the keywords found beside the file excerpts.
             sources, citations = _attach_sources(sources, citations, context, attached, asked, PLAN_SOURCE_CHARS)
-        web = chat_web.search(asked) if value.get("web_search") else None
-        record = {"provider": provider, "plan": None, "info": None, "retrieved": (sources, citations, context),
+        web = None
+        if value.get("web_search") and not context.get("plan_error"):
+            self.corpus.check_revision(scope, revision, inputs=True)
+            web = chat_web.search(asked)
+        record = {"revision": revision, "provider": provider, "plan": None, "info": None, "retrieved": (sources, citations, context),
                   "web": web, "kept": {}, "skipped": frozenset(), "attempted": False}
+        if general and context.get("plan_error"):
+            record["card"] = answer_plan.unplanned(failure=context["plan_error"])
+            return record
         if not general:
             detailed = (context["retrieval"] == "institution-survey" and research.long_form(
                 asked, len(sources) - 1, settings["max_output_tokens"]))
@@ -876,7 +1022,8 @@ class ChatService:
         web_items = chat_web.task(asked, web["items"])["sources"] if web and web["items"] else []
         # The answer reads the same conversation, so the planner does too.
         conversation = earlier[-answer_plan.MAX_HISTORY:]
-        plan, info = self._plan(provider, settings, question, conversation, context, sources, citations, web_items)
+        plan, info = self._plan(provider, settings, question, conversation, context, sources, citations, web_items,
+                                scope=scope, revision=revision)
         record["info"] = info
         texts = {source["id"]: source["text"] for source in sources}
         nodes = {item["id"]: item["node_id"] for item in citations if item.get("node_id")}
@@ -914,7 +1061,16 @@ class ChatService:
             raise ChatError(409, "답변 계획을 세운 질문과 요청이 달라 답변을 만들지 않았습니다. 질문을 다시 보내 주세요.")
         return record
 
-    def plan(self, value):
+    @staticmethod
+    def _graph_answer(record, scope):
+        _, citations, context = record["retrieved"]
+        result = {"answer": context.pop("direct_answer"), "citations": citations, "context": context,
+                  "model": "KG 직접 조회", "provider": "kg", "settings": {}, "status": "completed"}
+        if scope.get("snapshot_id"):
+            result["snapshot_id"] = context["snapshot_id"] = scope["snapshot_id"]
+        return result
+
+    def plan(self, value, *, inline_graph=False):
         """Gather the evidence and plan the answer from it; the page shows the plan while the answer is made."""
         if isinstance(value, dict) and "plan_id" in value:
             raise ChatError(400, "지원하지 않는 대화 요청입니다.")
@@ -924,12 +1080,18 @@ class ChatService:
             raise ChatError(429, BUSY)
         try:
             record = self._prepare(value, question, history, scope, provider, attached)
-            return {"plan_id": self._remember(value, record), "plan": record["card"], "provider": record["provider"],
-                    "status": "planned"}
+            self.corpus.check_revision(scope, record["revision"], inputs=True)
+            if inline_graph and record["provider"] == "kg":
+                return self._graph_answer(record, scope)
+            result = {"plan_id": self._remember(value, record), "plan": record["card"], "provider": record["provider"],
+                      "status": "planned"}
+            if scope.get("snapshot_id"):
+                result["snapshot_id"] = scope["snapshot_id"]
+            return result
         finally:
             self.slots.release()
 
-    def _plan(self, provider, settings, question, history, context, sources, citations, web):
+    def _plan(self, provider, settings, question, history, context, sources, citations, web, *, scope, revision):
         """One planning call that sees everything the answer can draw on: the question, the conversation,
         the graph scope, the evidence found so far (attached-file excerpts included) and web results.
         Returns the plan and the calls and cost it used. On any failure the plan is None and the info
@@ -940,8 +1102,11 @@ class ChatService:
                              if context["selected_id"] and item.get("node_id") == context["selected_id"]), "")
             request["answer_plan"] = {"question": question, "history": history, "web": web, "selected": selected,
                                       "scope": " · ".join(filter(None, (context["label"], context.get("filter_label"))))}
+            self.corpus.check_revision(scope, revision, inputs=True)
             outcome = self.runtime.generate(request)
         except ChatError as exc:
+            if exc.status == 409:
+                raise
             return None, {"failure": str(exc)}
         except (ValueError, TypeError, KeyError):
             return None, {"failure": PLAN_UNREADABLE}
@@ -961,22 +1126,36 @@ class ChatService:
             return None, {**generation, "failure": PLAN_UNREADABLE}
         return plan, generation
 
-    def answer(self, value):
+    def answer(self, value, *, on_evidence=None):
         """Collect evidence by the plan and answer. Without `plan_id` the same plan step runs first here."""
         question, history, scope, provider = validate_request(value)
+        revision = self.corpus.revision(scope)
+        result = self._answer(value, question, history, scope, provider, on_evidence=on_evidence)
+        self.corpus.check_revision(scope, revision, inputs=True)
+        if scope.get("snapshot_id"):
+            result["snapshot_id"] = result["context"]["snapshot_id"] = scope["snapshot_id"]
+        return result
+
+    def _answer(self, value, question, history, scope, provider, *, on_evidence=None):
         attached = self._attachments(value)
         if not self.slots.acquire(blocking=False):
             raise ChatError(429, BUSY)
         try:
             record = (self._recall(value) if "plan_id" in value
                       else self._prepare(value, question, history, scope, provider, attached))
+            self.corpus.check_revision(scope, record["revision"], inputs=True)
+            if record["provider"] == "kg":
+                if on_evidence:
+                    on_evidence(record["retrieved"][1])
+                return self._graph_answer(record, scope)
             provider, selected, settings = self._provider(value, record["provider"])
             plan, plan_info = record["plan"], record["info"] or {}
             sources, citations, context = record["retrieved"]
             if plan is not None:
                 # Evidence follows the plan: what the planner kept, then what its queries find.
                 sources, citations, context = self.corpus.retrieve(question, history, scope, specialized=False, files=(),
-                                                                   plan=plan, kept=record["kept"], skipped=record["skipped"])
+                                                                   plan=plan, kept=record["kept"], skipped=record["skipped"],
+                                                                   local_rerank=provider == "local" and not attached, allow_embeddings=not attached)
                 context["plan"] = plan
             elif record["attempted"]:
                 context["plan_status"] = "failed"
@@ -1067,6 +1246,9 @@ class ChatService:
                 if overview and context.get("axis") == "method":
                     # Several method analyses per call; a retry after a cut-off costs every section.
                     request["output_target"] = max(8192, request["output_target"])
+            self.corpus.check_revision(scope, record["revision"], inputs=True)
+            if on_evidence is not None:
+                on_evidence(citations)
             result = self.runtime.generate(request)
             if web and web["items"]:
                 chat_web.attach(web, result.get("web_claims", []))

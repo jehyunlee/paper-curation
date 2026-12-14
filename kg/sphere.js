@@ -247,7 +247,7 @@
         const [s, t] = g.extremities(e);
         const si = index.get(s), ti = index.get(t);
         if (si === undefined || ti === undefined || si === ti) continue;
-        edges.push({ s: si, t: ti, color: d.color, size: d.size || 0.6, label: d.label || '', active: (d.zIndex || 0) > 0 });
+        edges.push({ id:e, s: si, t: ti, color: d.color, size: d.size || 0.6, label: d.label || '', active: (d.zIndex || 0) > 0 });
       }
       if (changed) frameReferences();
       if (hovered !== null && !index.has(hovered)) hovered = null;
@@ -545,6 +545,22 @@
       return best;
     }
 
+    // Projected chords are straight lines. Only check them on a node miss
+    // at pointer-up; avoid an extra scan through every edge on mousemove.
+    function pickEdge(x, y) {
+      let best = null, distance = 2.5;
+      for (const e of edges) {
+        const a=e.s, b=e.t, dx=X[b]-X[a], dy=Y[b]-Y[a];
+        const t=((x-X[a])*dx+(y-Y[a])*dy)/(dx*dx+dy*dy);
+        if (!(t>0 && t<1)) continue;
+        const depth=fade(Z[a]+(Z[b]-Z[a])*t);
+        if (!e.active && Math.round(EDGE_ALPHA*depth*LEVELS)===0) continue;
+        const d=Math.hypot(x-X[a]-t*dx,y-Y[a]-t*dy) - (e.active ? 1 : 0);
+        if (d < distance) { best=e.id; distance=d; }
+      }
+      return best;
+    }
+
     function setHover(id) {
       if (id === hovered) return;
       hovered = id;
@@ -579,7 +595,9 @@
       if (!d.moved) {
         const id = pick(ev.offsetX, ev.offsetY);
         lastClick = { id, t: performance.now() };
-        host.click(id);
+        const edge = !id && host.clickEdge ? pickEdge(ev.offsetX,ev.offsetY) : null;
+        if (edge !== null) host.clickEdge(edge);
+        else host.click(id);
         return;
       }
       // a flick keeps the sphere turning for a moment

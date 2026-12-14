@@ -219,7 +219,7 @@ class PlannedFixture:
             {"id": "i", "kind": "institution", "label": "Research Lab"},
             {"id": "t-science", "kind": "topic", "label": "science", "topic": "science"},
             *extra,
-        ], [{"source": "s", "target": "i", "relation": "affiliated_with"}])
+        ], [{"source": "s", "target": "i", "relation": "affiliated_with", "provenance": ["pdf"]}])
         (self.papers / "paper-r").mkdir()
         self.review = self.papers / "paper-r" / "review.md"
         self.review.write_text("---\nfront: matter\n---\n# Quiet paper\n\n## Motivation\nZirconia coating prevents drift.\n\n"

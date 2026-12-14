@@ -62,6 +62,8 @@ class LandscapeTests(unittest.TestCase):
 
         def paper(key, name, venue="", first="", year=2025, doi="", summary=None, kind="conferencePaper"):
             nodes.append(dict(id=key, kind="paper", label=name, slug=key, topics=["neurips"], doi=doi))
+            if key in {"ab", "dup"}:
+                nodes[-1]["work_id"] = "work:ab"
             db.execute("INSERT INTO papers VALUES (?,?,?,?)", (key, str(year), venue, kind))
             folder = papers / key
             folder.mkdir()

@@ -1,0 +1,8 @@
+[
+  {"question":"AlphaFold 3 biomolecular interactions 구조 예측","relevant":["046_Accurate_structure_prediction_of_biomolecular_interactions_w"]},
+  {"question":"Google의 AI co-scientist 가설 생성","relevant":["825_Towards_an_AI_co-scientist"]},
+  {"question":"Yijun Liu transformer context extension survey","relevant":["036_A_survey_on_transformer_context_extension_Approaches_and_eva"]},
+  {"question":"Gemini coding agent AlphaEvolve 알고리즘 설계","relevant":["14006_AlphaEvolve_A_Gemini-powered_coding_agent_for_designing_adva"]},
+  {"question":"RT-1 robotics transformer real world control","relevant":["1554_RT-1_Robotics_Transformer_for_Real-World_Control_at_Scale"]},
+  {"question":"논문 심사에서 LLM이 놓치지 않은 methodological errors human peer review","relevant":["11689_Large_language_models_detect_methodological_errors_that_huma"]}
+]

@@ -7,6 +7,10 @@ import re
 import sqlite3
 from contextlib import closing
 from pathlib import Path
+import sys
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from pipeline.lib.doi_status import classify_doi
 from urllib.parse import unquote, urlsplit
 
 
@@ -284,6 +288,9 @@ def bibliography(folder, paper, db, verified):
             u
             for v in (doi, z.get("DOI"), z.get("url"), review.get("doi"), review.get("arxiv"))
             if (u := public_url(v))
+            and (not u.startswith("https://doi.org/") or z is verified and verified
+                 or (paper.get("doi_status") != "conflict" and
+                     classify_doi(u, folder) not in {"missing", "conflict"}))
         ),
         "",
     )

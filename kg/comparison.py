@@ -6,14 +6,14 @@ import unicodedata
 from collections import defaultdict
 
 if __package__:
-    from . import research
+    from . import research, affiliations, query_intent
 else:
-    import research
+    import research, affiliations, query_intent
 
 _INTENT = re.compile(r"관계|연관|연결|비교|차이|공통|유사|다른 점|어떻게 달|공유|후속|\b(?:vs|versus|compare|relationship|differences?|similarities|between)\b", re.I)
 _SEPARATOR = re.compile(r"(?:와|과|이랑|랑|하고)(?=\s|[A-Z])|\s+(?:vs\.?|versus|and|with|및|대)\s+|\s*[,，&]\s*", re.I)
 _END = re.compile(r"\s*(?:두\s*논문|논문|서로|사이|간|어떤|무슨|어떻게|연구|직접|주요|공통|관계|연관|연결|비교|차이|유사|다른 점|공유|후속)(?:\s|[가-힣?!.]|$)")
-_KINDS = {"author": "저자", "institution": "소속 기관", "paper": "관련 논문",
+_KINDS = {"method":"방법", "dataset":"데이터셋", "limitation":"한계", "author": "저자", "institution": "소속 기관", "paper": "관련 논문",
           "subcategory": "세부 분류", "category": "분류", "topic": "주제"}
 
 
@@ -75,14 +75,7 @@ def _neighbors(view, key):
 
 
 def _weak_affiliation(edges):
-    # A raw PDF extraction can mistake an adjective in an abstract for a company name.
-    for edge in edges:
-        sources = edge.get("provenance") or []
-        if isinstance(sources, str):
-            sources = [sources]
-        if set(sources) - {"pdf", "scopus-unconfirmed"}:
-            return False
-    return True
+    return not any(affiliations.confirmed(e, strict=True) for e in edges)
 
 
 def _connections(view, pair, context):
@@ -90,7 +83,8 @@ def _connections(view, pair, context):
     a, b = (_neighbors(view, key) for key in pair)
     nodes = view["nodes"]
     direct = [{"source": e["source"], "target": e["target"],
-               "label": e.get("relation_label") or e["relation"]} for e in a.get(right, ())]
+               "label": (f"참고문헌 {e.get('reference_number', '')} · {e.get('doi', '')}" if e["relation"] == "cites"
+                         else e.get("relation_label") or e["relation"])} for e in a.get(right, ())]
     common, uncertain = [], []
     order = list(_KINDS)
     for key in a.keys() & b.keys():
@@ -116,6 +110,14 @@ def _connections(view, pair, context):
         connection += " 확인된 공통 노드도 없습니다."
     if uncertain:
         connection += " 소속 근거가 불충분해 제외한 기관 후보는 " + ", ".join(sorted(uncertain)[:4]) + "입니다."
+    if view.get("metadata", {}).get("citation_edges"):
+        relation = [{(edge["source"], edge["target"]) for edge in view["adjacent"].get(k, ())
+                     if edge["relation"] == "cites"} for k in pair]
+        shared_refs = set.intersection(*[{b for a, b in group if a == k} for group, k in zip(relation, pair)])
+        shared_citers = set.intersection(*[{a for a, b in group if b == k} for group, k in zip(relation, pair)])
+        context.update(shared_references=sorted(shared_refs), co_citing_papers=sorted(shared_citers))
+        return (connection + f" 검증된 내부 공통 참고문헌 {len(shared_refs)}편, 두 논문을 함께 인용한 논문 {len(shared_citers)}편."
+                " 참고문헌 수집 범위가 제한되어 연결이 없어도 미인용으로 단정할 수 없습니다.")
     return connection + " 이 KG에는 인용 정보가 없어 직접 인용이나 후속 연구 여부는 판단할 수 없습니다."
 
 
@@ -170,6 +172,9 @@ def retrieve(corpus, view, question, selected, context, max_chars):
         node = nodes[key]
         review, url = corpus._review(node, [], raw=True)
         chunks = _passages(review)
+        focused = query_intent.passage(review, query_intent.section(question) or "how", min(2200, budget))
+        if focused and chunks and focused not in "\n\n".join(chunks):
+            chunks.append(focused)
         if not chunks or budget < 1:
             context["comparison_error"] = f"‘{titles[i]}’의 로컬 리뷰 본문을 확인할 수 없어 두 논문의 내용 비교를 생략했습니다."
             return sources[:1], citations[:1], context

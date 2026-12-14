@@ -121,6 +121,15 @@ class ResearchTests(unittest.TestCase):
         self.assertEqual(result["status"], "insufficient-data")
         self.assertEqual(self.runtime.requests, [])
 
+    def test_institution_year_uses_bibliography_date_and_excludes_undated_work(self):
+        sources, citations, info = self.retrieve("Google의 2026년 연구 성과")
+        self.assertEqual(info["retrieval"], "institution-survey")
+        self.assertEqual(info["filter_years"], ["2026"])
+        self.assertEqual(info["matched_count"], 2)
+        self.assertEqual([c["date"] for c in citations[1:]], ["2026-05-19", "2026-08"])
+        self.assertEqual([s["title"] for s in sources[1:]], [self.nodes[i]["label"] for i in (7, 9)])
+        self.assertFalse(info["additional_papers"])
+
     def test_remaining_candidates_are_neither_prompt_sources_nor_citations(self):
         corpus = self.service.corpus
         sources, citations, ctx = research.survey(corpus, corpus._view({}), QUESTION, None, {}, 3, MAX_SOURCE_CHARS)

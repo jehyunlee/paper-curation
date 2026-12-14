@@ -2,13 +2,15 @@
 from __future__ import annotations
 
 from collections import Counter
+from hashlib import sha256
 import json
 import re
 
 if __package__:
-    from . import answer_text
+    from . import answer_text, claim_evidence
 else:
     import answer_text
+    import claim_evidence
 
 
 _BIO_SENSITIVE = re.compile(
@@ -207,11 +209,11 @@ def _note_number_errors(note, card, repair=False):
     if repair:
         evidence_sentences = {" ".join(s.split()) for s in answer_text.sentences(body)}
         unsupported = any(
-            _numbers(sentence) and " ".join(sentence.split()) not in evidence_sentences
+            claim_evidence.measurements(sentence) and " ".join(sentence.split()) not in evidence_sentences
             for sentence in answer_text.sentences(note)
         )
     else:
-        unsupported = bool(_numbers(note) - _numbers(body))
+        unsupported = claim_evidence.evidence(note, {"card": body}) is None
     return ["note_ungrounded_number"] if unsupported else []
 
 
@@ -438,10 +440,36 @@ def triaged(data, part):
         raise TriageValidationError("overview", batch_ids, "overview_refs_duplicate", duplicate_refs)
     if not minimum_refs <= len(refs) <= maximum_refs:
         raise TriageValidationError("overview", batch_ids, "overview_refs_count")
+    if claim_evidence.evidence(overview, {sid: _card_body(cards[sid]) for sid in refs}) is None:
+        raise TriageValidationError("overview", batch_ids, "overview_ungrounded_number", refs)
     return dict(group=part["group"], notes=notes, picks=picks, overview=overview, overview_refs=refs)
 
 
-def merge_triage(results):
+def _representative(batches, papers, question):
+    """Compare every reviewed card, including batches assigned zero detail slots."""
+    pool = {sid: note for batch in batches for sid, note in batch["notes"].items()}
+    ranks = {sid: rank for batch in batches for rank, sid in enumerate(batch["picks"], 1)}
+    query = claim_evidence.words(question)
+
+    def priority(sid):
+        paper = papers.get(sid, {})
+        note = pool[sid]
+        body = _card_body(paper.get("card")) or paper.get("text", "")
+        words = claim_evidence.words(paper.get("title", "") + " " + body + " " + note)
+        relevant = len(words & query)
+        measured = any(m["metric"] and m["unit"] for m in claim_evidence.measurements(body))
+        evaluated = bool(re.search(r"검증|평가|대비|비교|benchmark|baseline", body, re.I))
+        recommended = 1 / ranks[sid] if sid in ranks else 0
+        # Avoid input-order tie breaking. G IDs are assigned in retrieval order.
+        key = paper.get("title", "") + "\n" + body + "\n" + note
+        return (note != "근거 부족", relevant, measured + evaluated + recommended,
+                recommended, sha256(key.encode()).digest())
+
+    return max(pool, key=priority)
+
+
+def merge_triage(results, request=None):
+    results = list(results)
     review = {"groups":{}, "notes":{}}
     for item in results:
         group = review["groups"].setdefault(item["group"], {"picks":[], "overview":"", "overview_refs":[]})
@@ -449,6 +477,14 @@ def merge_triage(results):
         group["overview"] = " ".join(filter(None, (group["overview"], item["overview"])))
         group["overview_refs"] += item["overview_refs"]
         review["notes"].update(item["notes"])
+    params = (request or {}).get("params", {})
+    papers = {p["id"]: p for p in params.get("sources", [])[1:]}
+    for name, group in review["groups"].items():
+        batches = [item for item in results if item["group"] == name]
+        picks = group["picks"]
+        if len(batches) > 1 and picks:
+            lead = _representative(batches, papers, params.get("question", ""))
+            group["picks"] = [lead, *(sid for sid in picks if sid != lead)][:len(picks)]
     return review
 
 
@@ -597,14 +633,10 @@ def _numbers(text):
     return set(re.findall(r"(?<![\w.])\d+(?:\.\d+)?(?=\s*(?:%|배|점|개|건|명|편|시간|일|년|km|mm|초|회))",text.replace(",","")))
 
 
-def _numeric_tokens(text):
-    return {value.replace(",", "") for value in
-            re.findall(r"(?<![\w.])\d+(?:,\d{3})*(?:\.\d+)?", text)}
-
-
-def _supported(text, allowed):
-    """Sentences whose figures all appear in the evidence. The others are dropped, never repaired."""
-    return " ".join(s for s in answer_text.sentences(text) if _numeric_tokens(s) <= allowed)
+def _supported(text, passages):
+    """Drop a sentence if its measurements cannot be verified together."""
+    return " ".join(s for s in answer_text.sentences(text)
+                    if claim_evidence.evidence(s, passages) is not None)
 
 
 _OUTLINE_FIELDS = ("overview", "motivation", "approach", "result", "limit")
@@ -630,12 +662,10 @@ def _checked_synthesis(data, papers):
             return {"text":"미확인", "refs":[]}
         # Prose that names a source ID or a figure absent from the cited evidence is
         # dropped sentence by sentence. The rest of the batch stays valid.
-        allowed = set().union(*(_numeric_tokens(index[ref]["text"]) for ref in refs))
-        supported = [sentence for sentence in answer_text.sentences(_clean(text))
-                     if _numeric_tokens(sentence) <= allowed]
+        supported = _supported(_clean(text), {ref: index[ref]["text"] for ref in refs})
         if not supported:
             return {"text":"미확인", "refs":[]}
-        return {"text":" ".join(supported), "refs":list(dict.fromkeys(refs))}
+        return {"text":supported, "refs":list(dict.fromkeys(refs))}
 
     description = checked_text(data["description"])
     raw_branches = data["branches"]
@@ -674,9 +704,9 @@ def cited(data, sources):
         src=papers[sid]
         # Each ID resolves to a complete, server-selected evidence passage. A model cannot
         # supply its own quotation or extend the paper's figures beyond that passage.
-        allowed=_numeric_tokens(src["text"])
-        finding=_supported(_clean(row["finding"]),allowed)
-        analysis=_supported(_clean(row["analysis"]),allowed)
+        passage = {sid: src["text"]}
+        finding=_supported(_clean(row["finding"]),passage)
+        analysis=_supported(_clean(row["analysis"]),passage)
         if not finding:
             text=("구체 결과를 근거에서 확인하기 어려움."
                   if _bio_safety([src]) else analysis or "구체 결과를 확인할 근거가 부족함.")
@@ -698,10 +728,9 @@ def cited(data, sources):
                 raise DetailValidationError("invalid representative paper notes", "lead_structure")
             src=papers[sid]
             # The review's own originality notes are part of a representative's evidence.
-            evidence=src["text"]+" "+src.get("originality","")
-            allowed=_numeric_tokens(evidence)
+            evidence=src["text"]+"\n"+src.get("originality","")
             for key in ("contribution","originality"):
-                value=_supported(_clean(note[key]),allowed)
+                value=_supported(_clean(note[key]),{sid:evidence})
                 # 'The first' or 'the only' stays only when the paper's own evidence says so.
                 value=" ".join(s for s in answer_text.sentences(value)
                                if all(word in evidence for word in _SUPERLATIVE.findall(s)))
@@ -754,6 +783,20 @@ def _merge_syntheses(items):
 def compose(sources, citations, context, claims):
     """Build flow-level output from cited synthesis and corpus-derived counts."""
     index = {src["id"]:src for src in sources}
+    links = []
+
+    def link(text, refs, *, originality=False):
+        if not refs or not text or text == "미확인":
+            return
+        passages = {sid: index[sid]["text"] for sid in refs}
+        if originality:
+            for sid in refs:
+                passages[sid] += "\n" + index[sid].get("originality", "")
+        matches = claim_evidence.evidence(text, passages)
+        if matches is None:
+            raise ValueError("unsupported landscape measurement")
+        links.extend(matches)
+
     used = {claim["source_id"]:claim for claim in claims}
     if not used or len(used) != len(claims) or "G1" in used:
         raise ValueError("bad landscape evidence")
@@ -764,6 +807,9 @@ def compose(sources, citations, context, claims):
                 any(not isinstance(note, str) or len(note) > 1500 or re.search(r"\[[GS]\d+\]", note)
                     for note in notes)):
             raise ValueError("bad landscape citation")
+        link(claim["text"], [sid])
+        for note in notes:
+            link(note, [sid], originality=True)
     rows, sections, edges = [], [], []
     groups = context["groups"]
     total = context["matched_count"]
@@ -805,6 +851,14 @@ def compose(sources, citations, context, claims):
                        for ref in item["outline"][field]["refs"]):
                     raise ValueError("outline cites another flow")
         merged = _merge_syntheses(synthesis_items)
+        link(merged["description"], merged["description_refs"])
+        for branch in merged["branches"]:
+            link(branch["text"], branch["refs"])
+            for note in branch["note"].split(" · "):
+                link(note, branch["refs"])
+        for entries in merged["outline"].values():
+            for entry in entries:
+                link(entry["text"], entry["refs"])
         subtopics = " · ".join(f"{key} {count}편" for key, count in group["subtopics"].items()) or "미확인"
         row = dict(cells=[name, f"{group['count']:,}편 ({100*group['count']/total:.1f}%)",
                           subtopics, merged["description"]], refs=["G1", *ids])
@@ -875,5 +929,6 @@ def compose(sources, citations, context, claims):
                           for group in groups])
     view = dict(title=label+" 연구 흐름", columns=["연구 흐름", "논문 수와 비중", detail, "설명"],
                 rows=rows, figures=[diagram] if total > 1 else [],
+                claim_evidence=claim_evidence.unique(links),
                 landscape=dict(scope=scope, summary=summary, sections=sections, conclusion=conclusion))
     return dict(answer=body, citations=cited, presentation=view)

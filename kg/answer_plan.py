@@ -233,6 +233,9 @@ def procedure(sources, context, *, method="", detailed=False):
     """A dedicated route's box: its fixed procedure, the population it settled on and the answer layout."""
     route = context["retrieval"]
     scope = (sources[0]["text"] if sources else "") or context.get("plan_error") or context.get("comparison_error") or ""
+    if route in {"registry-count", "doi-lookup"}:
+        return _card("procedure", route, context["answer_plan"], method=method, scope=scope,
+                     outline=[("결과", "생성 모델을 거치지 않고 현재 그래프의 근거를 그대로 표시")])
     if route == "research-landscape":
         axis = "주된 방법론" if context.get("axis") == "method" else "주된 연구 질문"
         quota = (context.get("triage") or {}).get("quota") or {}

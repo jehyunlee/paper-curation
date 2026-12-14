@@ -179,6 +179,10 @@ function testPng(width,height) {
             representative:'G3',all_refs:['G3'],reviewed:true}
         ],conclusion:'**Synthetic implication**\nA synthetic cross-flow finding [G1]'
       }};
+      landscapeView.claim_evidence=[{source_id:'G2',sentence_id:'G2:S2',claim:'정확도 90% 확인.',
+        quote:'<script>unexpected()</script> 정확도 90% 확인.',
+        measurements:[{metric:'정확도',value:'90',unit:'%',condition:['test'],comparison:['base']}]},
+        {source_id:'G9',sentence_id:'G9:S1',claim:'Invalid reference',quote:'Private'}];
       const landscapeFixture=document.createElement('section');landscapeFixture.id='landscapeFixture';
       landscapeFixture.append(window.KGAnswers.mount({view:landscapeView,question:'Synthetic landscape',
         citations:[
@@ -200,6 +204,14 @@ function testPng(width,height) {
         content:'**DUPLICATE LANDSCAPE INTRO**\nRaw legacy summary [G1]'}));
       document.querySelector('main').append(landscapeFixture);
     },portraitPng.length);
+    const evidence=page.locator('#landscapeFixture .claim-evidence');
+    await evidence.locator(':scope > summary').click();
+    assert.equal(await evidence.locator('.claim-passage').count(),1);
+    await evidence.locator('.claim-passage summary').click();
+    assert.match(await evidence.innerText(),/G2:S2/);
+    assert.match(await evidence.innerText(),/비교 대상 base · 조건 test/);
+    assert.equal(await evidence.locator('script').count(),0);
+    await evidence.locator(':scope > summary').click();
     assert.deepEqual(requests,[]);
     assert.equal(await page.locator('.directed polygon').count(),2);
     assert.equal(await page.locator('.undirected polygon').count(),0);
@@ -512,6 +524,8 @@ function testPng(width,height) {
       await landscapePage.goto(pathToFileURL(landscapeFile).href);
       assert.equal(await landscapePage.evaluate(()=>document.characterSet),'UTF-8');
       assert.equal(await landscapePage.locator('script').count(),0);
+      assert.match(await landscapePage.locator('.claim-passage blockquote').textContent(),/정확도 90% 확인/);
+      assert.equal(await landscapePage.locator('.claim-passage a').getAttribute('href'),'#ref-G2');
       assert.deepEqual(await landscapePage.locator('h2').allTextContents(),
         ['I. 연구 흐름','II. 방법론별 상세','참고문헌']);
       assert.deepEqual(await landscapePage.locator('.landscape-report-range > h3').allTextContents(),

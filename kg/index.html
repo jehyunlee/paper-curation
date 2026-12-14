@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Paper Curation Knowledge Graph</title>
-  <link rel="stylesheet" href="style.css?v=2">
+  <link rel="stylesheet" href="style.css?v=3">
   <link rel="stylesheet" href="reports.css?v=1">
   <link rel="stylesheet" href="chat.css?v=8">
   <link id="answerStyles" rel="stylesheet" href="answers.css?v=10">
@@ -46,8 +46,23 @@
         <div class="search"><span aria-hidden="true">⌕</span><input id="q" type="search" placeholder="논문·저자·기관 검색" autocomplete="off" disabled></div>
         <div id="searchResults" class="search-results" hidden></div>
       </section>
+      <section class="kg-tools"><h2>그래프 발행 연도와 신뢰도</h2>
+        <form id="graphFilter">
+          <div class="kg-years"><input id="graphFrom" aria-label="시작 연도" type="number" placeholder="시작 연도" min="1000" max="2999">–<input id="graphTo" aria-label="종료 연도" type="number" placeholder="종료 연도" min="1000" max="2999"></div>
+          <div class="kg-years" id="yearSliders" hidden>
+            <input id="rangeFrom" type="range" aria-label="시작 연도 조절">
+            <input id="rangeTo" type="range" aria-label="종료 연도 조절">
+          </div>
+          <label><input id="graphTrust" type="checkbox">미확정 소속·방향 보류 관계 제외</label>
+          <p class="hint">기간 지정 시 연도 미상 논문을 제외합니다. 필터 사용 시 근거 논문이 표시되지 않는 저자–기관 연결도 제외합니다. 질문에는 기간을 직접 적어 주세요.</p>
+          <button type="submit">적용</button> <output id="graphFilterStatus"></output>
+        </form>
+        <details id="graphAnalysis"><summary>공동연구 · 기간 비교 · 내보내기</summary>
+          <div id="graphSummary"></div><button id="graphExport" type="button">부분 그래프 JSON 저장</button>
+        </details>
+      </section>
       <section><h2>노드 종류 <span id="kindTotal"></span></h2><div id="kinds" class="checks"></div></section>
-      <section><h2>연결</h2><div id="relations" class="checks"></div><p class="hint">관련 논문 연결은 의미·내용의 연관성입니다. 인용 관계는 포함하지 않습니다.</p></section>
+      <section><h2>연결</h2><div id="relations" class="checks"></div><p class="hint">관련 논문은 내용상 연관성을, 인용은 실제 참고문헌을 나타냅니다. 연결선을 누르거나 노드 상세에서 근거를 확인하세요.</p></section>
       <section><h2>화면에 표시할 노드</h2><label class="range" for="limit"><span>표시 상한</span><output id="limitOut">800</output></label><input id="limit" type="range" min="200" max="1600" step="200" value="800"><p class="hint">많은 연결을 한 화면에 겹치지 않도록 일부를 표시합니다. 검색과 상세 정보는 선택한 그래프 전체를 조회합니다.</p></section>
       <button id="reset" class="wide subtle" type="button">필터 초기화</button>
       <p id="dataNotice" class="hint" role="status" hidden></p>
@@ -156,10 +171,10 @@
   <script src="vendor/graphology-0.26.0.umd.min.js"></script>
   <script src="vendor/graphology-library-0.8.0.min.js"></script>
   <script src="vendor/sigma-3.0.2.min.js"></script>
-  <script src="sphere.js?v=2"></script>
-  <script src="graph-model.js?v=4"></script>
+  <script src="sphere.js?v=3"></script>
+  <script src="graph-model.js?v=5"></script>
   <script src="previews.js?v=2"></script>
-  <script src="app.js?v=4"></script>
+  <script src="app.js?v=5"></script>
   <script src="reports.js?v=1"></script>
   <script src="answers.js?v=14"></script>
   <script src="chat_files.js?v=1"></script>

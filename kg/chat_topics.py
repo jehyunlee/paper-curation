@@ -2,12 +2,17 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+if __package__:
+    from . import concepts
+else:
+    import concepts
+
 import difflib
 import re
 
 _URL = r"(?:https?://|www\.)[^\s<>]+"
 _MENTION = re.compile(_URL + r"|(?<![\w@#./])#([\w+-]+)", re.I)
-_SUFFIX = re.compile(r"(?:에서는|에서|으로|의|을|를|은|는|과|와|만)$")
+_SUFFIX = re.compile(r"(?:에서는|에서|으로|에도|에|의|을|를|은|는|과|와|만)$")
 BARE_TOPIC = re.compile(_URL + r"|(?<![\w@#./-])(ai4s-neur(?:ips|ups|tips)\d{4})(?=(?:에서는|에서|의|은|는)?(?:\s|$))", re.I)
 
 
@@ -53,7 +58,7 @@ def general_survey(question):
                for word in re.findall(r"[\w+-]{2,}",question.lower()))
 
 
-def restrict(view, topics, paper_members, haystack):
+def restrict(view, topics, paper_members, haystack, *, paper_keys=None):
     """Project the union of the tagged papers and their own bibliographic context.
 
     Keep archival IDs. Never walk from an author or institution back to other papers,
@@ -64,23 +69,29 @@ def restrict(view, topics, paper_members, haystack):
     papers = {k for k,n in nodes.items() if n["kind"] == "paper" and allowed.intersection(n.get("topics", ()))}
     keep = papers | {k for k,n in nodes.items() if n.get("topic") in allowed
                      and n["kind"] in {"topic","category","subcategory"}}
+    if paper_keys is not None:
+        papers = set(paper_keys)
+        keep = set(papers)
     todo = list(papers)
     while todo:
         key = todo.pop()
         for edge in view["adjacent"].get(key, ()):
             other = edge["target"]
             if (edge["source"] == key and other not in keep and
-                    edge["relation"] in {"authored","affiliated_with","part_of","located_in"} and
-                    nodes[other]["kind"] in {"author","institution","institution_parent","country"}):
+                    edge["relation"] in {"authored","affiliated_with","part_of","located_in",*concepts.RELATIONS.values(),
+                                         "classified_in","category","subcategory"} and
+                    (nodes[other]["kind"] in {"author","institution","institution_parent","country",*concepts.RELATIONS}
+                     or paper_keys is not None and nodes[other]["kind"] in {"topic","category","subcategory"})):
                 keep.add(other)
                 todo.append(other)
     scoped = {k: n for k,n in nodes.items() if k in keep}
-    for key in papers:
+    for key in (papers if paper_keys is None else ()):
         node = nodes[key]
         scoped[key] = {**node, "topics":[v for v in node["topics"] if v in allowed],
                        "classifications":{k:v for k,v in node.get("classifications",{}).items() if k in allowed}}
     edges = [e for e in view["edges"] if e["source"] in keep and e["target"] in keep
-             and e["relation"] != "author_affiliated_with"]
+             and e["relation"] != "author_affiliated_with"
+             and (not allowed or not e.get("topics") or allowed.intersection(e["topics"]))]
     adjacent = defaultdict(list)
     for edge in edges:
         adjacent[edge["source"]].append(edge)
@@ -88,7 +99,8 @@ def restrict(view, topics, paper_members, haystack):
             adjacent[edge["target"]].append(edge)
     shown = view["view_nodes"] & keep
     shown_edges = [e for e in view["view_edges"] if e["source"] in shown and e["target"] in shown
-                   and e["relation"] != "author_affiliated_with"]
+                   and e["relation"] != "author_affiliated_with"
+             and (not allowed or not e.get("topics") or allowed.intersection(e["topics"]))]
     return dict(view, nodes=scoped, edges=edges, adjacent=adjacent, paper_members=paper_members(scoped,edges),
                 counts=Counter(n["kind"] for n in scoped.values()),
                 searchable={k:haystack(n) for k,n in scoped.items()}, view_nodes=shown, view_edges=shown_edges,
