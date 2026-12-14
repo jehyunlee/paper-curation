@@ -267,16 +267,22 @@
     finally { checking = false; renderProviders(); renderSettings(); controls(); }
   }
   function clearCandidates() {
+    if(pending) {
+      pending.candidates=null;
+      pending.candidatesCleared=true;
+    }
     if(pending?.preview?.querySelector('.chat-candidates')) {
       pending.preview.remove();
       pending.preview=null;
     }
+    if($('#chatMessages .chat-search-only'))renderMessages();
   }
   function updateContext(next) {
     const switched=next.snapshot_id !== context.snapshot_id;
     if (switched) stopWaiting();
     thread().draft = $('#chatQuestion').value;
     const nextKey = keyFor(next);
+    if(nextKey!==activeKey || next.selected_id!==context.selected_id)clearCandidates();
     const inspecting=!switched && next.inspect && nextKey!==activeKey && Boolean(thread().messages.length || thread().draft || thread().error || files.hasFiles());
     $('#chatUseView').hidden=!inspecting;
     if (inspecting) {
@@ -286,7 +292,6 @@
     }
     context = next;
     const changed = nextKey !== activeKey;
-    if(changed)clearCandidates();
     activeKey = nextKey;
     files.setContext(activeKey);
     $('#chatScope').textContent = context.label || '그래프 확인 중…';
@@ -578,16 +583,22 @@
       `${file.name} · ${file.partial?'관련 부분 발췌':'전달한 텍스트'} ${Number(file.chars).toLocaleString('ko-KR')}자`));
     return box;
   }
-  function renderMessages() {
+  function renderMessages(searchOnly=null) {
     const messages=$('#chatMessages');messages.replaceChildren();
     const items=thread().messages;
     window.PaperKG.displayReferences(evidenceNodes(thread().highlight),thread().highlight?.corpus);
-    if (!items.length) messages.append(welcome());
+    if (!items.length && !searchOnly) messages.append(welcome());
     for (const message of items) {
       messages.append(messageView(message));
       if (message.plan) messages.append(planView(message));
     }
     if (pending?.key===activeKey && pending.preview) messages.append(pending.preview);
+    if(searchOnly) {
+      // Keep only the original search list in this render, outside history and answer exports.
+      const card=element('article','chat-message chat-stream chat-search-only');
+      card.append(element('div','chat-author','검색한 논문 · 생성 답변 없음'),searchOnly);
+      messages.append(card);
+    }
     const last = messages.lastElementChild;
     const question=last?.classList.contains('plan') ? last.previousElementSibling
       : last?.previousElementSibling?.classList.contains('plan') ? last.previousElementSibling.previousElementSibling : last?.previousElementSibling;
@@ -604,7 +615,7 @@
   async function streamedReply(response,request,scope,planning) {
     const reader=response.body.getReader(), decode=new TextDecoder('utf-8',{fatal:true});
     const broken=()=>new Error('답변 전송이 중단되었습니다. 질문을 다시 보내 주세요.');
-    let buffer='', result=null, lead='', preview=null;
+    let buffer='', result=null, lead='', preview=null, sawEvidence=false;
     const publish=(label,body)=>{
       preview=element('article','chat-message chat-stream');
       preview.append(element('div','chat-author',label),body);
@@ -616,7 +627,11 @@
       if(request!==pending || request.controller.signal.aborted) throw broken();
       if(event?.snapshot_id!==scope.snapshot_id) throw new Error(STALE);
       if(result || !event) throw broken();
-      if(event.type==='error') throw new Error(typeof event.error==='string' ? event.error : broken().message);
+      if(event.type==='error') {
+        if(typeof event.error!=='string' || !event.error.trim())throw broken();
+        request.generationFailed=!planning && sawEvidence && Boolean(scope.snapshot_id) && event.status===502;
+        throw new Error(event.error);
+      }
       if(event.type==='complete') {
         result=event.result;
         if(!result || result.snapshot_id!==scope.snapshot_id) throw new Error(STALE);
@@ -642,10 +657,14 @@
           if(paper.excerpt)item.append(element('div','chat-stream-source',paper.excerpt));
           list.append(item);
         }
-        publish('먼저 찾은 논문 · 답변 근거 검토 중',list);
+        if(!request.candidatesCleared && request.key===activeKey) {
+          request.candidates=list;
+          publish('먼저 찾은 논문 · 답변 근거 검토 중',list);
+        }
         return;
       }
       if(event.type==='evidence' && !preview) {
+        sawEvidence=true;
         const body=element('div','chat-text','그래프에서 답변 근거를 찾았습니다.');
         if(Number.isSafeInteger(event.paper_count) && event.paper_count>0 &&
             /^G\d+$/.test(event.first?.id) && typeof event.first?.label==='string') {
@@ -708,6 +727,7 @@
     if ($('#chatSend').disabled) return;
     let question=$('#chatQuestion').value.trim();
     if (!question) return;
+    clearCandidates();
     const current=thread(), key=activeKey, scope={...context};
     const provider=selectedProvider(), chosen=chosenSettings(provider);
     const preparation={key};preparing=preparation;controls();
@@ -769,6 +789,7 @@
       if (planned.provider!=='kg' || planned.status!=='completed') {
         const plan=planCard(planned.plan);
         if (!plan || typeof planned.plan_id!=='string') throw new Error('답변 계획을 읽지 못했습니다. 다시 질문해 주세요.');
+        if(plan.failure || plan.source==='keywords' || (planned.provider && planned.provider!==body.provider))clearCandidates();
         message.plan=plan;controls();
         if (key===activeKey) renderMessages();
         result=await post('/api/chat',{...body,plan_id:planned.plan_id});
@@ -805,9 +826,11 @@
     } finally {
       clearInterval(clock);
       if (id===sequence) {
+        const searchOnly=body.provider==='local' && !controller.signal.aborted && pending.generationFailed
+          ? pending.candidates : null;
         pending=null;
         controls();
-        if (key===activeKey) renderMessages();
+        if (key===activeKey) renderMessages(searchOnly);
       }
     }
   }
@@ -860,6 +883,6 @@
   $('[data-hide="chat"]')?.addEventListener('click',clearCandidates);
   $('[data-panel="chat"]')?.addEventListener('change',event=>{if(!event.target.checked)clearCandidates();});
   window.addEventListener('kg:context',event=>updateContext(event.detail));
-  window.addEventListener('pagehide',stopWaiting);
+  window.addEventListener('pagehide',()=>{clearCandidates();stopWaiting();});
   renderMessages();updateContext(context);checkConfiguration();
 })();

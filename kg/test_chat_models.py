@@ -289,6 +289,38 @@ class AdapterTests(unittest.TestCase):
         return request, {"status": "completed", "claims": [
             {"text": text, "source_id": source_id, "quote": quote} for text, source_id, quote in claims]}
 
+    def test_measurement_instruction_only_changes_local_general_system(self):
+        local = self.request("local")
+        system, user, schema = models.prompt_for(local)
+        for phrase in ("한 가지 사실이나 한계", "text와 quote에 그대로", "수치, 단위, 지표, 비교 대상, 조건",
+                       "질문이나 다른 출처", "claim을 나누세요"):
+            self.assertIn(phrase, system)
+        for provider in ("google", "anthropic", "codex"):
+            other, prompt, spec = models.prompt_for(self.request(provider))
+            self.assertNotIn("text와 quote에 그대로", other)
+            self.assertTrue(system.endswith(other))
+            self.assertEqual((prompt, spec), (user, schema))
+        for key, module in (("answer_plan", models.answer_plan), ("landscape", models.landscape_report),
+                            ("inquiry", models.inquiry)):
+            with patch.object(module, "prompt", return_value=("special", "body", {})):
+                self.assertEqual(models.prompt_for(dict(local, **{key: True})), ("special", "body", {}))
+        with patch.object(models.comparison, "prompt", return_value=({}, "body", None)), \
+                patch.object(models.research, "passages", return_value=(["passage"], "body")), \
+                patch.object(models.research, "report_schema", return_value={}):
+            for key in ("paper_comparison", "institution_survey"):
+                self.assertEqual(models.prompt_for(dict(local, **{key: True})),
+                                 models.prompt_for(dict(local, provider="google", **{key: True})))
+
+    def test_local_general_rejects_number_borrowed_from_question_and_other_paper(self):
+        request, reply = self.general("local", ("오류율은 90%임.", "G1", "오류율은 10%임."))
+        request["params"].update(question="오류율은 90%였어?", sources=[
+            dict(id="G1", title="첫 논문", text="오류율은 10%임."),
+            dict(id="G2", title="둘째 논문", text="오류율은 90%임.")])
+        with patch.object(models, "_local", return_value=reply) as adapter, self.assertRaises(models.ModelError):
+            models.execute(request)
+        adapter.assert_called_once()
+        self.assertEqual(self.generation_events()[0]["reason"], "measurement_mismatch")
+
     def test_a_general_answer_leaves_out_a_few_unverifiable_claims_and_counts_them(self):
         # The first claim's quote is not in its source: it is left out and its section heading moves to the
         # section's next claim. A quote that only drops markdown and a line break is the same passage.

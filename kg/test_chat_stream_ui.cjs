@@ -26,7 +26,8 @@ const path=require('node:path');
       window.fetch=async(url,options)=>{
         if(url==='/api/chat/config' && window.offline) return Response.json({available:false,providers:[]});
         if(url==='/api/chat/config') return Response.json({available:true,default_provider:'local',
-          providers:[{id:'local',label:'Fixture',execution:'local',model:'demo',available:true,settings:{}}]});
+          providers:[{id:'local',label:'Fixture',execution:'local',model:'demo',available:true,settings:{}},
+            {id:'anthropic',label:'Cloud fixture',execution:'cloud-api',model:'test',available:true,settings:{}}]});
         if(url==='/api/chat/plan' && window.offline && options.headers.Prefer==='return=representation') {
           calls.push({body:JSON.parse(options.body),inline:true});
           return Response.json({...window.legacy,status:'completed'});
@@ -155,12 +156,58 @@ const path=require('node:path');
     await send({type:'complete',result},true);
     await completed.nth(1).waitFor();
     await page.click('#chatNew');
+    const failed={type:'error',status:502,error:'인용을 확인할 수 없습니다.'};
+    const searchOnly=page.locator('.chat-search-only');
+    const switchBack=()=>page.evaluate(()=>{
+      window.dispatchEvent(new CustomEvent('kg:context',{detail:{...scope,mode:'geography'}}));
+      window.dispatchEvent(new CustomEvent('kg:context',{detail:scope}));
+    });
+    for(const fault of ['local','early','expired','stale','truncated','cancel','switch','hide','cloud','reshow','new']) {
+      await page.selectOption('#chatProvider',fault==='cloud'?'anthropic':'local');
+      await ask('생성 실패 '+fault);
+      assert.equal(await searchOnly.count(),0);
+      assert.deepEqual(await page.evaluate(()=>calls.at(-1).body.history),[]);
+      await send(candidates);
+      await papers.waitFor();
+      await send(plan,true);
+      await page.waitForFunction(()=>calls.at(-1).url==='/api/chat');
+      if(fault!=='early') {
+        await send(evidence);
+        await preview.getByText(/논문 자료 2건/).waitFor();
+      }
+      if(fault==='local') {
+        await send(lead);
+        await preview.getByText(/검증 결과/).waitFor();
+      }
+      if(fault==='switch')await switchBack();
+      if(fault==='hide')await page.click('[data-hide="chat"]');
+      if(fault==='cancel')await page.click('#chatStop');
+      else if(fault==='truncated')await page.evaluate(()=>output.close());
+      else if(fault==='stale')await send({...failed,snapshot_id:'other'},true);
+      else if(fault==='expired')await send({...failed,status:409},true);
+      else await send(failed,true);
+      await page.locator('#chatError').waitFor();
+      assert.equal(await page.inputValue('#chatQuestion'),'생성 실패 '+fault);
+      assert.equal(await completed.count(),0);
+      if(['local','reshow','new'].includes(fault)) {
+        await searchOnly.getByText('검색한 논문 · 생성 답변 없음').waitFor();
+        assert.equal(await page.innerText('#chatError'),failed.error);
+        assert.match(await searchOnly.innerText(),/첫 후보[\s\S]*잠정 발췌/);
+        assert.doesNotMatch(await page.innerText('#chatMessages'),/검증 결과|자료 2건|기관 순위/);
+        assert.equal(await searchOnly.locator('a').getAttribute('href'),'http://localhost/papers/demo/index.html');
+        assert.equal(await searchOnly.locator('button,img,script,.answer-tools').count(),0);
+        if(fault==='local')continue; // The next send must clear the card and omit the failed turn.
+        if(fault==='reshow')await switchBack();
+        if(fault==='new')await page.click('#chatNew');
+      }
+      assert.equal(await preview.count(),0);
+    }
     for(const fault of ['cancel','error','duplicate','stale','switch','hide','close','truncated']) {
       await ask('계획 '+fault);
       await send(candidates);
       await papers.waitFor();
       if(fault==='cancel')await page.click('#chatStop');
-      if(fault==='error')await send({type:'error',error:'계획 오류'},true);
+      if(fault==='error')await send(failed,true);
       if(fault==='duplicate')await send(candidates,true);
       if(fault==='stale')await send({...plan,snapshot_id:'other'},true);
       if(fault==='truncated')await page.evaluate(()=>output.close());

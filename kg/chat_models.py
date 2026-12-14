@@ -593,6 +593,11 @@ def prompt_for(request):
               "verbatim from the text of the claim's own source: never join passages with an ellipsis, paraphrase, "
               "translate or quote another source. Never include private reasoning in the output. "
               "Return ONLY one JSON object matching this JSON Schema:\n" + json.dumps(CLAIMS_SCHEMA, ensure_ascii=False))
+    if request.get("provider") == "local":
+        system = ("한 가지 사실이나 한계를 물으면 직접 답하는 근거만 골라 짧게 답하세요. "
+                  "측정 결과는 원문의 해당 문장을 text와 quote에 그대로 옮기세요. "
+                  "같은 quote에 없는 수치, 단위, 지표, 비교 대상, 조건을 추가하거나 질문이나 다른 출처에서 가져와 합치지 마세요. "
+                  "근거가 다르면 claim을 나누세요.\n" + system)
     user = request["params"]["question"] + "\nSources:\n" + "\n\n".join(
         "[" + source["id"] + "] " + source["title"] + "\n" + source["text"] for source in sources)
     return system, user, CLAIMS_SCHEMA
