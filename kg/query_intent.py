@@ -1,8 +1,12 @@
 """Small deterministic routes for explicit bibliographic questions and exact counts."""
 from __future__ import annotations
 
+import json
 import re
 import unicodedata
+from collections import Counter
+from itertools import zip_longest
+from urllib.parse import quote, unquote
 
 if __package__:
     from . import period, research, review_passages, works
@@ -211,6 +215,128 @@ def passage(text, field, limit, terms=(), known=()):
         chunks.append(part)
         previous = number
     return "".join(chunks)
+
+
+_BROAD_REQUEST = re.compile(
+    r"전문|전체|원문|분석|종합|비교|대조|대비|차이|공통|동향|요약|정리|해설|설명|풀어\s*줘|상세|자세|장문|길게|보고서|"
+    r"리스트|목록|나열|표로|표를|표\s*(?:형태|형식)|도표|그래프|차트|도식|추천|제안|의견|생각|전망|"
+    r"서지|제목|저자|학술지|저널|발행|출판|연도|출처|소속|인용|DOI|arxiv\s*id|https?://|"
+    r"논문들|연구들|(?:여러|모든|다수|두|세|다른|복수|각)\s*(?:[편개]의?\s*)?(?:연구|논문)|"
+    r"(?:논문|연구)[은는]?\s*(?:[2-9]|[1-9]\d+|두|세)\s*[개편]|"
+    r"각각|모두|함께|그리고|또한|더불어|및|동시에|둘\s*다|(?:\w+와|\w+과)\s+\S+의\s|"
+    r"(?:성과|방법|한계점?|성능|수치|결과|여부|정확도)(?:와|과)|(?:얼마|무엇|뭐|알려\s*주|말해\s*주)고|"
+    r"(?:며|이고|였고|됐고|했고|는지|인가|인지)\s*[,，]?\s+(?!알려|말해|궁금)|"
+    r"(?:\d+|두|세|네|다섯)\s*(?:가지|개씩|편|문단|문장|단락|줄|자\b|단어|토큰)|\b(?:vs|compare|list|table)\b", re.I)
+
+
+def _single_fact(question):
+    """Reserve line selection for an explicit, standalone Korean factual question."""
+    if not isinstance(question, str) or len(question) > 300 or len(_QUOTED.findall(question)) > 1:
+        return False
+    text = _QUOTED.sub(" ", question).strip()
+    if (not re.search("[가-힣]", text) or re.search(r"[\r\n;；]|[?？].", text)
+            or _BROAD_REQUEST.search(text) or identifier(question) or is_count(question)):
+        return False
+    if not re.search(r"[?？]$|(?:인지|나요|는가|됐나|했나|뭐야|알려\s*(?:줘|주세요))$", text):
+        return False
+    ask = focus(question)
+    field = section(question)
+    if len(re.findall(r"몇|얼마|무엇|뭐|어느\s*정도|어떤|어떻게|왜|언제|어디", ask)) > 1:
+        return False
+    # A verb in a relative clause (e.g. "재현했던 연구") is background.
+    if re.search(r"(?:검증|입증|확인|재현)[을를이가은는]?\s*"
+                 r"(?:여부를?|(?:됐|되었|했|이뤄졌|수행됐)(?:나|어|는가|는지|습니까|을까)?|[된한]\s*(?:거야|건가|것인가))"
+                 r"(?:요|\s*알려\s*(?:줘|주세요))?[?？]?$", ask):
+        return True
+    if field == "limitation":
+        return bool(re.search(r"한계|제약|약점|미검증|어려운\s*이유|하지\s*못|해도\s*될|봐도\s*될|"
+                              r"남는\s*이유|(?:근거|증거|검증|입증).{0,15}(?:부족|어렵|어려|충분)", ask))
+    return bool(re.search(r"몇\s*(?:%|퍼센트|점|배|명|개|건|회|번|초|분|시간|일|년|만|억)", ask)
+                or re.search(r"(?:정확도|재현율|정밀도|F1|AUC|RMSE|MAE|평균|중앙값|표본\s*수).{0,12}얼마", ask, re.I)
+                or field == "achievement" and re.search(r"얼마|몇|수치", ask))
+
+
+def _review_url(url):
+    match = isinstance(url, str) and re.fullmatch(r"/papers/([^/]+)/index\.html", url)
+    if not match:
+        return False
+    slug = unquote(match[1])
+    return (not slug.startswith((".", "_")) and not re.search(r"[/\\%?#\x00-\x1f]", slug)
+            and quote(slug, safe="") == match[1])
+
+
+_PRIMARY_REVIEW = "\n로컬 리뷰 발췌 (원문 전체가 아닌 보유 리뷰):\n"
+_EXTRA_REVIEW = "\n로컬 리뷰 추가 발췌 (계획의 검색어로 찾음):\n"
+
+
+def _public_lines(text):
+    for _, _, block in review_passages.blocks(text, legacy=True):
+        for raw in block.splitlines():
+            line = re.sub(r"^(?:[-*+•]|\d+[.)])\s+", "", raw.strip()).strip()
+            if (8 <= len(line) <= 700 and not line.endswith((":", "：", ",", ";"))
+                    and not re.search(r"[\[\]…<>]|\.\.\.|^(?:#|제목|논문명|title\s*[:：]|로컬 리뷰 (?:추가 )?발췌)|"
+                                      r"\bG\d+\b|비공개|내부용|기밀|사견", line, re.I)):
+                yield line
+
+
+def _selection_lines(text, excerpt):
+    """Alternate the original and plan-selected lines, starting with the original."""
+    before, _, extra = text.partition(_EXTRA_REVIEW)
+    _, marker, review = before.partition(_PRIMARY_REVIEW)
+    originals = set(_public_lines(review if marker else before))
+    first = dict.fromkeys(line for line in _public_lines(excerpt) if line in originals)
+    added = dict.fromkeys(line for line in _public_lines(extra) if line not in first)
+    for pair in zip_longest(first, added):
+        yield from (line for line in pair if line)
+
+
+def review_selection(question, sources, citations):
+    """Offer verbatim review lines only. A model can select IDs, never compose a quote."""
+    if not _single_fact(question):
+        return None
+    by_id = {s["id"]: s for s in sources if isinstance(s.get("id"), str)}
+    if len(by_id) != len(sources):
+        return None
+    counts = Counter(c.get("id") for c in citations)
+    # A quoted paper is a hard constraint. Never substitute a better-ranked neighbour.
+    quoted = re.findall(r"""[“‘"'「《]([^”’"」》\n]+)[”’"'」》]""", question)
+    if quoted:
+        wanted = title_key(quoted[0])
+        citations = [c for c in citations if c.get("kind") == "paper"
+                     and isinstance(c.get("label"), str) and title_key(c["label"]) == wanted]
+        if not wanted or len(quoted) != 1 or len(citations) != 1:
+            return None
+    passages, papers = {}, set()
+    result = {"question": question, "passages": passages}
+    remaining = 12000 - len(json.dumps(result, ensure_ascii=False))
+    for c in citations:
+        sid, title, url, excerpt = (c.get(k) for k in ("id", "label", "url", "excerpt"))
+        if (c.get("kind") != "paper" or not isinstance(sid, str) or not re.fullmatch(r"G[1-9][0-9]*", sid)
+                or counts[sid] != 1 or not _review_url(url) or url in papers
+                or not isinstance(title, str) or not title.strip() or excerpt is not None and not isinstance(excerpt, str)):
+            continue
+        source = by_id.get(sid, {})
+        text = source.get("text")
+        if not isinstance(text, str) or source.get("title", title) != title:
+            continue
+        number = 0
+        for line in _selection_lines(text, excerpt or ""):
+            if title_key(line) == title_key(title):
+                continue
+            key = f"{sid}:L{number + 1}"
+            item = {"source_id": sid, "quote": line, "title": title}
+            cost = len(json.dumps({key: item}, ensure_ascii=False))
+            if cost > remaining:
+                continue
+            passages[key] = item
+            papers.add(url)
+            remaining -= cost
+            number += 1
+            if number == 8:
+                break
+        if len(papers) == 10:
+            break
+    return result if passages else None
 
 
 _DOI = re.compile(r"(?<!\w)10\.\d{4,9}/[-a-zA-Z0-9.:_()/+]+")

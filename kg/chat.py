@@ -257,6 +257,13 @@ def _review_digest(path, mtime_ns):
     return graph_store.digest(path)
 
 
+def _complete_lines(text, limit):
+    """Never present a cut-off qualification or negation as a complete review line."""
+    if len(text) <= limit or text[limit] == "\n":
+        return text[:limit]
+    return text[:limit].rpartition("\n")[0]
+
+
 class GraphCorpus:
     """Read-only retrieval over the active generation, whatever view is on screen."""
 
@@ -512,9 +519,10 @@ class GraphCorpus:
             return "", None
         try:
             with path.open("r", encoding="utf-8") as stream:
-                text = stream.read(64000)
+                text = stream.read(64001)
             if raw:
-                return text, url
+                return text[:64000], url
+            text = _complete_lines(text, 64000)
             return query_intent.passage(text, field or "auto", limit, terms, known), url
         except (OSError, UnicodeError):
             return "", url
@@ -781,7 +789,9 @@ class GraphCorpus:
             if remaining < 700:
                 break
             source_id = "G" + str(len(sources) + 1)
-            text = text[:min(remaining - 200, limit)]
+            budget = min(remaining - 200, limit)
+            # The first line holds KG metadata. Only review lines after it are quoted.
+            text = _complete_lines(text, budget) if "\n" in text[:budget] else text[:budget]
             sources.append({"id": source_id, "title": str(node.get("label", key))[:500], "text": text})
             # The candidate passage is for retrieval inspection only. An answer
             # will replace it with the quotes actually checked for that claim.
@@ -1231,8 +1241,16 @@ class ChatService:
                 request["institution_survey"] = True
             if pair:
                 request["paper_comparison"] = True
+            # A standalone fact can be answered with the exact review lines.
+            # Follow-ups, selected nodes and reports need the full conversation or graph.
+            selection = None
+            if (provider == "local" and context["retrieval"] == answer_plan.GENERAL
+                    and not (attached or value.get("web_search") or value.get("history") or scope.get("selected_id"))):
+                selection = query_intent.review_selection(question, sources, citations)
             papers = [c["id"] for c in citations if c["kind"] == "paper"]
-            if (not attached or overview) and len(papers) >= 2 and not context.get("concise") and not insights.SHORT.search(question):
+            if selection:
+                request["review_selection"] = selection
+            elif (not attached or overview) and len(papers) >= 2 and not context.get("concise") and not insights.SHORT.search(question):
                 request["synthesis"] = dict(question=question, papers=papers)
             if provider != "local":
                 request["output_target"] = _models().initial_tokens(
@@ -1309,6 +1327,13 @@ class ChatService:
                         or re.search(r"\[G\d+\]", claim["text"])):
                     raise ChatError(502, "모델 답변에 확인할 수 없는 인용이 있어 표시하지 않았습니다.")
                 paragraph = claim["text"].strip()
+                if selection:
+                    if claim["text"] != claim["quote"] or not any(
+                            item["source_id"] == claim["source_id"] and item["quote"] == claim["quote"]
+                            for item in selection["passages"].values()):
+                        raise ChatError(502, "선택한 리뷰 문장을 확인하지 못했습니다.")
+                    if not lines:
+                        paragraph = "**리뷰 발췌**\n" + paragraph
                 if pair:
                     other = claim.get("other_quote")
                     if (claim["source_id"] != "G2" or not isinstance(other, str) or not other.strip()

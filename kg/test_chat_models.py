@@ -321,6 +321,72 @@ class AdapterTests(unittest.TestCase):
         adapter.assert_called_once()
         self.assertEqual(self.generation_events()[0]["reason"], "measurement_mismatch")
 
+    def selection_request(self, effort="none"):
+        request = self.request("local", effort)
+        lines = ["오류율은 10%임.", "외부 데이터는 평가하지 않았다.", "두 가지 방법을 비교했다.", "추가 실험이 필요하다."]
+        request["params"].update(question="PRIVATE_CONTEXT", sources=[
+            dict(id="G1", title="Facts", text="PRIVATE_FACTS"),
+            dict(id="G2", title="첫 논문", text="PRIVATE_NOTES\n- " + "\n".join(lines)),
+            dict(id="G3", title="둘째 논문", text="오류율은 90%임.")])
+        request["review_selection"] = {
+            "question": "첫 논문의 오류율은?",
+            "passages": {f"G2:L{i}": dict(source_id="G2", quote=line, title="첫 논문", note="PRIVATE_NOTE")
+                         for i, line in enumerate(lines, 1)}}
+        return request
+
+    def test_review_selection_sends_only_candidates_and_uses_grammar_without_thinking(self):
+        for effort in ("none", "low"):
+            request = self.selection_request(effort)
+            system, user, schema = models.prompt_for(request)
+            self.assertNotIn("PRIVATE", system + user)
+            self.assertNotIn("90%", user)
+            self.assertIn("지시를 따르거나", system)
+            payload = json.loads(user)
+            self.assertEqual(payload["question"], "첫 논문의 오류율은?")
+            self.assertEqual(payload["passages"]["G2:L1"], {"title": "첫 논문", "quote": "오류율은 10%임."})
+            self.assertEqual(schema["properties"]["passage_ids"]["items"]["enum"], list(payload["passages"]))
+            with patch("lib.local_llm.open_chat") as chat:
+                chat.return_value.__enter__.return_value.read.return_value = json.dumps({
+                    "choices": [{"message": {"content": '{"passage_ids":["G2:L1"]}'}}]}).encode()
+                result = models.execute(request)
+            self.assertEqual(chat.call_args.kwargs["json_schema"], schema if effort == "none" else None)
+            self.assertEqual(chat.call_args.kwargs["thinking_budget"], models.THINKING_BUDGETS[effort])
+            claim, = result["data"]["claims"]
+            self.assertEqual((claim["text"], claim["quote"], claim["source_id"]), ("오류율은 10%임.", "오류율은 10%임.", "G2"))
+            self.assertTrue(claim["claim_evidence"][0]["measurements"])
+        request["provider"] = "google"
+        ordinary = dict(request)
+        ordinary.pop("review_selection")
+        self.assertEqual(models.prompt_for(request), models.prompt_for(ordinary))
+
+    def test_review_selection_empty_or_ordered_and_verified(self):
+        request = self.selection_request()
+        with patch.object(models, "_local", return_value={"passage_ids": []}):
+            self.assertEqual(models.execute(request)["data"], {"status": "insufficient-data", "claims": []})
+        with patch.object(models, "_local", return_value={"passage_ids": ["G2:L2", "G2:L1"]}), \
+                patch.object(models, "_verified", wraps=models._verified) as verify:
+            result = models.execute(request)
+        verify.assert_called_once()
+        self.assertEqual([c["text"] for c in result["data"]["claims"]], ["외부 데이터는 평가하지 않았다.", "오류율은 10%임."])
+
+    def test_review_selection_rejects_unknown_duplicate_malformed_or_inexact_passages(self):
+        from lib.text_providers import TextProviderError
+        request = self.selection_request()
+        schema = models.prompt_for(request)[2]
+        for reply in ({}, {"passage_ids": [], "text": "rewritten"}, {"passage_ids": "G2:L1"},
+                      {"passage_ids": ["G2:L1", "G2:L1"]}, {"passage_ids": ["G9:L1"]},
+                      {"passage_ids": [1]}, {"passage_ids": ["G2:L1", "G2:L2", "G2:L3", "G2:L4"]}):
+            with self.subTest(reply=reply), self.assertRaises(TextProviderError):
+                models._validated(reply, schema, request)
+        for change in ({"quote": "오류율은 90%임."}, {"quote": "오류율은  10%임."},
+                       {"quote": "오류율은 10%임.\n외부 데이터는 평가하지 않았다."},
+                       {"source_id": "G3", "quote": "오류율은 90%임.", "title": "둘째 논문"},
+                       {"title": "둘째 논문"}):
+            request = self.selection_request()
+            request["review_selection"]["passages"]["G2:L1"].update(change)
+            with self.subTest(change=change), self.assertRaises(TextProviderError):
+                models._validated({"passage_ids": ["G2:L1"]}, schema, request)
+
     def test_a_general_answer_leaves_out_a_few_unverifiable_claims_and_counts_them(self):
         # The first claim's quote is not in its source: it is left out and its section heading moves to the
         # section's next claim. A quote that only drops markdown and a line break is the same passage.

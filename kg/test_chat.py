@@ -14,7 +14,7 @@ from unittest.mock import Mock, patch
 
 from kg import chat_models
 from kg.build_knowledge_graph import browser_views
-from kg.chat import ChatError, ChatService, GraphCorpus, SharedRuntime, validate_request
+from kg.chat import ChatError, ChatService, GraphCorpus, SharedRuntime, _complete_lines, validate_request
 from kg.serve import create_server
 
 
@@ -159,6 +159,53 @@ class ChatTests(unittest.TestCase):
         result = self.service.answer({"question": "Agent chemistry"})
         self.assertEqual(len(result["citations"]), 1)
         self.assertEqual(result["citations"][0]["excerpt"], "Agent chemistry\n\nAgents improve chemistry.")
+
+    def test_local_fact_quotes_only_the_selected_review_lines(self):
+        quote = "한 실험실에서만 평가해 다른 환경에서의 재현성은 검증하지 못했다."
+        (self.papers / "paper-a" / "review.md").write_text("## Limitation\n- " + quote)
+        body = {"question": "Agent chemistry 연구에서 일반화하기 어려운 이유는 뭐야?"}
+        original = self.runtime.generate
+        tamper = False
+
+        def respond(request):
+            if request.get("answer_plan"):
+                return original(request)
+            choice = request["review_selection"]
+            self.assertEqual(choice["question"], body["question"])
+            self.assertNotIn("synthesis", request)
+            item = next(iter(choice["passages"].values()))
+            self.assertIn(quote, item["quote"])
+            text = "다른 실험실에서도 검증했다." if tamper else item["quote"]
+            claim = dict(source_id=item["source_id"], quote=item["quote"], text=text)
+            return {"status": "completed", "data": {"claims": [claim]}}
+
+        self.runtime.generate = respond
+        result = self.service.answer(body)
+        citation, = result["citations"]
+        self.assertIn(quote, citation["excerpt"])
+        self.assertEqual(result["answer"], f"**리뷰 발췌**\n{citation['excerpt']} [{citation['id']}]")
+        tamper = True
+        with self.assertRaisesRegex(ChatError, "선택한 리뷰 문장"):
+            self.service.answer(body)
+
+        self.runtime.generate = original
+        for extra in ({"history": [{"role": "user", "content": "이전 질문입니다."}]},
+                      {"scope": {"mode": "overview", "selected_id": self.node_id("a")}}):
+            self.service.answer({**body, **extra})
+            self.assertNotIn("review_selection", self.runtime.requests[-1])
+
+    def test_review_budget_never_drops_the_negation_at_the_end_of_a_line(self):
+        first = "초기 실험에서 작동을 확인했다."
+        last = "성능이 목표치에 도달했다"
+        text = first + "\n" + last + "는 근거는 없다."
+        self.assertEqual(_complete_lines(text, len(first)), first)
+        self.assertEqual(_complete_lines(text, len(first + "\n" + last)), first)
+        self.assertEqual(_complete_lines(text, len(text)), text)
+        base = "## Limitation\n" + text
+        filler = "\n" * (64000 - base.index("는 근거는 없다."))
+        (self.papers / "paper-a" / "review.md").write_text(filler + base)
+        value, _ = self.corpus._review(self.nodes[0], [], field="limitation")
+        self.assertEqual(value, first)
 
     def test_attached_file_is_real_citable_evidence_and_remains_separate_from_graph(self):
         document = self.root / "실험 메모.txt"

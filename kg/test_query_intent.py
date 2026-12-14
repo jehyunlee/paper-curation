@@ -1,7 +1,113 @@
 """No provider needed to count papers or look up verified bibliography entries."""
+import json
 import unittest
 from unittest.mock import patch
 from kg import chat, query_intent, research, test_inquiry
+
+
+class ReviewSelectionTests(unittest.TestCase):
+    question = "실내에서 측정한 나무 바닥재의 내구성을 옥외에서도 입증했다고 보기 어려운 이유는 뭐야?"
+    line = "비에 젖은 바닥재의 마찰 계수는 검증되지 않았다."
+    extra_marker = "\n로컬 리뷰 추가 발췌 (계획의 검색어로 찾음):\n"
+
+    def records(self, excerpt, number=2):
+        sid, title = f"G{number}", f"Test model {number}"
+        return (dict(id=sid, title=title, text="KG facts\n로컬 리뷰 발췌 (원문 전체가 아닌 보유 리뷰):\n" + excerpt),
+                dict(id=sid, kind="paper", label=title, url=f"/papers/{number}_test/index.html", excerpt=excerpt))
+
+    def test_explicit_questions_keep_literal_lines(self):
+        source, citation = self.records("- " + self.line + "\n[…]\n* 별도 평가의 정확도는 71.4%였다.")
+        for prompt in (self.question, "독립 자료로도 검증됐어?", "모델의 한계는 뭐야?", "이 모델의 정확도는 몇 %였어?",
+                       "이 연구의 참여자는 몇 명이었어?", "성능은 얼마나 향상됐나요?",
+                       "교차 검증이 이뤄졌나?", "이 연구에서 독립 검증을 했나?", "F1은 얼마였어?"):
+            with self.subTest(prompt=prompt):
+                result = query_intent.review_selection(prompt, [source], [citation])
+                self.assertEqual(result["question"], prompt)
+                self.assertEqual(result["passages"], {
+                    "G2:L1": dict(source_id="G2", title="Test model 2", quote=self.line),
+                    "G2:L2": dict(source_id="G2", title="Test model 2", quote="별도 평가의 정확도는 71.4%였다.")})
+
+    def test_does_not_take_over_other_routes(self):
+        source, citation = self.records(self.line)
+        for prompt in ("여러 논문의 한계는?", "두 연구의 한계는?", "한계를 자세히 분석해줘?", "한계와 성과는?",
+                       "전문에서 한계는?", "성능을 표로 정리해줘?", "대표 한계 세 가지는?", "검증된 모델 목록은?",
+                       "무엇을 추천해?", "한계는? 성능은?", "다른 논문과 비교할 때 한계는?",
+                       "‘First Paper’와 ‘Other Paper’의 한계는?", "정확도가 높은 저자는 몇 명이야?",
+                       "논문은 몇 편이야?", "이 모델의 사용 방법은?", "What are its limitations?",
+                       "X와 Y의 검증 여부는?", "성능은 얼마고 한계는 뭐야?", "모델의 한계를 말해 주고 수치도 알려줘",
+                       "두 개의 논문에서 한계는?", "실험에 몇 명이 참여했으며 몇 일이 걸렸어?",
+                       "재현했던 연구의 훈련 과정을 설명해 줄래?", "검증했던 연구의 훈련 과정은?",
+                       "재현한 연구는 어떤 절차를 사용했어?", "검증됐는지, 정확도는 몇 점인지 알려줘",
+                       "어떤 방법을 썼고 한계는 뭐야?", "검증은 됐고 한계는 뭔가?",
+                       "성능 개선에 대한 네 의견은?", "한계에 대해 보고서로 써 줘?", "성능" * 200 + "은 얼마야?"):
+            with self.subTest(prompt=prompt):
+                self.assertIsNone(query_intent.review_selection(prompt, [source], [citation]))
+
+    def test_local_urls_unique_ids_and_full_source_line_are_required(self):
+        source, citation = self.records(self.line)
+        def select(s, c):
+            return query_intent.review_selection(self.question, s, c)
+        for url in (None, "https://site/papers/test/index.html", "/papers/_cache/index.html",
+                    "/papers/a%2Fb/index.html", "/papers/%2E%2E/index.html", "/papers/a/index.html?x=1",
+                    "/papers/../index.html", "/papers/a/b/index.html", "/papers/test/review.md"):
+            self.assertIsNone(select([source], [dict(citation, url=url)]), url)
+        self.assertIsNone(select([dict(source, id="G9")], [citation]))
+        self.assertIsNone(select([source, source], [citation]))
+        self.assertIsNone(select([source], [citation, citation]))
+        self.assertIsNone(select([source], [dict(citation, kind="graph")]))
+        self.assertIsNone(select([source], [dict(citation, excerpt=self.line[4:])]))
+        self.assertIsNone(select([dict(source, text="## Private\n" + self.line)], [citation]))
+        self.assertIsNone(select([source], [dict(citation, excerpt=self.line.replace("마찰 ", ""))]))
+
+    def test_unique_quoted_title_only(self):
+        other, neighbour = self.records("겨울철 노면의 온도는 측정하지 않았다.", 3)
+        source, citation = self.records(self.line)
+        q = "‘Test Model 2’의 한계는 뭐야?"
+        result = query_intent.review_selection(q, [other, source], [neighbour, citation])
+        self.assertEqual(list(result["passages"]), ["G2:L1"])
+        self.assertIsNone(query_intent.review_selection(q, [other], [neighbour]))
+        self.assertIsNone(query_intent.review_selection(q, [other, source], [neighbour, dict(citation, excerpt="")]))
+        self.assertIsNone(query_intent.review_selection(q, [dict(other, title=source["title"]), source],
+                                                       [dict(neighbour, label=source["title"]), citation]))
+
+    def test_extra_lines_share_the_budget_without_repeating_primary(self):
+        primary = [f"목재 {i}번은 실내에서 측정했다." for i in range(12)]
+        source, citation = self.records("\n".join(primary))
+        source["text"] += self.extra_marker + primary[0] + "\n- " + self.line + "\n## Private\n미공개 개인 기록이다."
+        result = query_intent.review_selection(self.question, [source], [citation])
+        lines = [item["quote"] for item in result["passages"].values()]
+        self.assertEqual(lines, [primary[0], self.line, *primary[1:7]])
+
+    def test_exact_extra_marker_is_required_without_initial_excerpt(self):
+        source, citation = self.records("초기 자료를 후보로 보내지 않는다.")
+        citation.pop("excerpt")
+        extra = self.extra_marker + self.line + "\n[…]\n추가 검증은 생략됨…\n[1] 목재의 밀도는 일정하다."
+        text = source["text"] + extra
+        result = query_intent.review_selection(self.question, [dict(source, text=text)], [citation])
+        self.assertEqual([item["quote"] for item in result["passages"].values()], [self.line])
+        self.assertIsNone(query_intent.review_selection(self.question,
+                          [dict(source, text=text.replace("계획의 검색어", "유사 검색어"))], [citation]))
+        self.assertIsNone(query_intent.review_selection(self.question, [dict(source, text=text, id="G5")], [citation]))
+
+    def test_private_or_incomplete_lines_do_not_reach_selection(self):
+        text = ("Test model 2\n# 논문 제목은 여기에 들어간다\n[1] 추론의 근거가 부족하다.\n"
+                + self.line + " [G4]\n" + self.line + "…\n" + self.line + "...\n"
+                + "긴 문장" * 200 + "\n" + self.line + "\n" + self.line
+                + "\n개인 메모: 외부에 공개하지 말 것\n숫자 기록은 검증되지 않았다.")
+        source, citation = self.records(text)
+        result = query_intent.review_selection(self.question, [source], [citation])
+        self.assertEqual([p["quote"] for p in result["passages"].values()], [self.line])
+
+    def test_limits_never_cut_a_quote(self):
+        for width in (10, 300):
+            lines = [f"평가 {i}번 " + "가" * width + " 완료." for i in range(15)]
+            sources, citations = zip(*(self.records("\n".join(lines), i) for i in range(2, 21)))
+            result = query_intent.review_selection(self.question, sources, citations)
+            self.assertLessEqual(len(json.dumps(result, ensure_ascii=False)), 12000)
+            items = result["passages"].values()
+            self.assertLessEqual(len({p["source_id"] for p in items}), 10)
+            self.assertLessEqual(len(items), 80)
+            self.assertTrue(all(p["quote"] in lines for p in items))
 
 
 class IntentTests(unittest.TestCase):
