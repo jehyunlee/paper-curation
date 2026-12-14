@@ -400,7 +400,7 @@ def refresh_paper_views(slug: str | None = None, *, slugs=(), papers_dir: str | 
 
 
 def _sync_review_metadata(papers: Path, slug: str) -> None:
-    """Update four review-owned fields under the caller's exclusive lease."""
+    """Refresh review metadata and independent DOI evidence under the caller's exclusive lease."""
     from build_papers_index import parse_review
     from lib.atomic_io import atomic_write_json
     from lib.corpus_store import load_index_strict
@@ -414,6 +414,10 @@ def _sync_review_metadata(papers: Path, slug: str) -> None:
     if len(matches) != 1:
         raise ValueError("paper registration changed before metadata refresh")
     entry = matches[0]
+    if "doi" in entry or "doi_status" in entry or "doi_verified" in entry:
+        from lib.doi_status import classify_doi
+        status = classify_doi(entry.get("doi"), papers / slug)
+        metadata.update(doi_status=status, doi_verified=status == "verified")
     if any(entry.get(name) != value for name, value in metadata.items()):
         entry.update(metadata)
         atomic_write_json(papers / "_papers_index.json", index)

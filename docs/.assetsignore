@@ -31,7 +31,9 @@ papers/*/bibliography.json
 # limit). The global store also carries local-only topics' connections.
 papers/_global_connections.json
 # Full local corpus contains non-public summaries and topic memberships.
+_papers_index.json
 papers/_papers_index.json
+**/_papers_index.json
 */_embeddings_cache.json
 
 # Obsidian / Claude Code / OMC runtime files

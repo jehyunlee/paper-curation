@@ -8,6 +8,7 @@ Usage:
   PYTHONUTF8=1 python review_to_html.py --slugs 251-394    # specific range
 """
 import os, re, sys, json, base64, hashlib, argparse
+from contextlib import contextmanager
 from html import escape as esc
 from urllib.parse import quote as _urlquote, unquote as _urlunquote
 
@@ -170,7 +171,7 @@ def _deploy_topics():
 
 _PIDX = None
 def _index_entries():
-    """slug → {topics, primary_topic} from _papers_index.json (loaded once)."""
+    """Cache the fields needed for paper links and public license checks."""
     global _PIDX
     if _PIDX is None:
         _PIDX = {}
@@ -179,7 +180,10 @@ def _index_entries():
                 entries = json.load(f)
             for e in entries:
                 _PIDX[e["slug"]] = {"topics": e.get("topics") or [],
-                                    "primary_topic": e.get("primary_topic") or ""}
+                                    "primary_topic": e.get("primary_topic") or "",
+                                    "license": e.get("license"),
+                                    "title": e.get("title", e["slug"]),
+                                    "date": e.get("date", ""), "doi": e.get("doi", "")}
         except Exception:
             pass
     return _PIDX
@@ -191,6 +195,22 @@ def _paper_topics(slug):
 
 
 _MEMBERS = None
+
+
+@contextmanager
+def public_review_batch(topics):
+    """Use fresh index data and restrict all navigation to the approved topics."""
+    global _PIDX, _MEMBERS, _DEPLOY_TOPICS, _connections_cache
+    previous = _PIDX, _MEMBERS, _DEPLOY_TOPICS, _connections_cache
+    _PIDX = _MEMBERS = _DEPLOY_TOPICS = None
+    _connections_cache = {}
+    try:
+        _DEPLOY_TOPICS = set(topics) & _deploy_topics()
+        yield _DEPLOY_TOPICS
+    finally:
+        _PIDX, _MEMBERS, _DEPLOY_TOPICS, _connections_cache = previous
+
+
 def _topic_members(topic):
     """Slugs that belong to ``topic``; the `_cross` view spans the whole corpus."""
     global _MEMBERS
@@ -271,6 +291,11 @@ def _neighbour_union():
     return union
 
 
+def _restricted_paper(slug, *, public):
+    return (public and os.environ.get("PC_ND_POLICY") != "show"
+            and _lic.is_nd(_lic.normalize(_index_entries().get(slug, {}).get("license"))))
+
+
 def _paper_topic_views(slug, *, public, fallback_topic=None):
     """The topic contexts a paper page offers, default first.
 
@@ -303,11 +328,20 @@ def _paper_topic_views(slug, *, public, fallback_topic=None):
         topics.remove(primary)
         topics.insert(0, primary)
     connections = _load_topic_connections()
+    restricted = _restricted_paper(slug, public=public)
     views = []
     for t in topics:
         members = _topic_members(t)
-        edges = [e for e in connections.get(t, {}).get(slug, []) or []
-                 if e.get("slug") in members]
+        edges = []
+        for edge in connections.get(t, {}).get(slug, []) or []:
+            target = edge.get("slug")
+            if target not in members:
+                continue
+            # Keep the bibliographic link. Explanations can quote or summarize
+            # either endpoint, including within a nested list of reasons.
+            if restricted or _restricted_paper(target, public=public):
+                edge = {key: edge[key] for key in ("slug", "relation") if key in edge}
+            edges.append(edge)
         views.append((t, edges))
     back_hrefs = {t: f"../../{_urlquote(t, safe='+')}/index.html" for t in topics}
     return views, back_hrefs
@@ -942,7 +976,7 @@ async function downloadPageHtml() {
 """).replace("PAYLOAD_SRC", PAYLOAD_NAME)
 
 
-def convert_review(md_path, topic, slug_dir, *, keyless=False):
+def convert_review(md_path, topic, slug_dir, *, keyless=False, public_license=None):
     """Convert review.md to canonical HTML.
 
     ``keyless=True`` omits local Zotero/corpus connections and the optional
@@ -952,13 +986,13 @@ def convert_review(md_path, topic, slug_dir, *, keyless=False):
     with open(md_path, 'r', encoding='utf-8') as f:
         md = f.read()
 
-    # ── License / deploy 정책 (frontmatter 가 authoritative) ──
+    # Public staging supplies the same normalized license used by the asset plan.
     _slug = os.path.basename(slug_dir)
     _fm_m = re.match(r"^---\n(.*?)\n---\n", md, re.DOTALL)
     _lic_raw = _fm_doi = ""
     if _fm_m:
         _b = _fm_m.group(1)
-        _lm = re.search(r"(?m)^license:\s*(.*)$", _b)
+        _lm = re.search(r"(?m)^license:[ \t]*(.*)$", _b)
         _lic_raw = _lm.group(1).strip().strip('"').strip("'") if _lm else ""
         _dm = re.search(r"(?m)^doi:\s*(.*)$", _b)
         _fm_doi = _dm.group(1).strip().strip('"').strip("'") if _dm else ""
@@ -968,6 +1002,21 @@ def convert_review(md_path, topic, slug_dir, *, keyless=False):
                   and os.environ.get("PC_PUBLIC_BUILD") == "1"
                   and bool(set(_paper_topics(_slug)) & _deploy_topics()))
     _fig_strict = os.environ.get("PC_FIGURE_POLICY", "") == "strict"
+    if public_license is not None:
+        if not _is_public:
+            raise ValueError(f"Unverified public review: {_slug}")
+        # A stricter frontmatter restriction would otherwise be ignored on the
+        # topic cards or in the search index. Reconcile the source before upload.
+        if ((_lic.is_nd(_lic_cls) and not _lic.is_nd(public_license))
+                or (_lic.is_known(_lic_cls)
+                    and not _lic.figure_public_ok(_lic_cls, strict=_fig_strict)
+                    and _lic.figure_public_ok(public_license, strict=_fig_strict))):
+            raise ValueError(f"Conflicting public license: {_slug}")
+        _lic_cls = public_license
+    elif _is_public:
+        indexed = _lic.normalize(_index_entries().get(_slug, {}).get("license"))
+        if _lic.is_nd(indexed) or not _lic.is_known(_lic_cls):
+            _lic_cls = indexed
     _allow_figs = (not _is_public) or _lic.figure_public_ok(_lic_cls, strict=_fig_strict)
     _nd_restrict = (_is_public and _lic.is_nd(_lic_cls)
                     and os.environ.get("PC_ND_POLICY", "suppress") != "show")
@@ -1040,7 +1089,7 @@ def convert_review(md_path, topic, slug_dir, *, keyless=False):
     public_pdf = _public_pdf_url(slug_dir, _fm_doi, meta_line, md)
     public_btn = (f' <a class="public-pdf" href="{esc(public_pdf)}" '
                   'target="_blank" rel="noopener noreferrer">원문 PDF</a>' if public_pdf else "")
-    zkey = _zotero_keys().get(_slug, "") if not keyless else ""
+    zkey = "" if keyless or os.environ.get("PC_PUBLIC_BUILD") == "1" else _zotero_keys().get(_slug, "")
     if meta_line or public_btn or zkey:
         meta_html = _inline(meta_line)
         # Zotero "Open PDF" button — same inline style as the Deep Research
@@ -1113,17 +1162,11 @@ def convert_review(md_path, topic, slug_dir, *, keyless=False):
             fallback_topic=topic)
     conns = []  # the default topic's list, also fed to the Audio Overview
     if any(edges for _t, edges in views):
-        # Load paper titles and dates for link text and sorting
-        index_path = os.path.join(PAPERS, "_papers_index.json")
-        slug_titles = {}
-        slug_dates = {}
-        slug_dois = {}
-        if os.path.exists(index_path):
-            with open(index_path, "r", encoding="utf-8") as f:
-                for p in json.load(f):
-                    slug_titles[p["slug"]] = p.get("title", p["slug"])
-                    slug_dates[p["slug"]] = p.get("date", "")
-                    slug_dois[p["slug"]] = p.get("doi", "")
+        # Reuse the batch index instead of reparsing the full corpus per paper.
+        entries = _index_entries()
+        slug_titles = {s: e.get("title", s) for s, e in entries.items()}
+        slug_dates = {s: e.get("date", "") for s, e in entries.items()}
+        slug_dois = {s: e.get("doi", "") for s, e in entries.items()}
 
         def _purl_attr(tslug):
             """다운로드본용 portable URL 속성 (라이브 페이지는 상대경로 유지)."""
@@ -1265,6 +1308,8 @@ def convert_review(md_path, topic, slug_dir, *, keyless=False):
     audio_connections = []
     if conns:
         for c in conns:
+            if _restricted_paper(c["slug"], public=_is_public):
+                continue
             rlist = c.get("reasons") or [{"relation": c.get("relation", ""),
                                           "reason": c.get("reason", "")}]
             reason_txt = " / ".join(r.get("reason", "") for r in rlist
@@ -1392,7 +1437,8 @@ Paper Curation
     # (review_to_html·run_update_force·fix_review_headers·validate_papers) 밖에 두면
     # 한 곳이 빼먹을 때 payload 만 묵어 조용히 오래된 그림을 내보낸다.
     try:
-        write_figure_payload(slug_dir, html)
+        if os.environ.get("PC_PUBLIC_BUILD") != "1":
+            write_figure_payload(slug_dir, html)
     except Exception as e:  # payload 실패가 페이지 생성을 죽이면 안 된다
         print(f"  WARN: {_slug}: figure payload 생성 실패: {e}")
     return html

@@ -2,7 +2,7 @@
 배포 준비: PNG→WebP 변환 + API key strip + Cloudflare/gh-pages 배포.
 
 아키텍처:
-  - **로컬 docs/**: wrangler 배포 소스 (풀 콘텐츠)
+  - **로컬 docs/**: 공개 파일만 별도 dist-public 디렉토리에 복사
   - **Cloudflare Workers**: `wrangler deploy` 로 직접 업로드. 실제 사용자
     콘텐츠. docs/.assetsignore 로 ai4s/scisci 등 로컬 전용 토픽 제외.
   - **GitHub gh-pages 브랜치**: 작은 리다이렉트 스텁만. github.io 에 접근한
@@ -20,21 +20,18 @@ Usage:
   CLOUDFLARE_API_TOKEN (or CF_API_TOKEN) : Cloudflare Pages:Edit 권한
   CLOUDFLARE_ACCOUNT_ID                   : 계정 ID
 
-단계:
-  1. papers/*/figures/*.png → *.webp 변환 (quality 90)
-  2. papers/*/index.html, review.md에서 .png → .webp 경로 업데이트
-  3. {topic}/index.html에서 figure .png → .webp 업데이트 (타임라인 PNG는 유지)
-  4. 원본 PNG 삭제 (WebP 검증된 것만)
-  5. HTML 에서 API key 제거 (로컬 working tree 는 나중에 복원)
-  6. (--push) `wrangler deploy` 로 Cloudflare 업로드
-  7. (--push) gh-pages 브랜치에 리다이렉트 스텁 idempotent 동기화
-  8. (--push) Cloudflare 엔드포인트 200 OK 검증
-  9. 로컬 HTML 의 API key 복원
+--push 없이 실행하면 로컬 PNG를 WebP로 변환하고 review.md와 HTML의 참조를 바꾼다.
+--push는 공개용 페이지 생성, 연결 정보 축소, 검색 이미지 선별 및 WebP 변환을
+모두 임시 폴더에서 처리한다. 로컬 원본을 교체하거나 복원할 단계가 없다.
 """
 
 import argparse
 import json
+import shutil
+import tempfile
 import os
+from io import BytesIO
+from urllib.parse import unquote, quote
 import re
 import subprocess
 import sys
@@ -73,59 +70,68 @@ def ensure_gitignore():
 MIN_VALID_WEBP_BYTES = 200  # anything smaller is almost certainly corrupt
 
 
-def convert_png_to_webp(png_path, quality=90):
-    """PNG → WebP 변환. 성공 시 (원본크기, 변환크기, webp_path) 반환.
+def _encode_webp(png_path, quality):
+    from PIL import Image
+    with Image.open(png_path) as img, BytesIO() as buffer:
+        img.save(buffer, "WEBP", quality=quality)
+        if buffer.tell() < MIN_VALID_WEBP_BYTES:
+            raise ValueError("WebP output too small")
+        buffer.seek(0)
+        with Image.open(buffer, formats=["WEBP"]) as check:
+            check.load()
+        return buffer.getvalue()
 
-    실패하거나 손상된 WebP (너무 작음)의 경우 dangling webp 파일을
-    정리하고 None 을 반환해, 뒤따르는 Step 5 의 PNG 삭제 로직이
-    원본을 실수로 지우지 않도록 한다."""
-    webp_path = png_path.replace(".png", ".webp")
+
+def convert_png_to_webp(png_path, quality=90):
+    """Encode and validate before replacing an existing sibling, even on failure."""
+    png = Path(png_path)
+    webp = png.with_suffix(".webp")
     try:
-        from PIL import Image
-        img = Image.open(png_path)
-        img.save(webp_path, "WEBP", quality=quality)
-        orig_size = os.path.getsize(png_path)
-        webp_size = os.path.getsize(webp_path)
-        if webp_size < MIN_VALID_WEBP_BYTES:
-            raise RuntimeError(
-                f"WebP output too small ({webp_size} bytes, likely corrupt)")
-        return orig_size, webp_size, webp_path
+        raw = _encode_webp(png, quality)
+        size = png.stat().st_size
+        with tempfile.NamedTemporaryFile(dir=png.parent, delete_on_close=False) as tmp:
+            tmp.write(raw)
+            tmp.close()
+            os.replace(tmp.name, webp)
+        return size, len(raw), str(webp)
     except Exception as e:
-        print(f"  ERR: {png_path}: {e}")
-        # Clean up any partial/corrupt webp file so Step 5 does not
-        # treat it as a successful conversion and delete the PNG.
-        if os.path.exists(webp_path):
-            try:
-                os.remove(webp_path)
-            except Exception as cleanup_err:
-                print(f"    (failed to clean dangling webp: {cleanup_err})")
+        print(f"  ERR: {png}: {e}")
         return 0, 0, None
 
 
-def update_html_refs(file_path, fig_only=False):
-    """HTML/MD 파일에서 figure .png → .webp 참조 업데이트."""
-    with open(file_path, "r", encoding="utf-8") as f:
-        content = f.read()
-
+def update_html_refs(file_path, fig_only=False, *, converted=()):
+    """Rewrite individual local figure URLs after successful or earlier conversion."""
+    path = Path(file_path)
+    if path.is_symlink():
+        raise ValueError("Refusing to rewrite symlink")
+    content = path.read_text(encoding="utf-8")
     if fig_only:
-        # 타임라인 PNG는 유지, figure 참조만 변환
-        new_content = re.sub(r'(figures/[^"\']+)\.png', r'\1.webp', content)
+        prefix = r"""(?:\.\./papers/[^/"'<>]+/)"""
     else:
-        # 모든 .png → .webp (review.md, papers/*/index.html)
-        new_content = re.sub(r'(figures/[^)\s"\']+)\.png', r'\1.webp', content)
+        absolute = f"{CF_BASE_URL}/papers/{path.parent.name}/"
+        prefix = rf"(?:{re.escape(absolute)}|(?<![\w/]))"
 
-    if new_content != content:
-        with open(file_path, "w", encoding="utf-8") as f:
-            f.write(new_content)
+    def replace(match):
+        rel = match[0] if fig_only else match[0].removeprefix(absolute)
+        png = Path(os.path.normpath(path.parent / unquote(rel)))
+        webp = png.with_suffix(".webp")
+        if (str(png) in converted or not png.exists()) and (
+                webp.is_file() and webp.stat().st_size >= MIN_VALID_WEBP_BYTES):
+            return match[0][:-4] + ".webp"
+        return match[0]
+
+    updated = re.sub(prefix + r"""figures/[^)\s\"'<>?#]+\.png\b""", replace, content)
+    if updated != content:
+        path.write_text(updated, encoding="utf-8")
         return True
     return False
 
 
 CF_BASE_URL = "https://paper-curation.jehyunlee.dev"
-CF_PROBE_PATHS = ("/", "/humanoid/", "/physical-ai/", "/index.html")
+CF_PROBE_PATHS = ("/", "/index.html")
 
 
-def _verify_cloudflare(topic, timeout_s=300, interval_s=15):
+def _verify_cloudflare(topics, timeout_s=300, interval_s=15):
     """Poll Cloudflare Worker endpoints until they all return 200 or timeout.
 
     We can't read a commit hash from response headers (Workers Static Assets
@@ -136,10 +142,11 @@ def _verify_cloudflare(topic, timeout_s=300, interval_s=15):
     import urllib.error as _ue
     print(f"\n  [cf-verify] polling Cloudflare for ≤{timeout_s}s …")
     deadline = _time.time() + timeout_s
+    paths = [*CF_PROBE_PATHS, *(f"/{quote(t, safe='')}/" for t in topics)]
     last_status = {}
     while _time.time() < deadline:
         all_ok = True
-        for path in CF_PROBE_PATHS:
+        for path in paths:
             url = CF_BASE_URL + path
             try:
                 req = _ur.Request(url, method="HEAD",
@@ -157,7 +164,7 @@ def _verify_cloudflare(topic, timeout_s=300, interval_s=15):
                 last_status[path] = ("err", str(e)[:60])
                 all_ok = False
         if all_ok:
-            print(f"  [cf-verify] all {len(CF_PROBE_PATHS)} endpoints 200 OK")
+            print(f"  [cf-verify] all {len(paths)} endpoints 200 OK")
             for p, (c, s) in last_status.items():
                 print(f"    {p}: {c} ({s} bytes)")
             return True
@@ -192,32 +199,32 @@ _TOPIC_TITLES = {
 }
 
 
-def _discover_deployable_topics():
-    """Scan docs/ for topic dirs deployed to Cloudflare (index.html present,
-    not in .assetsignore, not the shared 'papers' repo)."""
-    docs = str(DOCS_DIR)
-    assetsignore = os.path.join(docs, ".assetsignore")
-    excluded = {"papers", "notes"}
-    if os.path.exists(assetsignore):
-        with open(assetsignore, "r", encoding="utf-8") as f:
-            for raw in f:
-                line = raw.strip().rstrip("/")
-                if line and not line.startswith("#") and "/" not in line:
-                    excluded.add(line)
+def _discover_deployable_topics(docs_dir=None):
+    """Resolve the complete checked publication set, with a mandatory privacy policy."""
+    docs = Path(docs_dir or DOCS_DIR)
+    policy = docs / ".assetsignore"
+    if docs.is_symlink() or policy.is_symlink() or not policy.is_file():
+        raise ValueError("A regular docs/.assetsignore is required for publication")
+    excluded = {"papers", "notes", "public"}
+    for raw in policy.read_text(encoding="utf-8").splitlines():
+        line = raw.strip().strip("/")
+        if line and not line.startswith("#") and "/" not in line:
+            excluded.add(line)
     topics = []
-    for entry in os.listdir(docs):
-        if entry.startswith(("_", ".")) or entry in excluded:
+    for entry in docs.iterdir():
+        if entry.name.startswith(("_", ".")) or entry.name in excluded:
             continue
-        full = os.path.join(docs, entry)
-        if os.path.isdir(full) and os.path.isfile(os.path.join(full, "index.html")):
-            topics.append(entry)
+        if entry.is_symlink() or (entry / "index.html").is_symlink():
+            raise ValueError(f"Refusing symlink in publication path: {entry.name}")
+        if (entry / "index.html").is_file():
+            topics.append(entry.name)
     return sorted(topics)
 
 
 _PREFLIGHT_MIN_BYTES = 100_000  # topic index < this = likely stub/broken
 
 
-def _preflight_topics(topics=None, min_size=_PREFLIGHT_MIN_BYTES):
+def _preflight_topics(topics=None, min_size=_PREFLIGHT_MIN_BYTES, *, docs_dir=None):
     """Abort before wrangler deploy if any topic's index.html is missing or
     suspiciously small (e.g. redirect stub ~500 bytes, partial regen failure).
 
@@ -226,7 +233,7 @@ def _preflight_topics(topics=None, min_size=_PREFLIGHT_MIN_BYTES):
     class of error. The threshold is deliberately loose (100 KB); real
     topic indices are multi-MB.
     """
-    docs = str(DOCS_DIR)
+    docs = str(docs_dir or DOCS_DIR)
     topics = topics or _discover_deployable_topics()
     if not topics:
         print("  [preflight] no deployable topics discovered (nothing to guard)")
@@ -435,19 +442,26 @@ def _wrangler_env():
     return env
 
 
-def _wrangler_deploy():
-    """Run `npx wrangler deploy` from the repo root. Raises on failure.
+def _wrangler_deploy(workspace):
+    """Run `npx wrangler deploy` inside the isolated, verified publication tree.
 
     Windows note: Python's CreateProcess won't locate `npx` without the
     `.cmd` extension, so we resolve the real executable via shutil.which.
     """
-    import shutil as _sh
+    import tomllib
+    config = Path(REPO) / "wrangler.toml"
+    settings = tomllib.loads(config.read_text(encoding="utf-8"))
+    if (settings["assets"]["directory"] != "./dist-public" or settings["main"] != "./worker/index.js"
+            or not (workspace / "dist-public/index.html").is_file()):
+        raise SystemExit("Unexpected Wrangler config or missing staged assets")
+    shutil.copyfile(config, workspace / "wrangler.toml")
+    shutil.copytree(Path(REPO) / "worker", workspace / "worker")
     env = _wrangler_env()
-    npx = _sh.which("npx") or _sh.which("npx.cmd") or "npx"
+    npx = shutil.which("npx") or shutil.which("npx.cmd") or "npx"
     print(f"\n  [wrangler] {npx} wrangler deploy ...")
     result = subprocess.run(
         [npx, "wrangler", "deploy"],
-        cwd=REPO, env=env,
+        cwd=workspace, env=env,
         capture_output=True, text=True, encoding="utf-8", errors="replace",
     )
     if result.stdout:
@@ -462,7 +476,6 @@ def _wrangler_deploy():
 def _sync_gh_pages_stubs(topics, cf_url=CF_BASE_URL):
     """Ensure origin/gh-pages has redirect stubs for each topic. Idempotent:
     only commits + pushes when a stub would actually change."""
-    import tempfile
     print(f"\n  [gh-pages] syncing stubs for: {', '.join(topics)}")
     # Always fetch to ensure we act on the current remote state
     subprocess.run(["git", "fetch", "origin", "gh-pages"], check=True, cwd=REPO)
@@ -496,7 +509,6 @@ def _sync_gh_pages_stubs(topics, cf_url=CF_BASE_URL):
         # deployable-topics list alone: remove any top-level dir that is one of
         # OUR redirect stubs (window.location.replace -> cf_url) but is no longer
         # a deployable topic (e.g. a topic moved back to local-only).
-        import shutil
         pruned = []
         topic_set = set(topics)
         for name in sorted(os.listdir(worktree)):
@@ -539,26 +551,6 @@ def _sync_gh_pages_stubs(topics, cf_url=CF_BASE_URL):
         )
 
 
-
-
-
-def _deploy_slugs(topics):
-    import json
-    idx = json.load(open(os.path.join(PAPERS_DIR, "_papers_index.json"), encoding="utf-8"))
-    tset = set(topics or [])
-    return sorted({e["slug"] for e in idx if tset & set(e.get("topics") or [])})
-
-
-def _restore_full_copies(snaps):
-    """Restore the full (ungated) local HTML snapshots taken before public re-render."""
-    for p, data in (snaps or {}).items():
-        try:
-            with open(p, "wb") as f:
-                f.write(data)
-        except Exception as e:
-            print(f"  WARN: failed to restore full local copy {p}: {e}")
-
-
 def _public_connection_view(conns):
     """Reduce a topic's _paper_connections.json to what the browser reads.
 
@@ -580,108 +572,99 @@ def _public_connection_view(conns):
     return out
 
 
-def _swap_public_connection_views(topics, snaps):
-    """Replace each deploy topic's _paper_connections.json with its public view,
-    recording the full bytes in ``snaps`` before each write so the caller's
-    restore puts the local file back."""
-    for t in topics:
-        p = str(get_topic_dir(t) / "_paper_connections.json")
-        if not os.path.exists(p):
-            continue
-        with open(p, "rb") as f:
-            full = f.read()
-        public = json.dumps(_public_connection_view(json.loads(full)),
-                            ensure_ascii=False, separators=(",", ":"))
-        snaps[p] = full
-        with open(p, "w", encoding="utf-8") as f:
-            f.write(public)
+def _render_public_copies(destination, members, licenses):
+    """Read full reviews and connections, writing public pages only in staging."""
+    import review_to_html as renderer
+    import build_topic_index as builder
 
-
-def _render_public_copies(topics):
-    """Snapshot full local HTML for the deploy topics, then re-render those pages
-    in PUBLIC mode (PC_PUBLIC_BUILD=1) so the *uploaded* copy is license-gated
-    (figure/ND/audio), and swap in the public connection views. The full
-    snapshot is restored in the finally, so the LOCAL working tree stays fully
-    unrestricted. Returns {path: full_bytes}."""
-    topics = topics or _discover_deployable_topics()
-    # Wrangler ships the shared papers tree, not just papers linked from
-    # these topic indexes. An existing local-only review at a direct URL
-    # must not carry its local navigation into the upload either.
-    reviewed_assets = {p.parent.name for p in Path(PAPERS_DIR).glob("[0-9]*/index.html")
-                       if (p.parent / "review.md").is_file()}
-    slugs = sorted(reviewed_assets.union(_deploy_slugs(topics)))
-    paths = [str(get_topic_dir(t) / "index.html") for t in topics]
-    if "ai4s-neurips2026" in topics:
-        paths.append(str(get_topic_dir("ai4s-neurips2026") / "network.html"))
-    for s in slugs:
-        paths.append(os.path.join(PAPERS_DIR, s, "index.html"))
-    snaps = {}
-    for p in paths:
-        try:
-            with open(p, "rb") as f:
-                snaps[p] = f.read()
-        except Exception:
-            pass
-    print(f"\nStep 5.9: Re-rendering {len(topics)} topic(s) + {len(slugs)} papers "
-          f"in PUBLIC mode (license gating; local stays full)...")
-    _pd = os.path.dirname(os.path.abspath(__file__))
-    if _pd not in sys.path:
-        sys.path.insert(0, _pd)
+    print(f"Rendering {len(members)} public topics and {len(licenses)} papers in staging")
     prev = {k: os.environ.get(k) for k in ("PC_PUBLIC_BUILD", "SKIP_ZOTERO_KEYS")}
     os.environ["PC_PUBLIC_BUILD"] = "1"
     os.environ["SKIP_ZOTERO_KEYS"] = "1"
     try:
-        import review_to_html as _rth
-        import build_topic_index as _bti
-        _rth._run_review_to_html(slugs=slugs)
-        for t in topics:
-            _bti._run_topic_index(t)
-        # After rendering: the paper pages above read the full reasons.
-        _swap_public_connection_views(topics, snaps)
-    except Exception:
-        _restore_full_copies(snaps)
-        raise
+        with renderer.public_review_batch(members) as public:
+            for slug, license_class in licenses.items():
+                folder = Path(PAPERS_DIR) / slug
+                source = folder / "review.md"
+                scope = next((t for t in renderer._paper_topics(slug)
+                              if t in public and slug in members[t]), None)
+                if not scope or folder.is_symlink() or source.is_symlink() or not source.is_file():
+                    raise ValueError(f"Missing or unverified public review: {slug}")
+                html = renderer.convert_review(str(source), scope, str(folder),
+                                               public_license=license_class)
+                (destination / "papers" / slug / "index.html").write_text(html, encoding="utf-8")
+        for topic in members:
+            builder._run_topic_index(topic, output_docs=destination)
+        _strip_local_values(destination.rglob("*.html"))
     finally:
         for k, v in prev.items():
             if v is None:
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
-    return snaps
 
 
 def _run_deploy(topic="ai4s", *, quality=90, dry_run=False, push=False,
                 topics=None, workers=8, cf_strict=False):
     """Programmatic entrypoint for prepare_deploy."""
     topic_dir = str(get_topic_dir(topic))
+    if push or topics is not None:
+        public = _discover_deployable_topics()
+        if not public or (topics is not None and set(topics) != set(public)):
+            raise SystemExit(f"Deployment replaces the full site. Expected all public topics: {public}")
+        topics = public
+        print("Full publication scope: " + ", ".join(public))
+        if dry_run or not push:
+            from lib.public_assets import plan_assets
+            plan_assets(Path(DOCS_DIR), public)
+
+    if (Path(PAPERS_DIR).is_symlink() or Path(topic_dir).is_symlink()
+            or Path(topic_dir).resolve().parent != Path(DOCS_DIR).resolve()):
+        raise ValueError("Unsafe local deployment directory")
+    if push and not dry_run:
+        with tempfile.TemporaryDirectory(prefix="paper-curation-public-") as directory:
+            workspace = Path(directory)
+            _stage_public_site(workspace / "dist-public", topics, quality=quality, workers=workers)
+            _wrangler_deploy(workspace)
+        _sync_gh_pages_stubs(topics)
+        if not _verify_cloudflare(topics):
+            if cf_strict:
+                raise SystemExit("Cloudflare verification failed/timed out (--cf-strict)")
+            print("  WARN: Cloudflare verification failed/timed out")
+        return
 
     print("Step 1: .gitignore")
     if not dry_run:
         ensure_gitignore()
 
+    _prepare_figures(Path(PAPERS_DIR), [Path(topic_dir) / "index.html"],
+                     quality=quality, workers=workers, dry_run=dry_run)
+
+
+def _prepare_figures(papers_dir, topic_files, *, quality, workers, dry_run=False, png_files=None):
     print("\nStep 2: Finding PNGs...")
-    png_files = []
-    for slug in os.listdir(PAPERS_DIR):
-        fig_dir = os.path.join(PAPERS_DIR, slug, "figures")
-        if not os.path.isdir(fig_dir):
-            continue
-        for f in os.listdir(fig_dir):
-            if f.endswith(".png"):
-                png_files.append(os.path.join(fig_dir, f))
+    if png_files is None:
+        png_files = []
+        for slug in os.listdir(papers_dir):
+            fig_dir = os.path.join(papers_dir, slug, "figures")
+            if Path(fig_dir).parent.is_symlink() or Path(fig_dir).is_symlink() or not os.path.isdir(fig_dir):
+                continue
+            for f in os.listdir(fig_dir):
+                if f.endswith(".png") and not (Path(fig_dir) / f).is_symlink():
+                    png_files.append(os.path.join(fig_dir, f))
 
     total_png_size = sum(os.path.getsize(f) for f in png_files)
     print(f"  Found {len(png_files)} PNGs ({total_png_size / 1048576:.0f} MB)")
 
     if dry_run:
         sample = png_files[:10]
-        sample_orig = sum(os.path.getsize(f) for f in sample)
-        sample_webp = 0
+        sample_orig = sample_webp = 0
         for f in sample:
-            orig, webp, _ = convert_png_to_webp(f, quality)
-            sample_webp += webp
-            wp = f.replace(".png", ".webp")
-            if os.path.exists(wp):
-                os.remove(wp)
+            try:
+                sample_webp += len(_encode_webp(f, quality))
+                sample_orig += os.path.getsize(f)
+            except Exception as exc:
+                print(f"  Skipped sample {f}: {exc}")
         if sample_orig > 0:
             ratio = sample_webp / sample_orig
             est_total = total_png_size * ratio / 1048576
@@ -692,18 +675,20 @@ def _run_deploy(topic="ai4s", *, quality=90, dry_run=False, push=False,
     print(f"\nStep 3: Converting to WebP (quality={quality})...")
     total_orig = 0
     total_webp = 0
-    converted = 0
+    converted = set()
 
     with ThreadPoolExecutor(max_workers=workers) as executor:
         futures = {executor.submit(convert_png_to_webp, f, quality): f for f in png_files}
-        for future in futures:
+        for future, f in futures.items():
             orig, webp, webp_path = future.result()
             if webp_path:
                 total_orig += orig
                 total_webp += webp
-                converted += 1
+                converted.add(f)
+            else:
+                print(f"  KEEP: {f} (conversion failed)")
 
-    print(f"  Converted: {converted}/{len(png_files)}")
+    print(f"  Converted: {len(converted)}/{len(png_files)}")
     print(f"  {total_orig / 1048576:.0f} MB → {total_webp / 1048576:.0f} MB "
           f"({total_webp / max(1, total_orig):.0%})")
 
@@ -712,24 +697,25 @@ def _run_deploy(topic="ai4s", *, quality=90, dry_run=False, push=False,
     # regenerated with .png refs after a previous PNG→WebP conversion.
     print("\nStep 4: Updating references...")
     updated = 0
-    for slug in os.listdir(PAPERS_DIR):
-        slug_dir = os.path.join(PAPERS_DIR, slug)
-        if not os.path.isdir(slug_dir):
+    for slug in os.listdir(papers_dir):
+        slug_dir = os.path.join(papers_dir, slug)
+        if os.path.islink(slug_dir) or not os.path.isdir(slug_dir):
             continue
         # Only update if .webp figures actually exist
         fig_dir = os.path.join(slug_dir, "figures")
-        has_webp = os.path.isdir(fig_dir) and any(f.endswith(".webp") for f in os.listdir(fig_dir))
+        has_webp = (not os.path.islink(fig_dir) and os.path.isdir(fig_dir)
+                    and any(f.endswith(".webp") for f in os.listdir(fig_dir)))
         if not has_webp:
             continue
         for fname in ["index.html", "review.md"]:
             fpath = os.path.join(slug_dir, fname)
-            if os.path.exists(fpath) and update_html_refs(fpath):
+            if os.path.exists(fpath) and update_html_refs(fpath, converted=converted):
                 updated += 1
 
     # Update topic index.html (figures only, keep timeline PNGs)
-    topic_index = os.path.join(topic_dir, "index.html")
-    if os.path.exists(topic_index) and update_html_refs(topic_index, fig_only=True):
-        updated += 1
+    for topic_file in topic_files:
+        if topic_file.is_file() and update_html_refs(topic_file, fig_only=True, converted=converted):
+            updated += 1
 
     print(f"  Updated: {updated} files")
 
@@ -743,7 +729,10 @@ def _run_deploy(topic="ai4s", *, quality=90, dry_run=False, push=False,
     deleted = 0
     preserved = 0
     for png_path in png_files:
-        webp_path = png_path.replace(".png", ".webp")
+        if png_path not in converted:
+            preserved += 1
+            continue
+        webp_path = str(Path(png_path).with_suffix(".webp"))
         if not os.path.exists(webp_path):
             preserved += 1
             print(f"  KEEP: {png_path} (no WebP)")
@@ -757,28 +746,27 @@ def _run_deploy(topic="ai4s", *, quality=90, dry_run=False, push=False,
         deleted += 1
     print(f"  Deleted: {deleted} PNGs, Preserved: {preserved}")
 
-    # Step 5.9: 배포 사본만 PUBLIC 모드로 재렌더(라이선스 게이팅). 로컬 full 은 finally 에서 복원.
-    _full_snaps = _render_public_copies(topics) if push else {}
+    print(f"\nDone! Total savings: {(total_orig - total_webp) / 1048576:.0f} MB")
 
-    # Step 6: Strip API keys from HTML for deploy (local working tree restored after commit)
-    print("\nStep 6: Stripping API keys from deployed HTML (local keys preserved)...")
-    import re as _re
-    _originals = {}  # Path -> original content, restored after push
-    for html_path in DOCS_DIR.rglob("index.html"):
+
+def _strip_local_values(paths):
+    for html_path in paths:
+        if html_path.is_symlink():
+            raise ValueError("Refusing to rewrite a staged symlink")
         text = html_path.read_text(encoding="utf-8")
-        new_text = _re.sub(
+        new_text = re.sub(
             r'(const|let|var)\s+_ANTHROPIC_KEY\s*=\s*"sk-[^"]*"',
             r'\1 _ANTHROPIC_KEY = ""',
             text,
         )
-        new_text = _re.sub(
+        new_text = re.sub(
             r'(const|let|var)\s+_OPENAI_KEY\s*=\s*"sk-[^"]*"',
             r'\1 _OPENAI_KEY = ""',
             new_text,
         )
         # Gemini key for the Audio Overview feature (review pages):
         #   window._GEMINI_KEY = "AIza...";
-        new_text = _re.sub(
+        new_text = re.sub(
             r'(window\.)?_GEMINI_KEY\s*=\s*"AIza[^"]*"',
             lambda m: (m.group(1) or "") + '_GEMINI_KEY = ""',
             new_text,
@@ -786,111 +774,48 @@ def _run_deploy(topic="ai4s", *, quality=90, dry_run=False, push=False,
         # _LLM_KEY (Deep Research unified slot — Anthropic / OpenAI / Google).
         # The build chooses one of the three to bake in; this catches any
         # remnant regardless of provider prefix.
-        new_text = _re.sub(
+        new_text = re.sub(
             r'(const|let|var)\s+_LLM_KEY\s*=\s*"(sk-[^"]*|AIza[^"]*)"',
             r'\1 _LLM_KEY = ""',
             new_text,
         )
         # _LOCAL_EMAILS — operator addresses baked for localhost convenience.
         # Empty the array on deploy so visitors only see the prompt path.
-        new_text = _re.sub(
+        new_text = re.sub(
             r'window\._LOCAL_EMAILS\s*=\s*\[[^\]]*\]',
             'window._LOCAL_EMAILS = []',
             new_text,
         )
         if new_text != text:
-            _originals[html_path] = text
             html_path.write_text(new_text, encoding="utf-8")
 
-    def _restore_originals():
-        for p, orig in _originals.items():
-            p.write_text(orig, encoding="utf-8")
 
-    # The working tree now holds stripped (key-less) HTML. EVERYTHING that
-    # follows — leak-scans, deploy, commit — must run under this try so that
-    # _restore_originals() in the finally ALWAYS runs back: any exception in
-    # the leak-scan window (e.g. read_text OSError/UnicodeDecodeError, or a
-    # KeyboardInterrupt during rglob) would otherwise leave the local working
-    # tree with emptied keys (Deep Research / Audio Overview silently broken
-    # until a rebuild). restore is idempotent, so it's the single restore site.
-    try:
-        # Safety net: verify no residual API keys remain in any deployed HTML
-        _leak_re = _re.compile(r'sk-(ant|proj)-[A-Za-z0-9_\-]{10,}|AIza[0-9A-Za-z_\-]{30,}')
-        _leak_paths = [
-            str(p) for p in DOCS_DIR.rglob("index.html")
-            if _leak_re.search(p.read_text(encoding="utf-8"))
-        ]
-        if _leak_paths:
-            print(f"  ABORT: API key still present in {len(_leak_paths)} files — refusing to commit:")
-            for p in _leak_paths:
-                print(f"    - {p}")
-            sys.exit(1)
-        # Safety net: verify _LOCAL_EMAILS is empty in every deployed HTML.
-        # The strip above replaces the literal array with `[]`; this catches any
-        # remnant (e.g. emails baked into a different surface we forgot to handle).
-        _email_leak_re = _re.compile(r'window\._LOCAL_EMAILS\s*=\s*\[\s*"[^"]+')
-        _email_leaks = [
-            str(p) for p in DOCS_DIR.rglob("index.html")
-            if _email_leak_re.search(p.read_text(encoding="utf-8"))
-        ]
-        if _email_leaks:
-            print(f"  ABORT: _LOCAL_EMAILS still populated in {len(_email_leaks)} files — refusing to commit:")
-            for p in _email_leaks:
-                print(f"    - {p}")
-            sys.exit(1)
-        print(f"  Stripped API keys from {len(_originals)} files (0 leaks remaining)")
+def _stage_public_site(destination, topics, *, quality=90, workers=8):
+    """Prepare only the throwaway tree. Even SIGKILL leaves the originals intact."""
+    from lib.public_assets import stage_assets
 
-        # Step 7-10: Deploy (only if --push). Otherwise we stop here — the
-        # working tree was modified by API-key strip in Step 6 so we still
-        # need to restore it in the finally block.
-        if not push:
-            print("\n(--push 없이 실행됨. Cloudflare 업로드/gh-pages 동기화 모두 스킵)")
-        else:
-            # Step 7: Upload full content to Cloudflare via wrangler
-            print("\nStep 7: Deploying to Cloudflare (wrangler deploy)...")
-            print("  [preflight] verifying topic indices before upload")
-            _preflight_search_indexes(topics)
-            _preflight_topics(topics)
-            _wrangler_deploy()
+    def prepare_figures(png_files):
+        topic_files = [destination / topic / name for topic in topics
+                       for name in ("index.html", "_search_index.json")]
+        _prepare_figures(destination / "papers", topic_files, quality=quality,
+                         workers=workers, png_files=png_files)
 
-            # Step 8: Ensure gh-pages has redirect stubs for every deployed topic
-            topics_for_stubs = topics or _discover_deployable_topics()
-            if topics_for_stubs:
-                print(f"\nStep 8: Syncing gh-pages redirect stubs "
-                      f"({len(topics_for_stubs)} topics)...")
-                _sync_gh_pages_stubs(topics_for_stubs)
-            else:
-                print("\nStep 8: No deployable topics found — skipping gh-pages sync")
-
-            # Step 9: Verify Cloudflare endpoints return 200. cf_strict 면 hard
-            # abort, 기본은 warn-only (느린 CF propagation 이 300s 를 넘기는 경우).
-            # 배포는 master 에 커밋하지 않는다 — 배포 콘텐츠는 gitignored 이고,
-            # 작업 트리의 다른 변경(진행 중인 코드)은 각자의 커밋으로 남긴다.
-            print("\nStep 9: Verifying Cloudflare endpoints...")
-            if not _verify_cloudflare(topic):
-                if cf_strict:
-                    print("  ABORT: Cloudflare verification failed/timed out (--cf-strict)")
-                    sys.exit(1)
-                print("  WARN: Cloudflare verification failed/timed out")
-    finally:
-        # Restore local working tree so Deep Research UI keeps working without rebuild
-        _restore_originals()
-        if _originals:
-            print(f"  Restored {len(_originals)} local HTML files (API keys preserved for local dev)")
-        _restore_full_copies(_full_snaps)
-        if _full_snaps:
-            print(f"  Restored {len(_full_snaps)} local files to full (ungated) view")
-
-    print(f"\nDone! Total savings: {(total_orig - total_webp) / 1048576:.0f} MB")
+    _preflight_search_indexes(topics)
+    staged = stage_assets(Path(DOCS_DIR), destination, topics, render=_render_public_copies,
+                          connection_view=_public_connection_view, prepare_figures=prepare_figures)
+    if topics != _discover_deployable_topics():
+        raise SystemExit("Public scope changed while staging")
+    _preflight_topics(topics, docs_dir=destination)
+    print(f"Prepared {len(staged)} public assets")
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Prepare for GitHub Pages deployment")
+    parser = argparse.ArgumentParser(description="Prepare public Cloudflare assets and gh-pages redirects")
     parser.add_argument("--topic", default="ai4s")
     parser.add_argument("--quality", type=int, default=90, help="WebP quality (1-100)")
     parser.add_argument("--dry-run", action="store_true", help="Estimate only, no conversion")
-    parser.add_argument("--push", action="store_true", help="Git add + commit + push after conversion")
-    parser.add_argument("--topics", nargs="+", help="Only deploy these topics (exclude others from git add)")
+    parser.add_argument("--push", action="store_true", help="Deploy every public topic to Cloudflare and sync gh-pages redirects")
+    parser.add_argument("--topics", nargs="+", help="Assert the full set of public topics before deploying")
     parser.add_argument("--workers", type=int, default=8, help="Parallel workers for conversion")
     parser.add_argument("--cf-strict", action="store_true",
                         help="Exit non-zero if Cloudflare 200-OK verification fails/times out")

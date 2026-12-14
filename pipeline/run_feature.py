@@ -258,6 +258,18 @@ def _preflight(feature: dict, request: dict, params: dict) -> dict:
     elif feature_id == "publish":
         if not params["confirm"]:
             raise FeatureBlocked("blocked", "publication requires confirm: true")
+        from prepare_deploy import _discover_deployable_topics
+        from lib.public_assets import plan_assets
+        docs = ROOT / "docs"
+        try:
+            topics = _discover_deployable_topics(docs)
+            if params["topic"] not in topics:
+                raise FeatureBlocked("blocked", "requested topic is local-only or not publishable")
+            assets = plan_assets(docs, topics)
+        except (OSError, ValueError) as exc:
+            raise FeatureBlocked("blocked", "public asset validation failed. Run pipeline/check_public_assets.py") from exc
+        plan.update(publication_scope="full-public-site", public_topics=topics,
+                    public_asset_count=len(assets), requested_topic=params["topic"])
         if not shutil.which("node") or not shutil.which("git"):
             raise FeatureBlocked("needs-runtime", "Node.js and Git are required for publication")
         _require_file(ROOT / "docs" / params["topic"] / "index.html", "topic HTML")
@@ -430,7 +442,8 @@ def _execute(feature: dict, params: dict) -> dict:
         _child(command, credentials=["zotero"])
         return {"outputs": [], "applied": not params["dry_run"]}
     if feature_id == "publish":
-        _child([str(pipe / "prepare_deploy.py"), "--topic", params["topic"], "--push", "--cf-strict"],
+        _child([str(pipe / "prepare_deploy.py"), "--topic", params["topic"],
+                "--topics", *params["public_topics"], "--push", "--cf-strict"],
                credentials=["cloudflare", "cloudflare-account"])
         return {"outputs": [], "published": True}
     raise FeatureBlocked("failed", "capability has no execution handler")
@@ -455,6 +468,8 @@ def run_request(payload: Any, *, execute: bool = False) -> dict[str, Any]:
         plan = _preflight(feature, payload, params)
         if not execute:
             return plan
+        if feature_id == "publish":
+            params["public_topics"] = plan["public_topics"]
         mutates_corpus = feature_id in {
             "extract", "audio", "metrics", "bibliography-update",
             "timeline-text", "timeline-image", "publish",

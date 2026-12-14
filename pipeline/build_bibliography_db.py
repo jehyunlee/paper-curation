@@ -27,9 +27,11 @@ from pathlib import Path
 try:
     from .lib import (author_identity, bibliography_lock, country_map,
                       doi as _doi)
+    from .lib.doi_status import classify_doi
 except ImportError:
     from lib import (author_identity, bibliography_lock, country_map,
                      doi as _doi)
+    from lib.doi_status import classify_doi
 
 ROOT = Path(__file__).resolve().parents[1]
 PAPERS_DIR = ROOT / "docs" / "papers"
@@ -135,8 +137,10 @@ CREATE TABLE IF NOT EXISTS extraction_attempts (
  detail TEXT,
  PRIMARY KEY (paper_id, extractor));
 -- Paper-to-paper connections are embedding neighbours, not bibliographic fact.
--- Keep them apart from publisher-verified tables. `model` is none:embedding;
--- `evidence` holds explicit item/reason JSON, including numeric cosine values.
+-- Keep them apart from publisher-verified tables. The explanation model is
+-- recorded when known, otherwise none:embedding denotes retrieval only.
+-- evidence.provenance retains the retrieval topics, explanation source,
+-- direction check and import timestamp. generated_at is NULL when unknown.
 --
 -- They lived in nine `docs/{topic}/_paper_connections.json` files, one copy per
 -- topic the two papers happened to share: 136,819 stored connections for 23,098
@@ -291,6 +295,9 @@ def ensure_schema_migrations(conn: sqlite3.Connection) -> None:
     if "paper_author_institutions" in tables:
         _migrate_pai_primary_key(conn)
     if "authors" in tables:
+        # A first offline ingest runs before OpenAlex adds its optional fields.
+        if "orcid" not in {r[1] for r in conn.execute("PRAGMA table_info(authors)")}:
+            conn.execute("ALTER TABLE authors ADD COLUMN orcid TEXT NOT NULL DEFAULT ''")
         migrate_author_identity(conn)
 
 
@@ -3873,6 +3880,40 @@ def _paper_stable_slug(conn: sqlite3.Connection, paper_id: int,
     return str(paper_id)
 
 
+def _reconcile_byline(paper: dict, review: dict, sidecar: dict | None,
+                      header: str, *, rejected_title: bool = False
+                      ) -> tuple[list[str], str, str]:
+    """Require a candidate to agree with or beat each alternative."""
+    candidates = []
+    reason = "sidecar_title_mismatch" if rejected_title else ""
+    for source, data in (("papers_index.authors", paper), ("review.frontmatter", review),
+                         ("bibliography.json.authors", {} if rejected_title else sidecar or {})):
+        names = data.get("authors") or []
+        if isinstance(names, str):
+            names = re.split(r"[,;]", names)
+        names = [author_identity.strip_et_al(n) for n in names if isinstance(n, str)]
+        names = [name for name in names if name]
+        if names:
+            candidates.append((source, names))
+    if not candidates:
+        return [], "conflict", reason or "missing_byline"
+    # The sidecar is the tie-breaker only for compatible, equally long lists.
+    losers = set()
+    for i, (source, names) in enumerate(candidates):
+        for other, other_names in candidates[:i]:
+            choice, diagnosis = author_identity.choose_byline(other_names, names, header)
+            if choice != "db":
+                losers.add(source)
+            if choice != "index":
+                losers.add(other)
+            if diagnosis:
+                reason = diagnosis
+    for source, names in candidates:
+        if source not in losers:
+            return names, source, reason
+    return [], "conflict", reason or "inconsistent_byline"
+
+
 def _build_unlocked(entries: list[dict], db_path: Path, update_zotero: bool = False,
           skip_zotero: bool = False, offline: bool = False,
           defer_consolidation: bool = False) -> dict:
@@ -3926,7 +3967,12 @@ def _build_unlocked(entries: list[dict], db_path: Path, update_zotero: bool = Fa
             text = directory / "text.md"
             meta = fm(review)
             title = str(meta.get("title") or p.get("title") or p["slug"]).strip()
-            doi = clean_doi(str(meta.get("doi") or p.get("doi") or ""))
+            review_doi = clean_doi(str(meta.get("doi") or p.get("doi") or ""))
+            # An indexed conflict must survive an ingest even if the original
+            # file is unavailable. Legacy indexes need the same check here.
+            doi_status = ("conflict" if p.get("doi_status") == "conflict"
+                          else classify_doi(review_doi, directory))
+            doi = "" if doi_status in {"conflict", "missing"} else review_doi
             arxiv = clean_arxiv(str(meta.get("arxiv") or p.get("arxiv") or ""))
             sidecar = sidecars.get(p["slug"])
             zitem = zotero_match(
@@ -3947,31 +3993,37 @@ def _build_unlocked(entries: list[dict], db_path: Path, update_zotero: bool = Fa
             # The sidecar carries the same Zotero record, captured at review
             # time, so it stands in when the library was not paged.
             sidecar_zotero = (sidecar or {}).get("zotero") or {}
-            if sidecar_zotero and not _titles_agree(
-                    {"data": sidecar_zotero}, {"title": title}):
+            rejected_title = not _titles_agree(
+                {"data": sidecar_zotero}, {"title": title})
+            if rejected_title:
                 sidecar_zotero = {}
             zdata = (zitem.get("data", {}) if zitem else sidecar_zotero)
             zdoi = clean_doi(zdata.get("DOI", ""))
-            if not doi and zdoi:
-                doi = zdoi
+            if not doi and zdoi and doi_status != "conflict":
+                doi_status = classify_doi(zdoi, directory)
+                if doi_status not in {"conflict", "missing"}:
+                    doi = zdoi
             arxiv = arxiv or arxiv_from(
                 zdata.get("archiveID", ""), zdata.get("url", ""), zdoi)
-            official = resolve_publication(
-                title, doi or zdoi, arxiv
-            ) if (not offline and (arxiv or doi.lower().startswith("10.48550"))) else {}
-            if official.get("doi"):
-                doi = official["doi"]
-                resolved += 1
+            official = {}
+            if (not offline and doi_status != "conflict"
+                    and (arxiv or doi.lower().startswith("10.48550"))):
+                official = resolve_publication(title, doi, arxiv)
             # A DOI recovered offline by `resolve_missing_dois.py` and kept in
             # `doi_resolutions`. Without this the resolution would not survive:
             # the builder derives `doi` from Zotero, the review frontmatter and
             # the PDF, none of which learn anything, so the next rebuild would
             # blank 2,384 papers again. The table records how each one was
             # matched, so a bad row can be found and dropped.
-            if not doi:
-                cached = cached_doi_resolution(conn, p["slug"])
-                if cached:
-                    doi = cached
+            candidate = official.get("doi")
+            if not candidate and not doi and doi_status != "conflict":
+                candidate = cached_doi_resolution(conn, p["slug"])
+            if candidate:
+                doi_status = classify_doi(candidate, directory)
+                if doi_status in {"conflict", "missing"}:
+                    doi = ""
+                else:
+                    doi = candidate
                     resolved += 1
 
             # Zotero first: its records are transcribed from the publisher, so
@@ -4001,7 +4053,7 @@ def _build_unlocked(entries: list[dict], db_path: Path, update_zotero: bool = Fa
                 "issn": str(zdata.get("ISSN") or "").strip(),
                 "document_type": str(zdata.get("itemType") or "").strip(),
             }
-            scopus_record = {} if offline else fetch_scopus_record(doi, title)
+            scopus_record = {} if offline or doi_status == "conflict" else fetch_scopus_record(doi, title)
             header, raw_affs, _header_conf = extract_header(text)
             pdf_path = locate_pdf(p, meta)
             pdf_text = _pdf_text_for_affiliations(pdf_path, text)
@@ -4012,20 +4064,28 @@ def _build_unlocked(entries: list[dict], db_path: Path, update_zotero: bool = Fa
                 bibliography["date"] = (
                     date_from_header(header) or bibliography["date"])
             title = bibliography["title"] or title
-            doi = bibliography["doi"] or doi
+            # A gap-filling PDF regex can rediscover the same rejected DOI.
+            # Never promote it, its URL or a different candidate automatically.
+            if bibliography["doi"] and bibliography["doi"] != doi and doi_status != "conflict":
+                doi = bibliography["doi"]
+                doi_status = classify_doi(doi, directory)
+            if doi_status in {"conflict", "missing"}:
+                doi = bibliography["doi"] = ""
+                if doi_status == "conflict" or clean_doi(bibliography["url"]):
+                    bibliography["url"] = external_url("", arxiv)
 
             # Affiliation precedence: the same Scopus response is validated and
             # repaired from source-PDF front/back matter.
+            authors, byline_source, byline_reason = _reconcile_byline(
+                p, meta, sidecar, header, rejected_title=rejected_title)
             affiliation_records = reconcile_affiliations(
                 scopus_record.get("affiliations") or [], pdf_text, raw_affs,
-                offline=offline, paper_title=title,
-                authors=(sidecar or {}).get("authors")
-                        or meta.get("authors") or p.get("authors") or [])
+                offline=offline, paper_title=title, authors=authors)
             sources = {record["source"] for record in affiliation_records}
             aff_source = "+".join(sorted(sources)) if sources else "missing"
             conf = 0.95 if "scopus+pdf" in sources else (
                 0.8 if affiliation_records else 0.0)
-            if update_zotero and zitem and patch_zotero(zitem, bibliography):
+            if update_zotero and zitem and doi_status != "conflict" and patch_zotero(zitem, bibliography):
                 zupdated += 1
 
             columns = (
@@ -4053,6 +4113,9 @@ def _build_unlocked(entries: list[dict], db_path: Path, update_zotero: bool = Fa
                 json.dumps({
                     "publication_source": bibliography["source"],
                     "formal_resolution_source": official.get("source", ""),
+                    "doi_status": doi_status,
+                    "byline_source": byline_source,
+                    "byline_reason": byline_reason,
                     "topics": p.get("topics", []),
                     "pdf_path": str(pdf_path or ""),
                 }, ensure_ascii=False),
@@ -4065,7 +4128,10 @@ def _build_unlocked(entries: list[dict], db_path: Path, update_zotero: bool = Fa
                 f"ON CONFLICT(slug) DO UPDATE SET {updates}",
                 values)
             pid = conn.execute("SELECT paper_id FROM papers WHERE slug=?", (p["slug"],)).fetchone()[0]
-            conn.execute("DELETE FROM paper_authors WHERE paper_id=?", (pid,))
+            # Keep previous evidence for inspection when no list is trustworthy.
+            # The graph checks the conflict flag before accepting author links.
+            if byline_source != "conflict":
+                conn.execute("DELETE FROM paper_authors WHERE paper_id=?", (pid,))
             # Delete only the sources this run actually produced. Three
             # separate incidents taught the rule: an unscoped delete took
             # `llm.byline` with it, then a scoped one took `openalex`, which
@@ -4102,19 +4168,16 @@ def _build_unlocked(entries: list[dict], db_path: Path, update_zotero: bool = Fa
             # page-reader evidence -- and scoping it to "everything this table
             # can hold" would have taken `openalex` and `scopus` with it, which
             # arrive from enrichment and are not rebuilt here either.
-            conn.execute(
-                "DELETE FROM paper_author_institutions"
-                " WHERE paper_id=? AND source LIKE 'pdf.%'", (pid,))
-            # Zotero's creator list (captured in the sidecar) is transcribed
-            # from the publisher, so it outranks review.md's LLM extraction.
-            authors = ((sidecar or {}).get("authors")
-                       or meta.get("authors") or p.get("authors") or [])
-            if isinstance(authors, str): authors = [x.strip() for x in re.split(r"[,;]", authors) if x.strip()]
+            if byline_source != "conflict":
+                conn.execute(
+                    "DELETE FROM paper_author_institutions"
+                    " WHERE paper_id=? AND source LIKE 'pdf.%'", (pid,))
             author_ids = {}
             for order, author in enumerate(authors, 1):
                 aid = upsert(conn, "authors", str(author).strip(), "display_name")
                 author_ids[str(author)] = (aid, order)
-                conn.execute("INSERT OR IGNORE INTO paper_authors VALUES (?,?,?,?,?,?)", (pid,aid,order,int(order==1),0,"review.frontmatter/_papers_index"))
+                conn.execute("INSERT OR IGNORE INTO paper_authors VALUES (?,?,?,?,?,?)",
+                             (pid, aid, order, int(order == 1), 0, byline_source))
             # The byline superscripts say who sat where. Resolved below, once
             # each affiliation has an institution_id.
             markers_by_author, marker_alphabet = read_byline_markers(

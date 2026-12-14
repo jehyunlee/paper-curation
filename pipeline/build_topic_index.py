@@ -235,10 +235,11 @@ def _is_deploy_topic(topic):
     """True unless the topic is excluded from Cloudflare via docs/.assetsignore."""
     docs = os.path.dirname(PAPERS_DIR)
     try:
-        for raw in open(os.path.join(docs, ".assetsignore"), encoding="utf-8"):
-            s = raw.strip().rstrip("/")
-            if s and not s.startswith("#") and "/" not in s and s == topic:
-                return False
+        with open(os.path.join(docs, ".assetsignore"), encoding="utf-8") as policy:
+            for raw in policy:
+                s = raw.strip().rstrip("/")
+                if s and not s.startswith("#") and "/" not in s and s == topic:
+                    return False
     except Exception:
         pass
     return True
@@ -262,15 +263,19 @@ def _update_neurips_home_stats(home, reviews, categories):
         atomic_write_text(home, updated)
 
 
-def _run_topic_index(topic=None, cross=None):
+def _run_topic_index(topic=None, cross=None, *, output_docs=None):
     """Build {topic}/index.html (cards + Deep Research UI).
 
     Phase 5 refactor: module-level code was wrapped into this
     function so the script is importable without side-effects.
     Pass ``topic`` explicitly; falls back to ``sys.argv[1]``.
+    An output root redirects all generated pages while keeping inputs local.
     """
     TOPIC = topic if topic is not None else get_topic()
     TOPIC_DIR = str(get_topic_dir(TOPIC))
+    output_dir = Path(output_docs) / TOPIC if output_docs is not None else Path(TOPIC_DIR)
+    if output_docs is not None:
+        output_dir.mkdir(parents=True, exist_ok=True)
 
     # Theme colors per topic (title from config.json Zotero collection name)
     from config_loader import load_config
@@ -547,10 +552,13 @@ def _run_topic_index(topic=None, cross=None):
     unique_papers = len(topic_papers)
     if cross:
         unique_papers = cross.get("paper_count", unique_papers)
-    elif TOPIC == "ai4s-neurips2026":
+    elif ((output_docs is None and TOPIC == "ai4s-neurips2026")
+          or (output_docs is not None and (output_dir / "network.html").is_file())):
+        # Existing local networks can contain ND summaries and connection text.
+        # Rebuild the staged copies with the public policy used for the cards.
         from generate_network import _run_network
         card_dirs = {card["dir"] for cards in cat_papers.values() for card in cards}
-        _run_network(TOPIC, expected_slugs=card_dirs)
+        _run_network(TOPIC, expected_slugs=card_dirs, output_dir=output_dir)
     print(f"Total papers for {TOPIC}: {unique_papers} unique ({total_cards} cards with multi-class)")
     for cn in cat_order:
         print(f"  {cn}: {len(cat_papers.get(cn, []))}")
@@ -4434,7 +4442,7 @@ def _run_topic_index(topic=None, cross=None):
             research_tl_html += f'  {interaction_map.interaction_list_html(interaction_spec)}\n'
         if exec_html:
             research_tl_html += f'  <div class="timeline-summary">\n    {exec_html}\n  </div>\n'
-        if os.path.exists(os.path.join(TOPIC_DIR, "network.html")):
+        if (output_dir / "network.html").exists():
             research_tl_html += f'  <div style="text-align:right;margin-top:0.8rem"><a href="network.html" target="_blank" rel="noopener noreferrer" style="color:{accent};font-weight:600;text-decoration:none;font-size:0.9rem">&#x1F517; Interactive Paper Network &rarr;</a></div>\n'
         research_tl_html += '</div>\n\n\n'
 
@@ -4577,18 +4585,19 @@ def _run_topic_index(topic=None, cross=None):
         '</body>\n</html>'
     )
 
-    out_path = os.path.join(TOPIC_DIR, "index.html")
+    out_path = output_dir / "index.html"
     with open(out_path, "w", encoding="utf-8") as f:
         f.write(HTML)
     if not cross and TOPIC == "ai4s-neurips2026":
-        _update_neurips_home_stats(Path(DOCS_DIR) / "index.html", unique_papers, num_cats)
+        _update_neurips_home_stats(Path(output_docs or DOCS_DIR) / "index.html", unique_papers, num_cats)
     print(f"Written: {out_path} ({len(HTML):,} chars)")
 
 
-    try:
-        _refresh_zotero_keys()
-    except Exception as exc:
-        print(f"Zotero cache refresh failed: {exc}", file=sys.stderr)
+    if output_docs is None:
+        try:
+            _refresh_zotero_keys()
+        except Exception as exc:
+            print(f"Zotero cache refresh failed: {exc}", file=sys.stderr)
 
     # Verify no old-style paths
     old_paths = re.findall(r'(?:href|src)="(\d{3}_[^"]*)"', HTML)

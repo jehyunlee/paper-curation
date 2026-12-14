@@ -1,6 +1,8 @@
 #:schema node_modules/wrangler/config-schema.json
 # Cloudflare Workers with Static Assets + /api/audio-email function.
-# Serves docs/ as a static site, but routes POST /api/audio-email to the
+# prepare_deploy copies this config beside a vetted dist-public/ tree.
+# Never point Wrangler at the working docs/ tree containing private papers.
+# Routes POST /api/audio-email to the
 # Worker script which forwards the MP3 to Resend.
 # Docs: https://developers.cloudflare.com/workers/static-assets/binding/
 
@@ -9,7 +11,7 @@ compatibility_date = "2026-04-11"
 main = "./worker/index.js"
 
 [assets]
-directory = "./docs"
+directory = "./dist-public"
 binding = "ASSETS"
 
 # Custom domain. Configured once in the dashboard (Workers > paper-curation >

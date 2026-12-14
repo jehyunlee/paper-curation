@@ -1406,9 +1406,9 @@ render();
 </html>"""
 
 
-def _run_network(topic="ai4s", *, expected_slugs=None):
+def _run_network(topic="ai4s", *, expected_slugs=None, output_dir=None):
     """Programmatic entrypoint for generate_network."""
-    topic_dir = str(get_topic_dir(topic))
+    topic_dir = str(output_dir or get_topic_dir(topic))
 
     log(f"Building network for {topic}...")
     nodes, links, cat_colors, cat_shapes, sub_colors, years, has3D, node_conns = build_network_data(topic)

@@ -13,6 +13,7 @@ import json
 import os
 import re
 import sys
+from pathlib import Path
 
 from config_loader import PAPERS_DIR as _PAPERS_DIR, get_papers_index_path
 PAPERS_DIR = str(_PAPERS_DIR)
@@ -20,6 +21,7 @@ PAPERS_DIR = str(_PAPERS_DIR)
 
 from lib.dateutil import normalize_date as normalize_date_to_yyyymm
 from lib.doi import clean_doi
+from lib.doi_status import classify_doi
 
 
 _CITATION_KEYS = ("citation_count", "citations_source", "citations_asof",
@@ -94,6 +96,8 @@ def parse_review(slug):
 
     if fm.get("schema_version") == "v1":
         scores_dict = fm.get("scores") or {}
+        doi = clean_doi(str(fm.get("doi") or ""))
+        doi_status = classify_doi(doi, Path(PAPERS_DIR) / slug)
         return {
             "title": fm.get("title") or slug,
             "authors": (fm.get("authors") or [])[:5],
@@ -103,7 +107,7 @@ def parse_review(slug):
             # absence of a DOI as a word — "N/A" on 123 papers, "미제공" on 57
             # — and those strings were being stored and then queried as if
             # they identified something.
-            "doi": clean_doi(str(fm.get("doi") or "")),
+            "doi": doi,
             "license": str(fm.get("license") or ""),
             "essence": str(fm.get("essence") or "")[:500],
             "score": float(scores_dict.get("overall", fm.get("score", 0)) or 0),
@@ -111,7 +115,8 @@ def parse_review(slug):
             "has_figures": _slug_has_figures(slug),
             "verdict": "",
             "text_md_sha256": _text_md_sha256(slug),
-            "doi_verified": True,  # schema-validated → trusted
+            "doi_status": doi_status,
+            "doi_verified": doi_status == "verified",
         }
 
     # ── Legacy body-regex path (pre-Phase 3 review.md without frontmatter) ──
@@ -161,15 +166,7 @@ def parse_review(slug):
         except Exception:
             pass
 
-    # DOI verification: does review.md mention index.doi anywhere?
-    # (Cheap signal that review was generated from the right paper.)
-    doi_verified = False
-    if doi:
-        norm_doi = doi.lower()
-        for pref in ("https://doi.org/", "http://doi.org/", "doi:"):
-            if norm_doi.startswith(pref):
-                norm_doi = norm_doi[len(pref):]
-        doi_verified = norm_doi[:30] in content.lower()
+    doi_status = classify_doi(doi, Path(PAPERS_DIR) / slug)
 
     return {
         "title": title,
@@ -182,7 +179,8 @@ def parse_review(slug):
         "has_figures": has_figs,
         "verdict": verdict,
         "text_md_sha256": text_md_sha256,
-        "doi_verified": doi_verified,
+        "doi_status": doi_status,
+        "doi_verified": doi_status == "verified",
         "license": "",
     }
 
@@ -238,7 +236,8 @@ def _build_index_locked(topic="ai4s"):
             "has_figures": parsed["has_figures"],
             "review_date": prev.get("review_date", ""),
             "text_md_sha256": parsed.get("text_md_sha256", ""),
-            "doi_verified": parsed.get("doi_verified", False),
+            "doi_status": parsed["doi_status"],
+            "doi_verified": parsed["doi_verified"],
             "zotero_item_key": prev.get("zotero_item_key", ""),
             "pdf_path": prev.get("pdf_path", ""),
         }

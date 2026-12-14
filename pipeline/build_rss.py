@@ -17,11 +17,10 @@ import sys
 from datetime import datetime, timezone
 from xml.sax.saxutils import escape, quoteattr
 
-from config_loader import PAPERS_DIR as _PAPERS_DIR, get_topic_dir
-from lib.dateutil import normalize_date
-from lib.atomic_io import atomic_write_text
-
-PAPERS_DIR = str(_PAPERS_DIR)
+if __package__:
+    from .lib.dateutil import normalize_date
+else:
+    from lib.dateutil import normalize_date
 
 # Canonical Cloudflare 도메인 (build_topic_index 의 OG 메타와 동일한 SITE 상수).
 SITE = "https://paper-curation.jehyunlee.dev"
@@ -66,9 +65,9 @@ def _collect_topic_papers(topic, topic_dir, papers_index):
     by_slug = {p["slug"]: p for p in papers_index}
 
     # 1순위: _new_classification.json assignments (slug + primary_category)
-    cls_path = os.path.join(topic_dir, "_new_classification.json")
+    cls_path = os.path.join(topic_dir, "_new_classification.json") if topic_dir is not None else None
     slug_cats = {}  # slug -> primary_category
-    if os.path.exists(cls_path):
+    if cls_path and os.path.exists(cls_path):
         with open(cls_path, encoding="utf-8") as f:
             cls_data = json.load(f)
         for a in cls_data.get("assignments", []):
@@ -139,7 +138,18 @@ def _build_atom(topic, entries):
     return "\n".join(lines) + "\n"
 
 
+def render_feed(topic, papers_index, *, topic_dir=None):
+    """Return Atom XML and entry count. Omit topic_dir for index-only public feeds."""
+    entries = _collect_topic_papers(topic, topic_dir, papers_index)
+    entries.sort(key=lambda e: (e["sort_key"], e["slug"]), reverse=True)
+    entries = entries[:MAX_ENTRIES]
+    return _build_atom(topic, entries), len(entries)
+
+
 def build_rss(topic):
+    from config_loader import PAPERS_DIR, get_topic_dir
+    from lib.atomic_io import atomic_write_text
+
     topic_dir = str(get_topic_dir(topic))
     if not os.path.isdir(topic_dir):
         print(f"SKIP: topic dir not found: {topic_dir}")
@@ -148,15 +158,10 @@ def build_rss(topic):
     with open(os.path.join(PAPERS_DIR, "_papers_index.json"), encoding="utf-8") as f:
         papers_index = json.load(f)
 
-    entries = _collect_topic_papers(topic, topic_dir, papers_index)
-    # 날짜 내림차순 (동일 날짜는 슬러그 역순으로 안정 정렬)
-    entries.sort(key=lambda e: (e["sort_key"], e["slug"]), reverse=True)
-    entries = entries[:MAX_ENTRIES]
-
-    xml = _build_atom(topic, entries)
+    xml, count = render_feed(topic, papers_index, topic_dir=topic_dir)
     out_path = os.path.join(topic_dir, "feed.xml")
     atomic_write_text(out_path, xml)
-    print(f"Written: {out_path} ({len(entries)} entries, {len(xml):,} chars)")
+    print(f"Written: {out_path} ({count} entries, {len(xml):,} chars)")
     return out_path
 
 

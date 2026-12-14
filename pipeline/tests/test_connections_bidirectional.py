@@ -48,6 +48,66 @@ def _edge(target, cosine, reason="A는 실험 계획을 고정하며 B는 관측
 
 
 class BidirectionalConnectionTests(unittest.TestCase):
+    def test_only_the_matching_primary_reason_can_inherit_header_provenance(self):
+        edge = dict(_edge("B", .8), source="original_text", source_topic="primary",
+                    generated_at="2026-02-01")
+        primary = {"relation": "related", "reason": edge["reason"]}
+        for changed in ({"relation": "extension"}, {"reason": "Different explanation"},
+                        {"model": "another-model"}, {"evidence": {"source_sha256": "different"}}):
+            with self.subTest(changed=changed):
+                other = {**primary, **changed}
+                first, second = connections._entry_reasons({**edge, "reasons": [primary, other]})
+                self.assertEqual(first["relation"], "alternative")
+                for key in ("source", "source_topic", "generated_at", "model", "evidence", "reverse"):
+                    self.assertEqual(first[key], edge[key])
+                    if key not in other:
+                        self.assertNotIn(key, second)
+                self.assertEqual(second["basis"], "embedding")
+                self.assertEqual(second["slug"], "B")
+
+    def test_primary_can_supply_its_own_evidence_and_override_topic_aliases(self):
+        edge = _edge("B", .8)
+        primary = dict(relation=edge["relation"], reason=edge["reason"],
+                       source_topic="actual", evidence=edge.pop("evidence"))
+        edge.update(source_topics=["older"], reasons=[primary])
+        view = make_bidirectional_deduped({"A": [edge]})
+        for slug in ("A", "B"):
+            self.assertEqual(view[slug][0]["source_topics"], ["actual"])
+            self.assertEqual(view[slug][0]["model"], edge["model"])
+        self.assertEqual(view["A"][0]["evidence"], primary["evidence"])
+
+    def test_secondary_reason_uses_its_own_proof_in_both_directions(self):
+        edge = dict(_edge("B", .8), source="original_text", source_topics=["first"],
+                    generated_at="2026-02-01")
+        other = dict(relation="extension", reason="Second comparison", model="another-model",
+                     source_topic="second", evidence={"source": "summary"},
+                     reverse=dict(relation="foundation", reason="Second reverse", evidence={"source": "summary"}))
+        edge["reasons"] = [{"relation": edge["relation"], "reason": edge["reason"]}, other]
+        view = make_bidirectional_deduped({"A": [edge]})
+        for slug in ("A", "B"):
+            item = next(r for r in view[slug][0]["reasons"] if r["model"] == "another-model")
+            self.assertEqual(item["source_topics"], ["second"])
+            self.assertEqual(item["evidence"], {"source": "summary"})
+            self.assertNotIn("generated_at", item)
+            self.assertNotIn("source", item)
+        del other["reverse"]
+        with self.assertRaisesRegex(ValueError, "requires a reverse"):
+            make_bidirectional_deduped({"A": [edge]})
+
+    def test_multiple_retrieval_topics_survive_projection_and_partial_refresh(self):
+        bucket = []
+        connections.merge_topic_hits(bucket, [_edge("B", .8)], "t1")
+        connections.merge_topic_hits(bucket, [_edge("B", .7)], "t2")
+        self.assertEqual(len(bucket), 1)
+        self.assertEqual(bucket[0]["evidence"]["cosine"], .8)
+        view = make_bidirectional_deduped({"A": bucket})
+        for key in ("A", "B"):
+            self.assertEqual(view[key][0]["source_topics"], ["t1", "t2"])
+        with patch.object(connections, "load_global_connections", return_value={"A": bucket}), \
+                patch.object(connections, "save_global_connections"):
+            updated = merge_to_global({"A": []}, source_topic="t1")
+        self.assertEqual(updated["A"][0]["source_topic"], "t2")
+
     def test_reverse_edge_uses_its_own_explanation_and_evidence(self):
         got = make_bidirectional_deduped({"A": [_edge("B", .8)]})
         forward, reverse = got["A"][0], got["B"][0]

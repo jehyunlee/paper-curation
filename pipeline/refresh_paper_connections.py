@@ -261,7 +261,7 @@ def _target_connection_update(slug: str, connections: dict, previous: dict,
     """Prepare all outgoing/incoming replacements without publishing a partial graph."""
     from lib.related import EMBEDDING_BASIS, build_connections
 
-    updated = {**previous, slug: [dict(entry, source_topic=source_topic)
+    updated = {**previous, slug: [dict(entry, source_topic=entry.get("source_topic") or source_topic)
                                  for entry in connections[slug]]}
     for source, entries in previous.items():
         if source == slug:
@@ -323,6 +323,7 @@ def _refresh_connections_locked(slug: str) -> dict:
     from topic_modeling import RELATED_RRF_K, compute_related_candidates
     merged_candidates: dict[str, float] = {}
     fused_ranks: dict[str, float] = {}
+    origins: dict[str, list[str]] = {}
     for topic in topics:
         pool = _topic_pool(topic, index)
         papers, embeddings = _embedding_for_target(slug, paper, topic, pool)
@@ -332,6 +333,7 @@ def _refresh_connections_locked(slug: str) -> dict:
             if other == slug:
                 continue
             fused_ranks[other] = fused_ranks.get(other, 0.0) + 1.0 / (RELATED_RRF_K + rank)
+            origins.setdefault(other, []).append(topic)
             merged_candidates[other] = max(score, merged_candidates.get(other, -1.0))
     # The whole operation has a bounded, unique candidate set, not a per-topic multiplication.
     # Candidate scores are cosine evidence, NOT the hybrid ranking score.
@@ -341,6 +343,11 @@ def _refresh_connections_locked(slug: str) -> dict:
     candidate_papers = [paper] + [all_papers[s] for s, _ in selected if s in all_papers]
     previous = _load_raw_connections()
     connections = build_connections({slug: selected}, candidate_papers, limit=len(selected))
+    for edge in connections[slug]:
+        topics_for_pair = list(dict.fromkeys(origins[edge["slug"]]))
+        edge["source_topic"] = topics_for_pair[0]
+        if len(topics_for_pair) > 1:
+            edge["source_topics"] = topics_for_pair
     updated = _target_connection_update(slug, connections, previous, all_papers, topics[0])
 
     from lib.atomic_io import atomic_write_json

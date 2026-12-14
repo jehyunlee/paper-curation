@@ -333,6 +333,30 @@ class FeatureRunnerTests(unittest.TestCase):
         self.assertEqual(result["status"], "blocked")
         child.assert_not_called()
 
+    def test_publish_plan_rejects_private_topics_before_credentials(self):
+        (self.root / "docs/.assetsignore").write_text("demo/\n")
+        (self.topic / "index.html").write_text("local")
+        with patch.object(runner, "_credential") as credential, patch.object(runner, "_child") as child:
+            result = runner.run_request(self.request("publish", topic="demo", confirm=True), execute=True)
+        self.assertEqual(result["status"], "blocked", result)
+        child.assert_not_called()
+        credential.assert_not_called()
+
+    def test_publish_plan_and_command_share_the_public_scope(self):
+        (self.topic / "index.html").write_text("public")
+        with patch("prepare_deploy._discover_deployable_topics", return_value=["demo", "other"]), \
+             patch("lib.public_assets.plan_assets", return_value=["demo/index.html", "other/index.html"]), \
+             patch.object(runner.shutil, "which", return_value="runtime"), \
+             patch.object(runner, "_credential"), patch.object(runner, "_child") as child:
+            request = self.request("publish", topic="demo", confirm=True)
+            plan = runner.run_request(request)
+            child.assert_not_called()
+            result = runner.run_request(request, execute=True)
+        self.assertEqual(result["status"], "completed", result)
+        self.assertEqual(plan["public_topics"], ["demo", "other"])
+        argv = child.call_args.args[0]
+        self.assertEqual(argv[argv.index("--topics")+1:argv.index("--push")], plan["public_topics"])
+
     def test_metrics_cli_uses_selected_slugs_not_nonexistent_topic_option(self):
         with patch.object(runner, "_child", return_value=SimpleNamespace(returncode=0)) as child:
             result = runner.run_request(self.request("metrics", topic="demo"), execute=True)

@@ -30,36 +30,39 @@ FULL = {
 
 
 class PublicConnectionViewTest(unittest.TestCase):
-    def test_direct_paper_assets_receive_public_render_and_restore(self):
+    def test_direct_paper_assets_only_render_selected_public_members(self):
         import os
         import review_to_html
 
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
             papers = root / "papers"
-            (root / "pub").mkdir()
-            (root / "pub" / "index.html").write_text("list")
+            stage = root / "dist-public"
+            (stage / "papers" / "001_Public").mkdir(parents=True)
             for slug in ("001_Public", "002_Local"):
                 (papers / slug).mkdir(parents=True)
                 (papers / slug / "review.md").write_text("# review")
                 (papers / slug / "index.html").write_text("local buttons")
 
-            def render(*, slugs):
+            def render(source, scope, folder, *, public_license):
                 self.assertEqual(os.environ["PC_PUBLIC_BUILD"], "1")
-                self.assertEqual(set(slugs), {"001_Public", "002_Local"})
-                for slug in slugs:
-                    (papers / slug / "index.html").write_text("public buttons")
+                self.assertEqual(Path(folder).name, "001_Public")
+                self.assertEqual(scope, "pub")
+                self.assertEqual(public_license, "cc-by")
+                return "public buttons"
 
             with patch.object(deploy, "PAPERS_DIR", papers), \
-                 patch.object(deploy, "_deploy_slugs", return_value=["001_Public"]), \
-                 patch.object(deploy, "get_topic_dir", side_effect=lambda t: root / t), \
-                 patch.object(review_to_html, "_run_review_to_html", side_effect=render), \
-                 patch("build_topic_index._run_topic_index", autospec=True):
-                snaps = deploy._render_public_copies(["pub"])
-                direct = papers / "002_Local" / "index.html"
-                self.assertEqual(direct.read_text(), "public buttons")
-                deploy._restore_full_copies(snaps)
-                self.assertEqual(direct.read_text(), "local buttons")
+                 patch.object(review_to_html, "_deploy_topics", return_value={"pub"}), \
+                 patch.object(review_to_html, "_paper_topics", return_value=["pub"]), \
+                 patch.object(review_to_html, "convert_review", side_effect=render) as convert, \
+                 patch("build_topic_index._run_topic_index", autospec=True) as topic:
+                deploy._render_public_copies(stage, {"pub": {"001_Public"}}, {"001_Public": "cc-by"})
+                topic.assert_called_once_with("pub", output_docs=stage)
+                convert.assert_called_once()
+                self.assertFalse((stage / "papers" / "002_Local").exists())
+                self.assertEqual((stage / "papers" / "001_Public/index.html").read_text(), "public buttons")
+                for slug in ("001_Public", "002_Local"):
+                    self.assertEqual((papers / slug / "index.html").read_text(), "local buttons")
 
     def test_keeps_only_fields_the_browser_reads(self):
         view = deploy._public_connection_view(FULL)
@@ -72,23 +75,30 @@ class PublicConnectionViewTest(unittest.TestCase):
             "b": [],
         })
 
-    def test_swap_records_full_bytes_and_restore_puts_them_back(self):
+    def test_only_staged_connections_are_redacted(self):
+        from lib.public_assets import stage_assets
         with tempfile.TemporaryDirectory() as d:
-            root = Path(d)
-            (root / "t1").mkdir()
-            (root / "t2").mkdir()  # topic without a connections file is skipped
-            path = root / "t1" / "_paper_connections.json"
+            docs, stage = Path(d) / "docs", Path(d) / "stage"
+            (docs / "t1").mkdir(parents=True)
+            (docs / "t1/index.html").touch()
+            (docs / ".assetsignore").touch()
+            path = docs / "t1" / "_paper_connections.json"
             full = json.dumps(FULL, ensure_ascii=False, indent=2).encode("utf-8")
             path.write_bytes(full)
-            snaps = {}
-            with patch.object(deploy, "get_topic_dir", lambda t: root / t):
-                deploy._swap_public_connection_views(["t1", "t2"], snaps)
-            self.assertEqual(list(snaps), [str(path)])
-            self.assertEqual(json.loads(path.read_text(encoding="utf-8")),
-                             deploy._public_connection_view(FULL))
-            self.assertLess(path.stat().st_size, len(full))
-            deploy._restore_full_copies(snaps)
+            records = [{"slug": slug, "topics": ["t1"]} for slug in ("a", "b")]
+            for record in records:
+                folder = docs / "papers" / record["slug"]
+                folder.mkdir(parents=True)
+                (folder / "index.html").touch()
+            (docs / "papers/_papers_index.json").write_text(json.dumps(records))
+            stamp = path.stat().st_mtime_ns
+            stage_assets(docs, stage, ["t1"], connection_view=deploy._public_connection_view)
+            public = stage / "t1" / "_paper_connections.json"
+            self.assertEqual(json.loads(public.read_text()),
+                             {"a": deploy._public_connection_view(FULL)["a"][:1], "b": []})
+            self.assertLess(public.stat().st_size, len(full))
             self.assertEqual(path.read_bytes(), full)
+            self.assertEqual(path.stat().st_mtime_ns, stamp)
 
 
 if __name__ == "__main__":

@@ -25,6 +25,7 @@ import os
 from collections import OrderedDict
 
 from lib.atomic_io import atomic_write_json
+from lib.connection_evidence import source_topics
 
 PAPERS_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.abspath(__file__)))), "docs", "papers")
@@ -65,8 +66,26 @@ def _entry_reasons(entry):
     """
     rs = entry.get("reasons")
     if isinstance(rs, list) and rs:
-        return [{**entry, **r, "relation": _normalize_relation(
-            r.get("relation") or "alternative")} for r in rs]
+        # The header mirrors one claim. Only the target and retrieval basis
+        # belong to the whole pair. Never borrow another claim's proof or reverse.
+        shared = {key: entry[key] for key in ("slug", "basis") if key in entry}
+        primary = _normalize_relation(entry.get("relation") or "alternative")
+        result = []
+        for reason in rs:
+            relation = _normalize_relation(reason.get("relation") or "alternative")
+            same = (relation == primary and reason.get("reason") == entry.get("reason")
+                    and reason.get("model", entry.get("model")) == entry.get("model")
+                    and all(reason[key] == entry[key]
+                            for key in ("evidence", "reverse", "source", "generated_at")
+                            if key in entry and key in reason))
+            defaults = shared
+            if same:
+                defaults = {key: value for key, value in entry.items() if key != "reasons"}
+                if "source_topic" in reason or "source_topics" in reason:
+                    defaults.pop("source_topic", None)
+                    defaults.pop("source_topics", None)
+            result.append({**defaults, **reason, "relation": relation})
+        return result
     return [{**entry, "relation": _normalize_relation(
         entry.get("relation") or "alternative")}]
 
@@ -82,7 +101,8 @@ def _reverse_reason(forward):
                 or not isinstance(reverse.get("reason"), str) or not reverse["reason"].strip()
                 or not isinstance(reverse.get("evidence"), dict)):
             raise ValueError("invalid reverse connection explanation")
-        return {"relation": _normalize_relation(reverse["relation"]),
+        return {**_provenance(forward), **_provenance(reverse),
+                "relation": _normalize_relation(reverse["relation"]),
                 "reason": reverse["reason"], "evidence": reverse["evidence"],
                 "basis": forward.get("basis", ""), "model": forward.get("model", ""),
                 "reverse": {key: forward[key] for key in ("relation", "reason", "evidence")}}
@@ -90,6 +110,39 @@ def _reverse_reason(forward):
         raise ValueError("generated connection requires a reverse explanation")
     return {**forward, "relation": _normalize_relation(
         REVERSE_RELATION.get(forward["relation"], forward["relation"]))}
+
+
+def _provenance(entry):
+    fields = {k: entry[k] for k in ("source", "generated_at") if entry.get(k)}
+    topics = source_topics(entry)
+    if topics:
+        fields["source_topics"] = sorted(topics)
+    return fields
+
+
+def _with_topics(entry, topics):
+    """Keep the legacy primary topic while retaining every retrieval origin."""
+    out = dict(entry)
+    if topics:
+        out["source_topic"] = entry.get("source_topic") if entry.get("source_topic") in topics else min(topics)
+    if len(topics) > 1:
+        out["source_topics"] = sorted(topics)
+    else:
+        out.pop("source_topics", None)
+    return out
+
+
+def merge_topic_hits(bucket, links, topic):
+    """Union topic hits in retrieval order without choosing new neighbours."""
+    positions = {edge["slug"]: i for i, edge in enumerate(bucket)}
+    for link in links:
+        position = positions.get(link["slug"])
+        if position is None:
+            positions[link["slug"]] = len(bucket)
+            bucket.append(_with_topics(link, source_topics(link) | {topic}))
+        else:
+            old = bucket[position]
+            bucket[position] = _with_topics(old, source_topics(old) | source_topics(link) | {topic})
 
 
 def _title_part(slug):
@@ -170,7 +223,7 @@ def make_bidirectional_deduped(conns_by_slug, resolve=None):
         if not src or not tgt or src == tgt:
             return
         rel = _normalize_relation(payload["relation"])
-        payload = {key: payload.get(key, "") for key in
+        payload = _provenance(payload) | {key: payload.get(key, "") for key in
                    ("relation", "reason", "basis", "model", "evidence")} | (
                        {"reverse": payload["reverse"]} if "reverse" in payload else {})
         payload["relation"] = rel
@@ -185,6 +238,10 @@ def make_bidirectional_deduped(conns_by_slug, resolve=None):
         elif any(_is_explained(old) for old, _ in relmap.values()):
             return
         cur = relmap.get(rel)
+        if cur:
+            topics = source_topics(payload) | source_topics(cur[0])
+            if topics:
+                payload["source_topics"] = cur[0]["source_topics"] = sorted(topics)
         # A source-perspective reason wins over a synthesized reverse.
         if cur is None or (is_forward and not cur[1]):
             relmap[rel] = (payload, is_forward)
@@ -257,10 +314,14 @@ def merge_to_global(new_connections, source_topic=None):
         # Remove prior connections from this topic for slugs being updated
         for slug in new_connections:
             if slug in global_conns:
-                global_conns[slug] = [
-                    c for c in global_conns[slug]
-                    if c.get("source_topic") != source_topic
-                ]
+                retained = []
+                for edge in global_conns[slug]:
+                    topics = source_topics(edge)
+                    if source_topic not in topics:
+                        retained.append(edge)
+                    elif topics - {source_topic}:
+                        retained.append(_with_topics(edge, topics - {source_topic}))
+                global_conns[slug] = retained
 
     # Merge new connections
     for slug, conns in new_connections.items():
@@ -273,8 +334,11 @@ def merge_to_global(new_connections, source_topic=None):
             if c["slug"] not in positions:
                 positions[c["slug"]] = len(existing)
                 existing.append(entry)
-            elif _is_explained(c):
-                existing[positions[c["slug"]]] = entry
+            else:
+                position = positions[c["slug"]]
+                old = existing[position]
+                existing[position] = _with_topics(
+                    entry if _is_explained(c) else old, source_topics(old) | source_topics(entry))
         global_conns[slug] = existing
 
     save_global_connections(global_conns)

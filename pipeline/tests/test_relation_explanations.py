@@ -195,6 +195,42 @@ class RelationExplanationTests(unittest.TestCase):
         payload["forward_relation"] = "extension"
         self._assert_invalid(payload)
 
+    def test_generation_timestamp_is_reused_for_both_cached_directions(self):
+        first = self._explain()
+        again = explanations.explain_pair(self.target, self.source)
+        created = first["evidence"]["generated_at"]
+        self.assertEqual(first["evidence"]["source"], "summary")
+        self.assertEqual(first["evidence"]["direction_status"], "neutral")
+        self.assertEqual(again["evidence"]["generated_at"], created)
+        self.assertEqual(again["reverse"]["evidence"]["generated_at"], created)
+        self.assertEqual(self.generate.call_count, 1)
+
+    def test_ambiguous_or_conflicting_direction_requests_neutral_repair(self):
+        directional = dict(self.payload, forward_relation="foundation", reverse_relation="extension")
+        self.source["date"], self.target["date"] = "2025", "2025-02"
+        self._assert_invalid(directional)
+        self.source["date"], self.target["date"] = "2025-01-20", "2025-02"
+        self._assert_invalid(directional)
+        self.source["date"], self.target["date"] = "2025-03", "2025-02"
+        self._assert_invalid(dict(directional, reverse_relation="foundation"))
+        self.source["document_type"] = "preprint"
+        self.target["document_type"] = "journalArticle"
+        self._assert_invalid(directional)
+
+    def test_calendar_precision_and_preprint_stage(self):
+        from lib.connection_evidence import direction_status
+        def status(a, b):
+            return direction_status("extension", "foundation", a, b)
+
+        self.assertEqual(status({"date": "2024-02-29"}, {"date": "2024-03"}), "supported")
+        self.assertEqual(status({"date": "2024-02"}, {"date": "2024-02-29"}), "date_uncertain")
+        self.assertEqual(status({"date": "2024-02-31"}, {"date": "2024-03"}), "date_uncertain")
+        self.assertEqual(status({"date": "2024-03"}, {"date": "2024-02"}), "chronology_conflict")
+        self.assertEqual(status({"date": "2025", "document_type": "preprint"},
+                                {"date": "2026", "document_type": "journalArticle"}), "preprint_uncertain")
+        self.assertEqual(status({"date": "2025", "document_type": "preprint"},
+                                {"date": "2026", "preprint_date": "2024"}), "chronology_conflict")
+
     def test_schema_violation_from_provider_gets_one_repair(self):
         good = self._generate("anthropic", MODEL)
         with patch.object(text_providers, "generate_structured",

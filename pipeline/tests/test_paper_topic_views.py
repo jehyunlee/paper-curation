@@ -152,6 +152,29 @@ class PaperTopicViewTests(unittest.TestCase):
             self.assertEqual(link in public, topic in members[2:])
         self.assertEqual(public.count("<a "), 2)
 
+    def test_nd_endpoint_keeps_link_but_no_public_reason_or_audio_context(self):
+        records = [dict(p, license="cc-by-nd") if p["slug"] == "2_OnlyT1" else p for p in PAPERS]
+        (self.papers / "_papers_index.json").write_text(json.dumps(records))
+        connections = {
+            "1_Shared": [{"slug": "2_OnlyT1", "relation": "alternative",
+                          "reason": "private edge", "reasons": [{"reason": "private detail"}]}],
+            "2_OnlyT1": [{"slug": "1_Shared", "relation": "alternative", "reason": "private reverse"}],
+        }
+        (self.papers.parent / "t1/_paper_connections.json").write_text(json.dumps(connections))
+        with patch.dict(os.environ, PC_ND_POLICY="suppress"), \
+             patch.object(R, "_portable_url", return_value="https://example.org"), \
+             patch.object(R, "audio_script_block", wraps=R.audio_script_block) as audio:
+            html = self.render("1_Shared", public=True)
+            self.assertIn("../2_OnlyT1/index.html?topic=t1", html)
+            self.assertNotIn("private ", html)
+            self.assertEqual(audio.call_args.args[0]["connections"], [])
+            reverse = dict(R._paper_topic_views("2_OnlyT1", public=True)[0])["t1"]
+            self.assertEqual(reverse, [{"slug": "1_Shared", "relation": "alternative"}])
+            self.assertIn("private detail", self.render("1_Shared"))
+            with patch.dict(os.environ, PC_ND_POLICY="show"):
+                self.assertIn("private detail", self.render("1_Shared", public=True))
+                self.assertEqual(audio.call_args.args[0]["connections"][0]["reason"], "private detail")
+
 
 if __name__ == "__main__":
     unittest.main()

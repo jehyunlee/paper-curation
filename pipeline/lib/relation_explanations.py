@@ -18,11 +18,13 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from datetime import datetime, timezone
 from pathlib import Path
 
 from config_loader import PAPERS_DIR, PROJECT_ROOT
 from lib import text_providers
 from lib.atomic_io import atomic_write_json
+from lib.connection_evidence import direction_status
 
 CACHE_DIR = PROJECT_ROOT / ".cache" / "relation_explanations"
 PROMPT_VERSION = "paper-summary-comparison-v3"
@@ -231,6 +233,15 @@ def _source(paper: dict) -> dict:
             "sha256": _sha256(raw), "excerpts": excerpts}
 
 
+def _check_chronology(data, source: dict, target: dict) -> str:
+    status = direction_status(data["forward"]["relation"], data["reverse"]["relation"], source, target)
+    if status not in {"neutral", "supported"}:
+        raise RelationExplanationError(
+            f"publication chronology: {status}. 방향을 확인할 수 없습니다. "
+            "두 방향 모두 선후 관계를 주장하지 말고 요약에 근거한 차이를 비교하세요.")
+    return status
+
+
 def _validate_grounded(data, source: dict, target: dict) -> None:
     import jsonschema
 
@@ -238,14 +249,9 @@ def _validate_grounded(data, source: dict, target: dict) -> None:
         jsonschema.validate(data, GROUNDED_EXPLANATION_SCHEMA)
     except jsonschema.ValidationError as exc:
         raise RelationExplanationError("invalid comparison explanation schema") from exc
+    _check_chronology(data, source, target)
     for name, left, right in (("forward", source, target), ("reverse", target, source)):
         direction = data[name]
-        left_year, right_year = left.get("year"), right.get("year")
-        if left_year and right_year:
-            relation = direction["relation"]
-            if ((relation in {"extension", "application"} and right_year < left_year)
-                    or (relation == "foundation" and right_year > left_year)):
-                raise RelationExplanationError(f"{name} relation contradicts publication chronology")
         reason = direction["reason"].strip()
         if (len(reason) < 40 or not re.search(r"[가-힣]", reason)
                 or re.search(r"\b(?:source|target|forward|reverse)\b", reason, re.I)
@@ -276,14 +282,9 @@ def _validate_grounded(data, source: dict, target: dict) -> None:
 
 def _check_directions(data, source: dict, target: dict) -> None:
     """Chronology, wording and perspective checks shared by both payload kinds."""
-    for name, left, right in (("forward", source, target), ("reverse", target, source)):
+    _check_chronology(data, source, target)
+    for name in ("forward", "reverse"):
         direction = data[name]
-        left_year, right_year = left.get("year"), right.get("year")
-        if left_year and right_year:
-            relation = direction["relation"]
-            if ((relation in {"extension", "application"} and right_year < left_year)
-                    or (relation == "foundation" and right_year > left_year)):
-                raise RelationExplanationError(f"{name} relation contradicts publication chronology")
         reason = direction["reason"].strip()
         if len(reason) < 40 or not re.search(r"[가-힣]", reason):
             raise RelationExplanationError(f"{name} requires a substantive Korean comparison")
@@ -397,12 +398,12 @@ def _grounded_cached(left: dict, right: dict, model: str):
         raise RelationExplanationError("comparison explanation has invalid model provenance")
     data = result.get("data")
     try:
-        _validate_grounded(data, gl, gr)
+        _validate_grounded(data, {**left, **gl}, {**right, **gr})
     except RelationExplanationError:
         # The grounded cache is only a cost saving; an entry the current checks
         # reject is not served, and the pair is explained from summaries instead.
         return None
-    return data, gl["sha256"], gr["sha256"], GROUNDED_PROMPT_VERSION
+    return data, gl["sha256"], gr["sha256"], GROUNDED_PROMPT_VERSION, result.get("generated_at")
 
 
 def _give_up(cache: Path, identity: dict, reason: str, data=None):
@@ -420,6 +421,11 @@ def explain_pair(source: dict, target: dict) -> dict:
     """
     def view(paper):
         summary = _summary(paper)
+        # Private metadata is used only for validation, not sent to the provider.
+        for key in ("publication_date", "document_type", "itemType", "preprint_date",
+                    "arxiv", "arxiv_id", "doi"):
+            if paper.get(key):
+                summary[key] = paper[key]
         summary["_authors_all"] = paper.get("authors") or []
         summary["_classifications"] = paper.get("classifications")
         return summary
@@ -478,6 +484,10 @@ def explain_pair(source: dict, target: dict) -> dict:
                 _validate(data, left, right)
             except RelationExplanationError as exc:
                 if cached:
+                    if str(exc).startswith("publication chronology:"):
+                        # Keep legacy cache bytes intact. A direction made unsafe
+                        # by newer metadata must not abort the entire batch.
+                        raise UnexplainablePair(str(exc)) from exc
                     raise
                 if attempt == 1:
                     _give_up(cache, identity, str(exc), data)
@@ -488,16 +498,22 @@ def explain_pair(source: dict, target: dict) -> dict:
             else:
                 break
         if not cached:
+            result = {**result, "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
             atomic_write_json(cache, {"identity": identity, "result": result})
-        found = (_nested(data), left["sha256"], right["sha256"], PROMPT_VERSION)
+        found = (_nested(data), left["sha256"], right["sha256"], PROMPT_VERSION, result.get("generated_at"))
 
-    data, left_sha, right_sha, version = found
+    data, left_sha, right_sha, version, generated_at = found
+    status = _check_chronology(data, left, right)
 
     def direction(name, first_sha, second_sha):
         value = data[name]
         evidence = {k: v for k, v in (value.get("evidence") or {}).items()}
         evidence.update({"source_sha256": first_sha, "target_sha256": second_sha,
-                         "provider": PROVIDER, "prompt_version": version})
+                         "provider": PROVIDER, "prompt_version": version,
+                         "source": "original_text" if version == GROUNDED_PROMPT_VERSION else "summary",
+                         "direction_status": status})
+        if generated_at:
+            evidence["generated_at"] = generated_at
         return {"relation": value["relation"], "reason": value["reason"].strip(),
                 "evidence": evidence}
 

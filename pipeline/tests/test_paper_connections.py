@@ -325,6 +325,46 @@ class ConnectionSyncTests(unittest.TestCase):
             conns.import_connections(self.db)
         self.assertEqual(self.snapshot(), before)
 
+    def test_original_topics_and_generation_time_survive_import_and_export(self):
+        edge = self.explained_edge()
+        created = "2026-05-01T12:34:56Z"
+        edge["evidence"]["generated_at"] = created
+        self.write_graphs({"001_a": [edge]})
+        raw = self.root / "papers" / "_global_connections.json"
+        raw.write_text(json.dumps({"001_a": [{**edge, "source_topic": "retrieved"},
+            {**edge, "source_topic": "stale", "reason": "old reason"}]}))
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("UPDATE papers SET publication_date='2025-04' WHERE slug='001_a'")
+            conn.execute("UPDATE papers SET publication_date='2025-03' WHERE slug='002_b'")
+        for attempt in range(2):
+            conns.import_connections(self.db)
+            with sqlite3.connect(self.db) as conn:
+                topics, generated, raw_json = conn.execute(
+                    "SELECT topics, generated_at, evidence FROM paper_connections").fetchone()
+            proof = json.loads(raw_json)["provenance"]
+            self.assertEqual(topics, "ai4s,scisci")
+            self.assertEqual(generated, created)
+            self.assertEqual(proof["generated_at"], created)
+            self.assertTrue(proof["imported_at"])
+            self.assertEqual(proof["source_topics"], ["retrieved"])
+            self.assertEqual(proof["source"], "original_text")
+            self.assertEqual(proof["direction_status"], "supported")
+            if not attempt:
+                raw.unlink()
+                conns.export_connections(self.db)
+
+    def test_independent_opposite_claims_are_held_without_dropping_raw_evidence(self):
+        edge = self.explained_edge()
+        self.write_graphs({"001_a": [edge], "002_b": [{**edge, "slug": "001_a"}]})
+        self.assertEqual(conns.import_connections(self.db)["imported"], 2)
+        with sqlite3.connect(self.db) as conn:
+            for reason, generated, evidence in conn.execute(
+                    "SELECT reason,generated_at,evidence FROM paper_connections"):
+                self.assertEqual(reason, edge["reason"])
+                self.assertIsNone(generated)
+                proof = json.loads(evidence)["provenance"]
+                self.assertEqual(proof["direction_status"], "conflicting_directions")
+
     def test_last_edge_removal_replaces_stale_sources_and_empty_topics(self):
         conns.import_connections(self.db)
         self.write_graphs({"001_a": [], "002_b": [], "003_empty": []})

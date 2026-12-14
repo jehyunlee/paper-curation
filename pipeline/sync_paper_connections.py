@@ -31,6 +31,7 @@ from pathlib import Path
 
 from build_bibliography_db import PAPER_CONNECTIONS_SCHEMA
 from lib.bibliography_lock import bibliography_writer_lock
+from lib.connection_evidence import contradictory_pairs, provenance, recover_topics
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_DB = ROOT / ".cache" / "bibliography.sqlite3"
@@ -127,9 +128,12 @@ def _topic_sources() -> dict[str, set[str]]:
 def _validate_reason(entry, path: Path) -> None:
     if not isinstance(entry, dict):
         raise ValueError(f"{path}: connection/reason must be an object")
-    for field in ("relation", "reason", "basis", "model"):
+    for field in ("relation", "reason", "basis", "model", "source", "generated_at", "source_topic"):
         if field in entry and not isinstance(entry[field], str):
             raise ValueError(f"{path}: {field} must be a string")
+    if "source_topics" in entry and (not isinstance(entry["source_topics"], list)
+                                      or not all(_name(topic) for topic in entry["source_topics"])):
+        raise ValueError(f"{path}: invalid retrieval topics")
     if "evidence" in entry and not isinstance(entry["evidence"], dict):
         raise ValueError(f"{path}: evidence must be an object")
     if "evidence" in entry and "cosine" in entry["evidence"]:
@@ -201,7 +205,8 @@ def load_json_connections() -> tuple[dict, dict]:
                 header = {"relation": _relation(header_source),
                           "reason": header_source.get("reason", ""),
                           "basis": EMBEDDING_BASIS, "model": _model(header_source, item)}
-                for field in ("evidence", "reverse"):
+                fields = ("evidence", "reverse", "source_topic", "source_topics", "generated_at", "source")
+                for field in fields:
                     if field in header_source:
                         header[field] = header_source[field]
                 for position, entry in retained:
@@ -209,7 +214,7 @@ def load_json_connections() -> tuple[dict, dict]:
                     reason = entry.get("reason", item.get("reason", ""))
                     model = _model(entry, item)
                     reason_metadata = {"basis": EMBEDDING_BASIS, "model": model}
-                    for field in ("evidence", "reverse"):
+                    for field in fields:
                         if field in entry:
                             reason_metadata[field] = entry[field]
                     evidence = {"item": header, "reason": reason_metadata,
@@ -224,6 +229,9 @@ def load_json_connections() -> tuple[dict, dict]:
                     claim["topics"].add(topic)
                     count += 1
         per_topic[topic] = count
+    raw = DOCS / "papers" / "_global_connections.json"
+    if raw.is_file() and not raw.is_symlink():
+        recover_topics(_read_json(raw), claims)
     return claims, per_topic
 
 
@@ -234,20 +242,30 @@ def import_connections(db: Path, *, dry_run: bool = False) -> dict:
         try:
             if not dry_run:
                 conn.execute("BEGIN IMMEDIATE")
-            ids = dict(conn.execute("SELECT slug, paper_id FROM papers"))
+            fields = {row[1] for row in conn.execute("PRAGMA table_info(papers)")}
+            names = [name for name in ("paper_id", "slug", "publication_date", "document_type",
+                                       "doi", "arxiv_id") if name in fields]
+            papers = {row[1]: dict(zip(names, row))
+                      for row in conn.execute(f"SELECT {','.join(names)} FROM papers")}
             rows, dangling = [], []
             now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            conflicts = contradictory_pairs(claims)
             for (src, dst, relation), claim in claims.items():
-                src_id, dst_id = ids.get(src), ids.get(dst)
+                src_id = papers.get(src, {}).get("paper_id")
+                dst_id = papers.get(dst, {}).get("paper_id")
                 if src_id is None or dst_id is None:
                     dangling.append((src, dst, relation))
                     continue
                 if src_id == dst_id:
                     continue
+                proof = provenance(claim, relation, papers[src], papers[dst], now)
+                if (src, dst) in conflicts and proof["direction_status"] != "neutral":
+                    proof["direction_status"] = "conflicting_directions"
+                metadata = {**claim["evidence"], "provenance": proof}
                 rows.append((src_id, dst_id, relation, claim["reason"],
                              ",".join(sorted(claim["topics"])), claim["model"],
-                             json.dumps(claim["evidence"], ensure_ascii=False, allow_nan=False),
-                             now, SOURCE))
+                             json.dumps(metadata, ensure_ascii=False, allow_nan=False),
+                             proof["generated_at"], SOURCE))
             columns = {row[1] for row in conn.execute("PRAGMA table_info(paper_connections)")}
             recreate = bool(columns) and "evidence" not in columns
             if not dry_run:
@@ -302,6 +320,9 @@ def export_connections(db: Path, *, dry_run: bool = False) -> dict:
             rows.append((src, dst, relation, reason, topics, model, metadata))
         rows.sort(key=lambda row: (row[0], row[1], row[6]["position"], row[2]))
         for src, dst, relation, reason, topics, model, metadata in rows:
+            origins = metadata.get("provenance", {}).get("source_topics")
+            if origins and not any(k in metadata["reason"] for k in ("source_topic", "source_topics")):
+                metadata["reason"]["source_topics"] = origins
             for topic in (topics or "").split(","):
                 if not topic:
                     continue

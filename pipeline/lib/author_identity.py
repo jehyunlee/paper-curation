@@ -52,7 +52,10 @@ def strip_et_al(name: str) -> str:
 
 def fold_author_name(name: str) -> str:
     """A comparison key that survives spelling, script and punctuation."""
-    text = strip_et_al(name)
+    return _fold_text(strip_et_al(name))
+
+
+def _fold_text(text: str) -> str:
     text = unicodedata.normalize("NFKD", text)
     text = "".join(ch for ch in text if not unicodedata.combining(ch))
     text = _HYPHENS.sub("-", text)
@@ -98,3 +101,60 @@ def names_compatible(left: str, right: str) -> bool:
             continue
         return False
     return True
+
+
+def _in_header(names: list[str], lines: list[str], other_first: str) -> bool:
+    """Require ordered, full names in the byline, not a surname in the body."""
+    first = " ".join(name_tokens(names[0]))
+    start = next((i for i, line in enumerate(lines) if (line + " ").startswith(first + " ")), None)
+    if start is None:
+        return False
+    # A line wrap can put the second author at the left margin. A competing
+    # first name earlier in the header makes that apparent start ambiguous.
+    other = name_tokens(other_first)
+    if len(other) >= 2 and " " + " ".join(other) + " " in " " + " ".join(lines[:start]) + " ":
+        return False
+    header = " " + " ".join(lines[start:]) + " "
+    cursor = 0
+    for name in names:
+        parts = name_tokens(name)
+        if len(parts) < 2 or len(parts[0]) < 2:
+            return False
+        needle = " " + " ".join(parts) + " "
+        pos = header.find(needle, cursor)
+        if pos < 0:
+            return False
+        # A skipped author would make two distinct orders look equally valid.
+        if cursor and any(len(word) > 1 and word != "and"
+                          for word in header[cursor:pos].split()):
+            return False
+        cursor = pos + len(needle) - 1
+    return True
+
+
+def choose_byline(index_names: list[str], db_names: list[str],
+                  header: str = "") -> tuple[str, str]:
+    """Select one complete ordered list, never splice disagreeing lists.
+
+    Review headers often stop at five authors. An agreeing prefix permits
+    the longer list. A disagreement needs independent evidence covering the
+    disputed position, and at least two full names for a multi-author paper.
+    """
+    mismatch = next((i for i, (a, b) in enumerate(zip(index_names, db_names))
+                     if not names_compatible(a, b)), None)
+    if mismatch is None:
+        return ("index" if len(index_names) > len(db_names) else "db", "")
+    reason = "first_author_mismatch" if not mismatch else f"author_mismatch_at_{mismatch + 1}"
+    if header and mismatch < 5:
+        front = re.split(r"(?i)\b(?:abstract|초록)\b", header[:2500], 1)[0]
+        # Superscript affiliation markers can touch the preceding surname.
+        front = re.sub(r"\d+", " ", unicodedata.normalize("NFKD", front))
+        # A continuation following a separator cannot begin the byline.
+        front = re.sub(r"(?i)(?:[,;&]|\band)\s*\n", " ", front)
+        lines = [_fold_text(line) for line in front.splitlines()]
+        count = 1 if len(index_names) == len(db_names) == 1 else max(2, mismatch + 1)
+        index_ok = len(index_names) >= count and _in_header(index_names[:count], lines, db_names[0])
+        db_ok = len(db_names) >= count and _in_header(db_names[:count], lines, index_names[0])
+        if index_ok != db_ok:
+            return ("index" if index_ok else "db", reason + "_confirmed_by_header")
+    return "conflict", reason

@@ -636,9 +636,20 @@ providers continue, and the final report records the surviving evidence.
 
 | 계층 | 역할 | 내용 |
 |------|------|------|
-| **Cloudflare Workers (Static Assets + Function)** | 사용자 콘텐츠 서빙 + `/api/audio-email` 라우트 | `docs/` 전체 업로드 (`docs/.assetsignore`로 로컬 전용 토픽 제외) + `worker/index.js` (Audio Overview 이메일 발송 핸들러) |
+| **Cloudflare Workers (Static Assets + Function)** | 공개 페이지, 질의 임베딩, Audio Overview | 임시 `dist-public/`에 선별한 공개 파일과 `worker/index.js` |
 | **GitHub `gh-pages` 브랜치** | 진입 URL → Cloudflare 리다이렉트 | 토픽별 리다이렉트 스텁 (1KB 미만), `jehyunlee.github.io/paper-curation/{topic}/` → 운영자가 설정한 Cloudflare URL |
 | **GitHub `master` 브랜치** | 코드·설정·README | 대용량 `docs/papers/`, `docs/{topic}/` 콘텐츠는 `.gitignore`로 제외 |
+
+배포 전에 `python pipeline/check_public_assets.py`로 공개 토픽·논문·파일 수를 확인한다.
+`--files`를 붙이면 로컬에서 상대경로 목록도 볼 수 있다. 기본 점검은 렌더링을 생략한다.
+`python pipeline/check_public_assets.py --stage`는 임시 폴더에 실제 공개 사본을 만들어
+검색 색인의 최신 상태, 파일 목록 및 공개 내용을 검증한 뒤 폐기한다. 두 점검 모두 업로드하지 않는다.
+루트와 논문 폴더의 `_papers_index.json`은 모두 제외한다. 배포 시에는 공개용으로 렌더링한 사본도 검사한다.
+
+사이트 전체가 한 번에 교체된다. `--topic`은 작업의 기준 토픽이고, 실제 전송 범위는 공개 가능한
+토픽 전체다. `prepare_deploy.py --topics`에 목록을 명시하면 전체 공개 목록과 일치해야 한다.
+`run_feature.py`의 `publish` 요청에는 공개 토픽을 지정한다. 계획의 `public_topics`로 전체 범위를 확인한다.
+저장소 루트에서 직접 Wrangler를 실행하지 않는다. 배포 도구가 임시 폴더에 구성 파일과 공개 자산을 함께 준비한다.
 
 ```bash
 # 배포 (환경변수 필요: CF_API_TOKEN + CLOUDFLARE_ACCOUNT_ID)
@@ -646,8 +657,8 @@ PYTHONUTF8=1 python pipeline/run_full.py --topic my_topic --mode deploy
 ```
 
 자동 처리:
-- PNG → WebP 변환 (용량 ~60% 절감)
-- 배포용 HTML에서 API 키·로컬 이메일 제거 후 로컬 working tree 자동 복원
+- `--push`는 임시 폴더에서 공개용 HTML과 연결·검색 파일을 준비하고 PNG를 WebP로 변환합니다. 로컬 원본을 유지합니다.
+- 공개 사본의 라이선스 제한과 로컬 식별자·비밀값 노출 여부를 검사합니다.
 - `npx wrangler deploy` → Cloudflare 업로드 (해시 기반 증분 업로드) + Worker 함수 동시 배포
 - gh-pages 리다이렉트 스텁 idempotent 동기화 (새 토픽 자동 감지, 변경 없으면 푸시 스킵)
 - Cloudflare 200 OK 검증 (최대 5분 폴링)

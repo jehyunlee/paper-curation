@@ -471,6 +471,9 @@ def register(papers_dir: str | Path, slug: str, token: str, entry: dict[str, Any
                     merged.setdefault(key, value)
         if "key" in merged and "zotero_item_key" not in merged:
             merged["zotero_item_key"] = merged["key"]
+        from lib.doi_status import classify_doi
+        merged["doi_status"] = classify_doi(merged.get("doi"), papers / slug)
+        merged["doi_verified"] = merged["doi_status"] == "verified"
         replacement = [candidate for candidate in entries if candidate.get("slug") != slug]
         replacement.append(merged)
         atomic_write_json(index_path(papers), replacement)

@@ -48,7 +48,7 @@ if _HERE not in sys.path:
 
 from lib.connections import (              # noqa: E402
     load_global_connections, make_bidirectional_deduped, filter_for_topic,
-    build_slug_resolver, save_global_connections,
+    build_slug_resolver, save_global_connections, merge_topic_hits,
 )
 from lib.atomic_io import atomic_write_json, atomic_write_text  # noqa: E402
 from lib.corpus_store import _is_safe_slug, corpus_operation_lock  # noqa: E402
@@ -260,9 +260,7 @@ def recompute_global(topics, dry_run=False, *, index=None):
                                                 papers=papers)
         connections = build_connections(candidates, papers)
         for slug, links in connections.items():
-            bucket = store.setdefault(slug, [])
-            seen = {c["slug"] for c in bucket}
-            bucket.extend(dict(c, source_topic=topic) for c in links if c["slug"] not in seen)
+            merge_topic_hits(store.setdefault(slug, []), links, topic)
         print(f"  {topic}: {len(connections)} papers, "
               f"{sum(len(v) for v in connections.values())} LLM-explained retrieval edges")
     save_global_connections(store)
