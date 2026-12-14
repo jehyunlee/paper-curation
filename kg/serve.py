@@ -15,7 +15,7 @@ from urllib.parse import unquote, urlsplit
 from urllib.request import urlopen
 
 try:  # Module tests and the double-click script both use this entrypoint.
-    from . import answer_service, paper_refs
+    from . import answer_service, chat_files, paper_refs
     from .report_bridge import (
         DEFAULT_UPSTREAM, MAX_REQUEST_BYTES, BridgeResponse, ReportBridge, json_error,
         request_origin_error, route_error, trusted_host,
@@ -23,6 +23,7 @@ try:  # Module tests and the double-click script both use this entrypoint.
     from .chat import ChatError, ChatService, route_error as chat_route_error
 except ImportError:
     import answer_service
+    import chat_files
     import paper_refs
     from report_bridge import (
         DEFAULT_UPSTREAM, MAX_REQUEST_BYTES, BridgeResponse, ReportBridge, json_error,
@@ -83,7 +84,9 @@ class KnowledgeGraphHandler(SimpleHTTPRequestHandler):
     def _chat_response(self, method, target, body=None):
         try:
             chat_route_error(method, target)
-            if method == "POST":
+            if method == "POST" and target == "/api/chat/plan":
+                payload = self.chat_service.plan(json.loads(body))
+            elif method == "POST":
                 request = json.loads(body)
                 payload = self.chat_service.answer(request)
                 paper_refs.enrich(self.papers_root, payload)
@@ -98,13 +101,32 @@ class KnowledgeGraphHandler(SimpleHTTPRequestHandler):
         except Exception:
             return json_error(500, "대화 요청을 처리하지 못했습니다. 그래프와 모델 상태를 확인해 주세요.")
 
+    def _chat_files_response(self, body):
+        try:
+            payload = self.chat_service.files.request(self.path, json.loads(body))
+            return BridgeResponse(200, json.dumps(payload, ensure_ascii=False).encode(), {
+                "Content-Type": "application/json; charset=utf-8",
+            })
+        except chat_files.FileError as exc:
+            return json_error(exc.status, str(exc))
+        except Exception:
+            return json_error(500, "파일을 읽지 못했습니다. 파일 형식과 접근 권한을 확인해 주세요.")
+
     def do_POST(self):
+        is_files = self.path.startswith("/api/chat/files")
         is_chat = self.path.startswith("/api/chat")
         is_output = self.path in answer_service.ROUTES
         limit = answer_service.MAX_EXPORT if self.path == "/api/answers/hwpx" else MAX_REQUEST_BYTES
+        if self.path == "/api/chat/files/upload":
+            limit = chat_files.MAX_UPLOAD_BODY
         error = self._origin_error()
         if not error and not is_output:
-            if is_chat:
+            if is_files:
+                if self.path not in chat_files.ROUTES:
+                    error = json_error(404, "지원하지 않는 파일 API입니다.")
+                elif not self.headers.get("Origin") and self.headers.get("Sec-Fetch-Site") != "same-origin":
+                    error = json_error(403, "파일은 KG 대화창에서 직접 첨부해 주세요.")
+            elif is_chat:
                 try:
                     chat_route_error("POST", self.path)
                 except ChatError as exc:
@@ -125,7 +147,7 @@ class KnowledgeGraphHandler(SimpleHTTPRequestHandler):
                 error = json_error(413, "요청이 너무 큽니다.")
             else:
                 try:
-                    self.connection.settimeout(5)
+                    self.connection.settimeout(15 if self.path == "/api/chat/files/upload" else 5)
                     body = self.rfile.read(int(lengths[0]))
                     if len(body) != int(lengths[0]) or not isinstance(json.loads(body), dict):
                         raise ValueError
@@ -137,6 +159,8 @@ class KnowledgeGraphHandler(SimpleHTTPRequestHandler):
             response = error
         elif is_output:
             response = self.server.outputs.request(self.path, json.loads(body))
+        elif is_files:
+            response = self._chat_files_response(body)
         elif is_chat:
             response = self._chat_response("POST", self.path, body)
         else:
@@ -177,6 +201,9 @@ class KnowledgeGraphHandler(SimpleHTTPRequestHandler):
         if route.startswith("/api/") or route == "/reports":
             if error := self._origin_error():
                 return self._bridge_response(error)
+            if route.startswith("/api/chat/files"):
+                status = 405 if self.path in chat_files.ROUTES else 404
+                return self._bridge_response(json_error(status, "파일 첨부 API는 KG 대화창의 POST 요청만 허용합니다."))
             if route.startswith("/api/chat"):
                 return self._bridge_response(self._chat_response(self.command, self.path))
             return self._bridge_response(self.report_bridge.request(self.command, self.path))
@@ -244,7 +271,7 @@ def create_server(port: int = 8888, *, kg_root=KG_ROOT, papers_root=PAPERS_ROOT,
     handler = partial(KnowledgeGraphHandler, kg_root=Path(kg_root), papers_root=Path(papers_root),
                       report_bridge=bridge, chat_service=chat_service)
     server = ThreadingHTTPServer(("127.0.0.1", port), handler)
-    server.outputs = answer_service.AnswerService()
+    server.outputs = answer_service.AnswerService(papers_root=Path(papers_root).resolve())
     return server
 
 

@@ -118,15 +118,107 @@ def _initials(s):
     )
 
 
+# Reviews list authors as written on the page: 'A Kim 외 24명', 'B Lee 등', 'C Park (MILA 등)'.
+_OTHERS = re.compile(r"\s*(?:\bet al\b|(?<!\S)(?:외|등)(?!\S)).*$")
+
+
 def _author(name):
-    if name.endswith((" 외", " et al.", " et al")):
-        return _author(re.sub(r"\s+(?:외|et al\.?)$", "", name)) + ", et al."
-    first, _, last = name.strip().rpartition(" ")
+    name = _str(re.sub(r"[()]", " ", re.sub(r"\([^()]*\)", " ", name)))
+    others = _OTHERS.search(name)
+    if others:
+        base = name[: others.start()].strip()
+        return _author(base) + ", et al." if base else "et al."
+    first, _, last = name.rpartition(" ")
     return (_initials(first) + " " + last).strip()
+
+
+def _author_list(names):
+    """Elsevier lists the authors in order; 'et al.' closes the list once."""
+    authors = []
+    for author in names:
+        if not author:
+            continue
+        closed = author.endswith("et al.")
+        author = author.removesuffix("et al.").rstrip(", ")
+        if author:
+            authors.append(author)
+        if closed:
+            authors.append("et al.")
+            break
+    return authors
 
 
 def _names(value):
     return [_str(n) for n in value if _str(n)] if isinstance(value, list) else []
+
+
+NEURIPS = "Advances in Neural Information Processing Systems"
+_VENUE_LINE = re.compile(r"(?m)^Venue:[ \t]*(.+)$")
+_WORKSHOP_LINE = re.compile(r"(?m)^Workshop:[ \t]*(.+)$")
+_SERIES = re.compile(r"\b(NeurIPS|ICML|ICLR|AAAI|IJCAI|CVPR|ICCV|ECCV|ACL|EMNLP|NAACL|KDD|AISTATS|UAI)\b")
+_PROCEEDINGS = re.compile(
+    r"proceedings|conference|workshop|symposium|competition|\btrack\b|neural information processing systems|"
+    r"\b(?:NeurIPS|ICML|ICLR|AAAI|IJCAI|CVPR|ICCV|ECCV|ACL|EMNLP|NAACL|KDD|AISTATS|UAI)\b", re.I)
+
+
+def _line(pattern, text):
+    match = pattern.search(text)
+    return _str(match[1]) if match else ""
+
+
+def _without_year(text):
+    return _str(re.sub(r"[\s-]*\b(?:19|20)\d{2}\b", "", text))
+
+
+def _container(z, review, db, paper):
+    """The proceedings, journal or preprint server and its kind, from bibliographic records only.
+
+    The survey track ('본회의', '워크숍') decides first. Otherwise OpenReview's 'Venue:' and
+    'Workshop:' lines, then the stored container title, then an arXiv identifier. A
+    screening label such as '투고·심사' or '발표 미확인' is never printed as a venue."""
+    extra = str(z.get("extra") or "")
+    listed = re.sub(r"(?i)\s+(?:poster|oral|spotlight|talk)$", "", _line(_VENUE_LINE, extra))
+    named = _str(z.get("publicationTitle") or z.get("proceedingsTitle") or review.get("journal")
+                 or db.get("journal_name"))
+    conference, _, group = _str(paper.get("publication")).partition(" · ")
+    if group == "본회의":
+        return (NEURIPS if conference == "NeurIPS" else conference), "conference"
+    if group == "워크숍" or re.search(r"(?i)workshop", listed + " " + named):
+        series = conference or next((m[1] for text in (listed, named) if (m := _SERIES.search(text))), "")
+        found = re.search(r"Workshop on (.+)", named) or re.search(r"Workshop on (.+)", listed)
+        name = _line(_WORKSHOP_LINE, extra) or (_str(found[1]) if found else "")
+        if name:
+            return " ".join(filter(None, (series, "Workshop on " + name))), "conference"
+        return _without_year(listed or named) or " ".join(filter(None, (series, "Workshop"))), "conference"
+    if listed:
+        name = _without_year(re.sub(r"\s*\([^)]*\)", "", listed))
+        if name == "NeurIPS":
+            return NEURIPS, "conference"
+        track = re.fullmatch(r"NeurIPS (.+ Track)", name)
+        if track and not track[1].startswith("Education"):
+            return f"{NEURIPS} ({track[1]})", "conference"
+        return name, "conference"
+    item = _str(z.get("itemType"))
+    if named and named.casefold() not in {"preprint", "arxiv", "arxiv preprint"}:
+        if item == "journalArticle":
+            return named, "journal"
+        if item == "conferencePaper" or _PROCEEDINGS.search(named):
+            return named, "conference"
+        return named, "preprint" if item == "preprint" else "journal"
+    for value in (z.get("url"), z.get("arxiv"), review.get("arxiv")):
+        url = public_url(value)
+        if url.startswith("https://arxiv.org/abs/"):
+            return "arXiv:" + re.sub(r"v\d+$", "", url.removeprefix("https://arxiv.org/abs/")), "preprint"
+    return "", ""
+
+
+def _imprint(container, kind, volume, year, pages):
+    """Elsevier numeric style with titles (the Zotero CSL 'elsevier-with-titles')."""
+    if kind == "conference":
+        return "in: " + container + (", " + year if year else "") + (": pp. " + pages if pages else "")
+    if kind == "journal":
+        return " ".join(s for s in (container, volume, f"({year})" if year else "", pages) if s)
+    return " ".join(s for s in (container, f"({year})" if year else "") if s)
 
 
 def bibliography(folder, paper, db, verified):
@@ -166,8 +258,9 @@ def bibliography(folder, paper, db, verified):
     ]
     if not all(authors) or not authors or len(stored) > len(authors):
         authors = [_author(n) for n in stored or names]
+    authors = _author_list(authors)
     # Older imports retain only the first five names.
-    if len(authors) == 5 and not data.get("creators") and not authors[-1].endswith("et al."):
+    if len(authors) == 5 and not data.get("creators") and authors[-1] != "et al.":
         authors.append("et al.")
     year = re.search(
         r"(?:19|20)\d{2}",
@@ -181,43 +274,10 @@ def bibliography(folder, paper, db, verified):
             )
         ),
     )
-    venue = _str(
-        z.get("publicationTitle")
-        or z.get("proceedingsTitle")
-        or review.get("journal")
-        or db.get("journal_name")
-    )
-    track = _str(paper.get("publication"))
-    if track and " · " in track:
-        conference, _, group = track.partition(" · ")
-        if group == "워크숍":
-            extra = _str(z.get("extra"))
-            name = re.search(r"(?m)^Workshop:\s*(.+)", str(z.get("extra", "")))
-            workshop = (
-                name[1].strip()
-                if name
-                else re.sub(r".*Workshop on ", "", extra)
-                if "Workshop on " in extra
-                else ""
-            )
-            venue = conference + " Workshop" + (" on " + workshop if workshop else "")
-        elif group == "본회의":
-            venue = (
-                "Advances in Neural Information Processing Systems" if conference == "NeurIPS" else conference
-            )
-    venue = venue or track or ("arXiv" if z.get("arxiv") or "arxiv.org" in _str(z.get("url")) else "")
-    volume, issue, pages = [_str(z.get(k) or db.get(k)) for k in ("volume", "issue", "pages")]
-    imprint = " ".join(
-        s
-        for s in (
-            venue,
-            volume,
-            f"({issue})" if issue else "",
-            f"({year[0]})" if year else "",
-            re.sub(r"(?<=\d)-(?=\d)", "–", pages),
-        )
-        if s
-    )
+    container, kind = _container(z, review, db, paper)
+    volume, pages = [_str(z.get(k) or db.get(k)) for k in ("volume", "pages")]
+    imprint = _imprint(container, kind, volume, year[0] if year else "",
+                       re.sub(r"(?<=\d)\s*-\s*(?=\d)", "–", pages))
     doi = db.get("doi") if _norm(db.get("matched_title")) == _norm(title) else ""
     url = next(
         (
@@ -227,7 +287,11 @@ def bibliography(folder, paper, db, verified):
         ),
         "",
     )
-    text = ", ".join(s for s in (", ".join(authors), title, imprint) if s).rstrip(".") + "."
+    # CSL 'contextual': 'A. Kim et al.' for one name, 'A. Kim, B. Lee, et al.' for more.
+    listed = " et al.".join(", ".join(authors).rsplit(", et al.", 1)) if len(authors) == 2 else ", ".join(authors)
+    text = ", ".join(s for s in (listed, title, imprint) if s).rstrip(".") + "."
+    if url.startswith("https://doi.org/"):
+        text += " " + url + "."
     return dict(title=title, text=text, url=url)
 
 

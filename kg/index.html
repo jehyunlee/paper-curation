@@ -6,8 +6,8 @@
   <title>Paper Curation Knowledge Graph</title>
   <link rel="stylesheet" href="style.css?v=2">
   <link rel="stylesheet" href="reports.css?v=1">
-  <link rel="stylesheet" href="chat.css?v=6">
-  <link id="answerStyles" rel="stylesheet" href="answers.css?v=6">
+  <link rel="stylesheet" href="chat.css?v=8">
+  <link id="answerStyles" rel="stylesheet" href="answers.css?v=10">
   <link rel="stylesheet" href="workspace.css?v=1">
 </head>
 <body>
@@ -84,21 +84,26 @@
     <aside class="right-sidebar" aria-label="KG 대화">
       <section id="chatPanel" class="chat-panel" aria-labelledby="chatTitle">
         <div class="chat-heading"><div><h2 id="chatTitle">KG 대화</h2><p id="chatModel">대화 모델 확인 중…</p></div><button id="chatNew" type="button" title="현재 그래프의 대화 지우기">새 대화</button><button class="hide-panel" data-hide="chat" aria-label="KG 대화 숨기기">×</button></div>
-        <div class="chat-context"><div><span class="chat-context-label">대화 기준</span><strong id="chatScope">그래프 확인 중…</strong><button id="chatUseView" type="button" hidden></button></div><div id="chatSelection" hidden><span id="chatSelectedLabel"></span><button id="chatSelectedInfo" type="button">노드 정보 ↗</button></div><p>기본 검색 범위는 전체 지식그래프입니다. @토픽을 지정하면 해당 토픽에서만 찾습니다.</p></div>
+        <div class="chat-context"><div><span class="chat-context-label">대화 기준</span><strong id="chatScope">그래프 확인 중…</strong><button id="chatUseView" type="button" hidden></button></div><div id="chatSelection" hidden><span id="chatSelectedLabel"></span><button id="chatSelectedInfo" type="button">노드 정보 ↗</button></div><p>기본 검색 범위는 전체 지식그래프입니다. #토픽을 지정하면 해당 토픽에서만 찾습니다.</p></div>
         <div id="chatMessages" class="chat-messages" role="log" aria-label="KG 대화 내용" aria-live="polite" aria-relevant="additions"></div>
-        <div id="chatPending" class="chat-pending" role="status" hidden><span class="chat-spinner" aria-hidden="true"></span><span>그래프 근거를 확인하고 답변을 작성하고 있습니다…</span><button id="chatStop" type="button">대기 중지</button></div>
+        <div id="chatPending" class="chat-pending" role="status" hidden><span class="chat-spinner" aria-hidden="true"></span><span>질문과 찾은 근거를 검토해 답변 계획을 세우고 있습니다…</span><button id="chatStop" type="button">대기 중지</button></div>
         <div id="chatError" class="chat-error" role="alert" hidden></div>
         <form id="chatForm" class="chat-form">
           <div class="chat-query-options">
             <label for="chatQuestion" class="chat-input-label">KG에 질문하기</label>
-            <button id="chatTopicButton" type="button" aria-controls="chatTopics" aria-expanded="false" title="여러 토픽을 선택하면 합쳐서 검색합니다">@ 토픽</button>
+            <button id="chatTopicButton" type="button" aria-controls="chatTopics" aria-expanded="false" title="여러 토픽을 선택하면 합쳐서 검색합니다"># 토픽</button>
+            <button id="chatFileButton" type="button" title="파일 선택 또는 질문창에 파일 붙여넣기">파일 첨부</button>
+            <input id="chatFileInput" type="file" multiple hidden accept=".txt,.md,.markdown,.csv,.tsv,.json,.jsonl,.yaml,.yml,.toml,.ini,.cfg,.log,.py,.js,.mjs,.cjs,.ts,.tsx,.jsx,.css,.html,.htm,.xml,.sql,.r,.sh,.bash,.zsh,.c,.h,.cpp,.hpp,.java,.go,.rs,.tex,.pdf,.docx,.hwpx">
             <label class="chat-web-toggle"><input id="chatWebSearch" type="checkbox" autocomplete="off" aria-describedby="chatWebNote"> 웹 검색</label>
           </div>
           <div id="chatWebNote" hidden>이번 질문 본문만 Exa로 전송합니다. 토픽 태그와 대화 기록은 제외하며 검색 비용이 발생할 수 있습니다.</div>
           <div class="chat-input-wrap">
             <div id="chatTopics" role="listbox" aria-label="검색할 토픽" hidden></div>
-            <textarea id="chatQuestion" rows="2" maxlength="2000" aria-controls="chatTopics" aria-autocomplete="list" placeholder="질문을 입력하세요. @를 입력하면 토픽을 선택할 수 있습니다." required></textarea>
+            <div id="chatFiles" role="listbox" aria-label="첨부할 파일" hidden></div>
+            <textarea id="chatQuestion" rows="2" maxlength="2000" aria-controls="chatTopics chatFiles" aria-autocomplete="list" aria-describedby="chatFileNote" placeholder="질문을 입력하세요. # 토픽 · @ 파일 경로 · 파일 붙여넣기" required></textarea>
           </div>
+          <div id="chatAttachments" class="chat-attachments" aria-live="polite" hidden></div>
+          <p id="chatFileNote" class="chat-file-note">PDF·DOCX·HWPX·HTML·MD(Markdown)·텍스트 · 파일당 20MB·최대 8개. @상대경로는 paper-curation 기준입니다. 첨부 텍스트는 선택한 모델로 전송됩니다.</p>
           <div class="chat-settings chat-methods">
             <div class="chat-setting">
               <label for="chatProvider">답변 모델</label>
@@ -106,7 +111,7 @@
             </div>
             <div class="chat-setting">
               <label for="chatFigure">그림 방식</label>
-              <select id="chatFigure" autocomplete="off" title="이 브라우저에 저장합니다. 온라인 그림은 답변에서 전송을 눌러야 생성됩니다.">
+              <select id="chatFigure" autocomplete="off" title="이 브라우저에 저장합니다. 고른 방식의 그림만 그립니다. 온라인 방식은 새 답변마다 표와 관계 요약을 보내 그림을 만들며 비용이 발생할 수 있고, 오프라인 SVG 도식은 그리지 않습니다. 첨부 파일을 근거로 한 답변은 답변에서 전송을 눌러야 보냅니다.">
                 <option value="offline" selected>오프라인 · SVG</option>
                 <option value="banana">온라인 · Paper Banana</option>
                 <option value="claude">온라인 · Claude SVG</option>
@@ -156,7 +161,8 @@
   <script src="previews.js?v=2"></script>
   <script src="app.js?v=4"></script>
   <script src="reports.js?v=1"></script>
-  <script src="answers.js?v=6"></script>
-  <script src="chat.js?v=15"></script>
+  <script src="answers.js?v=14"></script>
+  <script src="chat_files.js?v=1"></script>
+  <script src="chat.js?v=25"></script>
 </body>
 </html>

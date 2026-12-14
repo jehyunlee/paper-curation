@@ -23,6 +23,7 @@ class ComparisonTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
+        self.enterContext(patch.object(chat_models, "GENERATION_ERROR_LOG", root / "generation.jsonl"))
         self.kg, self.papers = root / "kg", root / "papers"
         self.kg.mkdir()
 

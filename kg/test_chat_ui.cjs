@@ -1,4 +1,4 @@
-/* Mock by default. Each live mode sends one chat request to the local provider. */
+/* Mock by default. Each live mode asks the local provider for one plan and one answer. */
 const {chromium}=require('playwright');
 const assert=require('node:assert/strict');
 const path=require('node:path');
@@ -12,49 +12,88 @@ const live=survey || compare || landscape || process.argv.includes('--live-local
   const browser=await chromium.launch({headless:true,executablePath:process.env.KG_TEST_BROWSER || undefined});
   const context=await browser.newContext({viewport:{width:1512,height:982}});
   const page=await context.newPage();
-  const errors=[],requests=[];
-  let held=null,holdNext=false,mode='ok';
+  // `requests` holds answer bodies without their plan id; `plans` holds the plan requests that came first.
+  const errors=[],requests=[],plans=[];
+  let held=null,holdNext=false,heldPlan=null,holdPlan=false,mode='ok',configChecks=0;
   let citation={id:'G2',node_id:null,label:'검증 출처',kind:'paper',excerpt:'검증용 근거'};
   page.on('pageerror',error=>errors.push(error.message));
   const json=(route,value,status=200)=>route.fulfill({status,contentType:'application/json',body:JSON.stringify(value)});
   // Echoes back what the browser asked for, the way the server's response reports the settings it used.
   const answer=(body={})=>({answer:'선택한 논문의 확인된 근거입니다. [G2]\n\n<script>window.__unsafe=true</script>',citations:[citation],
     provider:body.provider||'local',model:'test-model',settings:{max_output_tokens:body.provider==='google'?16384:body.max_output_tokens ?? null,
-      calls:body.provider==='google'?2:1,sections:1,effort:body.effort ?? null}});
+      calls:body.provider==='google'?2:1,sections:1,effort:body.effort ?? null,
+      ...(body.provider==='google'?{estimated_cost_usd:0.00001234,cost_basis:'upper_estimate'}:
+        body.provider==='anthropic'?{estimated_cost_usd:0.0165,cost_basis:'usage',unverified_claims:2}:{})}});
   const levels=(...ids)=>ids.map(id=>({none:{id:'none',label:'없음'},low:{id:'low',label:'낮음'},medium:{id:'medium',label:'보통'},
     high:{id:'high',label:'높음'},xhigh:{id:'xhigh',label:'매우 높음'},max:{id:'max',label:'최대'}}[id]));
   const automatic={supported:false,automatic:true,default:null};
+  const planId=n=>'plan'+String(n).padStart(28,'0');
+  const planCard={source:'model',route:'whole-kg-keyword-and-neighbours',title:'일반 질문',
+    goal:'선택한 논문의 핵심을 설명 <img src=x onerror="window.__unsafe=true">',method:'정의·원리',
+    reviewed:['지식그래프 전체에서 찾은 근거 3건','그래프 집계'],
+    scope:'검토한 근거 3건 중 계획이 고른 1건은 그대로 쓰고 나머지는 뺌. 검색어마다 가장 잘 맞는 자료를 더 찾음.',
+    queries:['selected paper','sensor evidence'],groups:['Selected <b>paper</b>'],checks:['방법의 조건'],
+    outline:[{heading:'핵심 답',focus:'확인한 내용'},{heading:'한계',focus:'미확인 점'}]};
+  const planFailure='사고와 계획이 출력 한도 36,864토큰을 넘었습니다(한도를 두 배로 늘린 재요청 포함). '+
+    '오류 기록 0123abcd (generation: output_limit). <img src=x onerror="window.__unsafe=true">';
+  const waitHeld=async()=>{for(let i=0;i<400 && !held;i++) await new Promise(r=>setTimeout(r,25));assert.ok(held,'The answer request is held');};
   const tokens=(extra={})=>({min:512,max:16384,step:256,default:4096,supported:true,...extra});
   await context.route('**/api/**',async route=>{
     const request=route.request(),url=new URL(request.url());
     if (live) {
       if (request.method()==='POST') {
-        const body=request.postDataJSON();
+        const {plan_id:id,...body}=request.postDataJSON();
         if (landscape && url.pathname==='/api/answers/hwpx') return route.continue();
-        assert.equal(url.pathname,'/api/chat');assert.equal(body.provider,'local');
+        assert.equal(body.provider,'local');
+        if (url.pathname==='/api/chat/plan') {
+          plans.push(body);assert.equal(plans.length,1,'Only one local plan request allowed');
+          return route.continue();
+        }
+        assert.equal(url.pathname,'/api/chat');
+        assert.ok(id && plans.length===1,'The answer follows the plan shown first');
         requests.push(body);assert.equal(requests.length,1,'Only one local chat request allowed');
       }
       return route.continue();
     }
+    if (url.pathname==='/api/chat/files/search') return json(route,{base:'/paper-curation',items:[]});
     if (url.pathname==='/api/chat/config') {
+      configChecks+=1;
+      // A server just started may still be checking local (a keychain prompt): it answers 'pending' a few times.
+      if (mode==='pending' && configChecks>3) mode='ok';
+      const waiting=mode==='pending';
       // The same four providers the server publishes; which ones run is the server's answer alone.
       const offline=mode==='offline';
       // Only local accepts a manually selected output limit.
       return json(route,{available:!offline,default_provider:offline?null:'local',providers:[
-        {id:'local',label:'Qwen3.8 Flash Next',model:'test-model',available:!offline,execution:'local',reason:offline?'로컬 모델 연결을 확인해 주세요.':undefined,
+        {id:'local',label:'Qwen3.8 Flash Next',model:'test-model',available:!offline && !waiting,execution:'local',
+          reason:offline?'로컬 모델 연결을 확인해 주세요.':waiting?'모델 상태 확인이 지연되고 있습니다.':undefined,
+          ...(waiting?{pending:true}:{}),
           settings:{max_output_tokens:tokens({description:'표시 답변 한도; 선택한 추론 예산은 별도로 추가됩니다.'}),effort:{options:levels('none','low','medium','high'),default:'low'}}},
         {id:'codex',label:'GPT (Codex CLI)',model:'gpt-test',available:!offline,execution:'installed-cli',reason:offline?'Codex CLI에서 먼저 로그인해 주세요.':undefined,
           settings:{max_output_tokens:automatic,effort:{options:levels('low','medium','high'),default:'medium'}}},
-        {id:'anthropic',label:'Claude',model:'claude-test',available:mode==='with-claude',execution:'cloud-api',cost:{cap_usd:2},reason:mode==='with-claude'?undefined:'선택한 모델의 서버 인증 정보가 없습니다.',
+        {id:'anthropic',label:'Claude',model:'claude-test',available:mode==='with-claude',execution:'cloud-api',reason:mode==='with-claude'?undefined:'선택한 모델의 서버 인증 정보가 없습니다.',
           settings:{max_output_tokens:automatic,effort:{options:levels('low','medium','high','xhigh','max'),default:'medium'}}},
-        {id:'google',label:'Gemini',model:'gemini-test',available:!offline,execution:'cloud-api',cost:{cap_usd:2,rates_source:'https://example.invalid/pricing'},reason:offline?'선택한 모델의 서버 인증 정보가 없습니다.':undefined,
+        {id:'google',label:'Gemini',model:'gemini-test',available:!offline,execution:'cloud-api',reason:offline?'선택한 모델의 서버 인증 정보가 없습니다.':undefined,
           settings:{max_output_tokens:automatic,effort:{options:levels('low','medium','high','xhigh'),default:'medium'}}},
       ]});
     }
-    if (url.pathname==='/api/chat' && request.method()==='POST') {
+    if (url.pathname==='/api/chat/plan' && request.method()==='POST') {
       const body=request.postDataJSON();
+      assert.equal('plan_id' in body,false);
+      plans.push(body);
+      if (holdPlan) {holdPlan=false;heldPlan=route;return;}
+      if (mode==='plan-error') return json(route,{error:'답변 계획을 세우지 못했습니다.'},502);
+      if (mode==='plan-failed') return json(route,{plan_id:planId(plans.length),status:'planned',provider:body.provider||'local',
+        plan:{...planCard,source:'keywords',goal:'',queries:[],groups:[],checks:[],outline:[],failure:planFailure}});
+      return json(route,{plan_id:planId(plans.length),status:'planned',provider:body.provider||'local',plan:planCard});
+    }
+    if (url.pathname==='/api/chat' && request.method()==='POST') {
+      const {plan_id:id,...body}=request.postDataJSON();
+      // The answer is asked with the plan just shown and exactly the request that was planned.
+      assert.equal(id,planId(plans.length));
+      assert.deepEqual(body,plans.at(-1));
       requests.push(body);
-      if(body.web_search) return json(route,{...answer(body),context:{filter_label:'@ai4s-neurips2026',
+      if(body.web_search) return json(route,{...answer(body),context:{filter_label:'#ai4s-neurips2026',
         web_search:{status:'ok',message:'검색 결과',items:[
           {id:'W1',label:'추가 출처',url:'https://example.org/paper',excerpt:'공개 발췌문',summary:'추가 조사 결과임.'},
           {id:'W2',label:'unsafe',url:'javascript:alert(1)',excerpt:'forbidden'}]}}});
@@ -65,6 +104,10 @@ const live=survey || compare || landscape || process.argv.includes('--live-local
       if (mode==='survey') return json(route,{...answer(body),answer:'**연구 동향**\n'+('연구 결과와 한계를 비교합니다. [G2]\n\n').repeat(80),
         context:{additional_papers:[{node_id:'n32',label:'추가 후보',affiliations:['Google DeepMind'],url:'/papers/extra/index.html'}]}});
       if (mode==='insufficient') return json(route,{answer:'현재 그래프에서 답할 근거가 충분하지 않습니다.',citations:[],status:'insufficient-data'});
+      if (mode==='plan-failed') {
+        const reply=answer(body);
+        return json(route,{...reply,settings:{...reply.settings,plan_calls:2,plan_failed:true}});
+      }
       return json(route,answer(body));
     }
     if (request.method()!=='GET') throw new Error('Unexpected mutation in browser test');
@@ -107,7 +150,9 @@ const live=survey || compare || landscape || process.argv.includes('--live-local
       assert.equal(new Set(corpus.map(p=>p.node_id)).size,count);
       assert.equal(groups.reduce((n,g)=>n+g.count,0),count);
       assert.ok(groups.length>=2 && groups.every(g=>g.refs.length));
-      assert.equal(await page.locator('.undirected svg circle').count(),groups.length);
+      assert.equal(await page.locator('.mindmap svg .map-branch').count(),groups.length);
+      assert.equal(data.citations.filter(c=>c.kind==='paper').length,count);
+      assert.equal(data.citations.filter(c=>c.representative).length,groups.length);
       assert.equal(await page.locator('.answer-table tbody tr').count(),groups.length);
       const sections=page.locator('.landscape-section');
       assert.equal(await sections.count(),groups.length);
@@ -233,8 +278,34 @@ const live=survey || compare || landscape || process.argv.includes('--live-local
       assert.equal(await page.isVisible('#chatPanel'),true);
       holdNext=true;await ask('선택한 논문을 설명해 줘.');
       await page.waitForFunction(()=>!document.querySelector('#chatPending').hidden);
+      // The plan is made first and shown, open, below the question while its evidence is gathered.
+      await waitHeld();
+      const planBox=page.locator('.chat-message.plan');
+      const classes=()=>page.locator('#chatMessages > .chat-message').evaluateAll(items=>items.map(item=>item.className));
+      assert.deepEqual(await classes(),['chat-message user','chat-message plan']);
+      assert.equal(await planBox.locator('details').evaluate(item=>item.open),true);
+      assert.match(await planBox.locator('summary').innerText(),/답변 계획\s*일반 질문 · 모델이 세운 계획/);
+      // What the planner reviewed comes first, then the evidence it kept and the searches it adds.
+      assert.deepEqual(await planBox.locator('dt').allTextContents(),
+        ['계획 전에 검토한 자료','답변 형식','근거 수집','계획이 고른 근거','더 찾을 검색어','확인할 사항','답변 구성']);
+      assert.deepEqual(await planBox.locator('.chat-plan-chips li').allTextContents(),
+        ['지식그래프 전체에서 찾은 근거 3건','그래프 집계','selected paper','sensor evidence']);
+      assert.deepEqual(await planBox.locator('dd ol').first().locator('li').allTextContents(),['Selected <b>paper</b>']);
+      assert.equal(await planBox.locator('dd b').count(),0,'A kept title is text, not markup');
+      assert.deepEqual(await planBox.locator('dd ol').last().locator('li').allTextContents(),['핵심 답 — 확인한 내용','한계 — 미확인 점']);
+      await waitText('#chatPending','계획에 따라 그래프 근거를 모으고');
+      assert.equal(plans.length,1);
+      const elapsed=page.locator('.chat-message.user .chat-elapsed');
+      const ticking=page.locator('.chat-message.user .chat-elapsed[role=timer]');
+      assert.equal(await ticking.count(),1);
+      assert.equal(await ticking.getAttribute('aria-live'),'off');
+      const initial=await ticking.innerText();
+      assert.match(initial,/^답변 대기 중 · \d\d:\d\d$/);
+      await page.waitForFunction(t=>document.querySelector('.chat-elapsed').textContent!==t,initial,{timeout:5000});
+      assert.ok(await ticking.evaluate(el=>el.getBoundingClientRect().top>=el.previousElementSibling.getBoundingClientRect().bottom));
       await page.evaluate(()=>document.querySelector('#chatForm').requestSubmit());
       assert.equal(requests.length,1);
+      assert.equal(plans.length,1,'A waiting question is not planned again');
       assert.equal(requests[0].scope.selected_id,selected.selected_id);
       assert.equal(requests[0].scope.mode,'overview');
       // The dials the server published for this provider are already in the first request.
@@ -242,6 +313,15 @@ const live=survey || compare || landscape || process.argv.includes('--live-local
       assert.equal(requests[0].max_output_tokens,4096);
       assert.equal(await page.locator('#chatQuestion').isDisabled(),true);
       await json(held,{...answer(requests.at(-1)),answer_id:'test'});held=null;await done();
+      // The answer takes the room; the plan stays as a closed box the reader can reopen.
+      assert.deepEqual(await classes(),['chat-message user','chat-message plan','chat-message assistant']);
+      assert.equal(await planBox.locator('details').evaluate(item=>item.open),false);
+      await planBox.locator('summary').click();
+      assert.equal(await planBox.locator('details').evaluate(item=>item.open),true);
+      assert.equal(await ticking.count(),0);
+      const firstDuration=await elapsed.first().innerText();
+      assert.match(firstDuration,/^답변 소요 시간 · \d\d:\d\d\.\d$/);
+      assert.doesNotMatch(firstDuration,/00:00\./);
       assert.equal(requests[0].provider,'local');
       assert.equal(await page.locator('.answer-online').isVisible(),false);
       await page.selectOption('#chatFigure','banana');
@@ -260,6 +340,7 @@ const live=survey || compare || landscape || process.argv.includes('--live-local
       await page.fill('#chatQuestion','보존할 초안');
       await page.click('[data-expand=geography]');await ready();
       assert.equal(await page.locator('.chat-message.assistant').count(),1);
+      assert.equal(await planBox.locator('details').evaluate(item=>item.open),true,'A reopened plan stays open');
       assert.equal(await page.inputValue('#chatQuestion'),'보존할 초안');
       assert.equal(await page.isVisible('#detail'),false);
       assert.ok(await page.isVisible('#chatUseView'));
@@ -275,25 +356,55 @@ const live=survey || compare || landscape || process.argv.includes('--live-local
       assert.equal(await page.locator('.chat-evidence').getAttribute('open'),'');
       assert.equal(await page.locator('.chat-source-links a').getAttribute('href'),base+url);
       await ask('그 연구의 한계는?');await done();
+      assert.equal(await elapsed.count(),2);
+      assert.equal(await elapsed.first().innerText(),firstDuration);
       assert.equal(requests[1].history.length,2);
+      assert.doesNotMatch(requests[1].history[0].content,/소요 시간|대기 중/);
       assert.match(requests[1].history[0].content,/당시 선택 노드/);
       assert.equal(requests[1].history[1].role,'assistant');
       // A pending overview answer stays with overview even after changing graph modes.
       holdNext=true;await ask('연결도 설명해 줘.');
+      assert.equal(await ticking.count(),1);
       await page.click('#filtersOpen');await page.click('[data-mode="geography"]');await ready();
       assert.equal(await page.locator('.chat-message').count(),0);
       assert.equal(await highlights(),'');
+      await waitHeld();
+      assert.equal(await page.locator('.chat-message').count(),0,'A plan cannot leak across graph scopes');
       await json(held,answer(requests.at(-1)));held=null;await done();
       assert.equal(await page.locator('.chat-message').count(),0,'Late answer cannot leak across graph scopes');
       assert.equal(await highlights(),'');
       await page.click('[data-mode="overview"]');await ready();await page.keyboard.press('Escape');
       assert.equal(await page.locator('.chat-message.assistant').count(),3);
+      assert.equal(await planBox.count(),3);
+      assert.equal(await elapsed.count(),3);
+      assert.equal(await ticking.count(),0);
+      assert.equal(await elapsed.first().innerText(),firstDuration);
       assert.equal(await highlights(),selected.selected_id);
       // Failed answers remain visible as errors, restore the question, and never auto retry.
       mode='error';await ask('실패 응답 테스트');await done();
+      assert.equal(await ticking.count(),0);
+      assert.equal(await elapsed.count(),3);
       assert.equal(await page.locator('#chatError').isVisible(),true);
       assert.equal(await page.locator('#chatQuestion').inputValue(),'실패 응답 테스트');
       assert.equal(requests.length,4);
+      assert.equal(await planBox.count(),3,'A failed answer takes its plan with it');
+      // A plan that cannot be made is reported, and no answer is asked for without one.
+      mode='plan-error';await ask('계획 실패 테스트');await done();
+      await waitText('#chatError','답변 계획을 세우지 못했습니다.');
+      assert.equal(await page.locator('#chatQuestion').inputValue(),'계획 실패 테스트');
+      assert.equal(requests.length,4);
+      assert.equal(await planBox.count(),3);
+      // Stopping while the plan is made never asks for the answer, even when the plan arrives later.
+      mode='ok';holdPlan=true;await ask('계획 중 중지 테스트');
+      for(let i=0;i<400 && !heldPlan;i++) await new Promise(r=>setTimeout(r,25));
+      await waitText('#chatPending','답변 계획을 세우고');
+      await page.click('#chatStop');await done();
+      assert.ok(heldPlan,'The plan request is held');
+      await json(heldPlan,{plan_id:planId(plans.length),status:'planned',provider:'local',plan:planCard}).catch(()=>{});heldPlan=null;
+      await page.waitForTimeout(300);
+      assert.equal(requests.length,4);
+      assert.equal(await planBox.count(),3);
+      assert.equal(await page.locator('#chatQuestion').inputValue(),'계획 중 중지 테스트');
       await page.locator('.right-sidebar').screenshot({path:path.join(__dirname,'chat-error-verified.png')});
       mode='insufficient';await ask('자료에 없는 질문');await done();
       await waitText('#chatMessages','근거가 충분하지');
@@ -302,14 +413,29 @@ const live=survey || compare || landscape || process.argv.includes('--live-local
       assert.equal(await highlights(),selected.selected_id);
       await page.locator('.right-sidebar').screenshot({path:path.join(__dirname,'chat-insufficient-verified.png')});
       mode='ok';holdNext=true;await ask('대기 중지 테스트');
+      await waitHeld();
       await page.click('#chatStop');await done();
+      assert.equal(await ticking.count(),0);
+      assert.equal(await elapsed.count(),4);
       assert.equal(await page.locator('#chatQuestion').inputValue(),'대기 중지 테스트');
       await waitText('#chatError','대기를 중지');
       await json(held,answer(requests.at(-1))).catch(()=>{});held=null;
       assert.equal(await page.locator('.chat-message.assistant').count(),4);
       await page.click('#chatNew');assert.equal(await page.locator('.chat-message').count(),0);
+      assert.equal(await elapsed.count(),0);
       assert.equal(await highlights(),'');
       assert.equal(await page.locator('#chatQuestion').inputValue(),'');
+      // A plan that failed says why in its box; the answer counts the plan calls it cost.
+      mode='plan-failed';await ask('계획 실패 사유 테스트');await done();
+      const failedPlan=page.locator('.chat-message.plan').last();
+      assert.match(await failedPlan.locator('summary').innerText(),/일반 질문 · 계획 실패 · 핵심어 검색/);
+      await failedPlan.locator('summary').click();
+      assert.equal(await failedPlan.locator('dt').first().innerText(),'계획 실패 사유');
+      assert.equal(await failedPlan.locator('dd').first().textContent(),planFailure,'Shown as text, never as markup');
+      assert.equal(await failedPlan.locator('img').count(),0);
+      assert.match(await page.locator('.chat-message.assistant .chat-message-settings').last().innerText(),
+        /답변 계획 실패 · 핵심어 검색 · 계획 요청 2회/);
+      await page.click('#chatNew');
       mode='survey';
       await page.getByRole('button',{name:'Google의 AI Scientist 연구 현황은?'}).click();
       assert.equal(await page.inputValue('#chatQuestion'),'Google의 AI Scientist 연구 현황은?');
@@ -317,7 +443,10 @@ const live=survey || compare || landscape || process.argv.includes('--live-local
       await page.waitForFunction(()=>document.querySelector('.chat-message.assistant strong')?.textContent==='연구 동향');
       assert.ok(await page.locator('#chatMessages').evaluate(box=>{
         const first=box.querySelector('.assistant strong').getBoundingClientRect(), frame=box.getBoundingClientRect();
-        return box.scrollHeight>2*box.clientHeight && first.top>=frame.top && first.bottom<=frame.bottom;
+        const question=box.querySelector('.user .chat-text').getBoundingClientRect();
+        const time=box.querySelector('.user .chat-elapsed').getBoundingClientRect();
+        return box.scrollHeight>2*box.clientHeight && question.top>=frame.top && time.bottom<=first.top &&
+          first.top>=frame.top && first.bottom<=frame.bottom;
       }),'A long report opens at the start of the answer');
       const additional=page.locator('.chat-evidence').filter({hasText:'함께 찾은 자료 1건'});
       await additional.locator('summary').click();
@@ -345,7 +474,7 @@ const live=survey || compare || landscape || process.argv.includes('--live-local
       assert.equal(await page.inputValue('#chatProvider'),'local');
       await assert.rejects(page.selectOption('#chatProvider','anthropic',{timeout:1000}),/Timeout/,'An unavailable provider cannot be chosen');
       await page.selectOption('#chatProvider','google');
-      await waitText('#chatAvailability','2 USD 이하');
+      await waitText('#chatAvailability','실제 청구액과 다를 수 있습니다');
       assert.match(await page.locator('#chatModel').textContent(),/클라우드 · Gemini · gemini-test/);
       await page.locator('.right-sidebar').screenshot({path:path.join(__dirname,'chat-provider-verified.png')});
       await ask('클라우드 provider 선택 테스트');await done();
@@ -361,6 +490,9 @@ const live=survey || compare || landscape || process.argv.includes('--live-local
       await noManualLimit();
       assert.equal(requests.at(-1).effort,'medium','Gemini ladder default');
       assert.match(await page.locator('.chat-message-settings').last().innerText(),/출력 한도 자동 확장 · 요청 2회/);
+      assert.doesNotMatch(await page.locator('.chat-message-settings').last().innerText(),/인용 미확인/);
+      assert.match(await page.locator('.chat-message-settings').last().innerText(),
+        /예상 API 비용 \$0\.00001234 \(상한 추정; 실제 청구액 아님\)/,'A small upper estimate stays visibly nonzero and is not presented as an invoice');
       await page.selectOption('#chatEffort','xhigh');
       await ask('Gemini 추론 단계 테스트');await done();
       assert.equal(requests.at(-1).provider,'google');
@@ -388,6 +520,10 @@ const live=survey || compare || landscape || process.argv.includes('--live-local
       assert.equal(requests.at(-1).provider,'anthropic');
       assert.equal(requests.at(-1).effort,'max');
       await noManualLimit();
+      assert.match(await page.locator('.chat-message-settings').last().innerText(),
+        /예상 API 비용 \$0\.0165 \(사용량 기준; 실제 청구액 아님\)/,'Usage-based estimate is distinguished from an invoice');
+      assert.match(await page.locator('.chat-message-settings').last().innerText(),
+        /인용 미확인 문단 2개 제외/,'Paragraphs left out for an unverifiable quote are reported with the answer');
       mode='ok';
       await page.selectOption('#chatProvider','local');
       await waitText('#chatAvailability','현재 페이지에서만 유지');
@@ -446,22 +582,27 @@ const live=survey || compare || landscape || process.argv.includes('--live-local
       assert.equal(await page.inputValue('#chatFigure'),'offline');
       await page.screenshot({path:path.join(__dirname,'chat-mock-verified.png'),fullPage:true});
       assert.equal(await page.isChecked('#chatWebSearch'),false);
+      await page.fill('#chatQuestion','@ai4s');
+      assert.equal(await page.isVisible('#chatTopics'),false);
+      await page.fill('#chatQuestion','');
+      assert.equal(await page.innerText('#chatTopicButton'),'# 토픽');
       await page.click('#chatTopicButton');
+      assert.equal(await page.inputValue('#chatQuestion'),'#');
       await page.waitForSelector('#chatTopics [role=option]');
       assert.equal(await page.locator('#chatTopics [role=option]').count(),await page.locator('#topic option').count());
-      await page.fill('#chatQuestion','@ai4s-neurups');
+      await page.fill('#chatQuestion','#ai4s-neurups');
       await page.waitForSelector('#chatTopics [role=option]');
       assert.equal(await page.locator('#chatTopics [role=option]').count(),1);
       await page.keyboard.press('Enter');
-      assert.equal(await page.inputValue('#chatQuestion'),'@ai4s-neurips2026 ');
+      assert.equal(await page.inputValue('#chatQuestion'),'#ai4s-neurips2026 ');
       await page.keyboard.insertText('연구 동향');
       await page.check('#chatWebSearch');
       assert.match(await page.innerText('#chatWebNote'),/Exa/);
       await page.click('#chatSend');await done();
       assert.equal(requests.at(-1).web_search,true);
-      assert.equal(requests.at(-1).question,'@ai4s-neurips2026 연구 동향');
+      assert.equal(requests.at(-1).question,'#ai4s-neurips2026 연구 동향');
       assert.equal(await page.isChecked('#chatWebSearch'),false);
-      assert.equal(await page.innerText('.chat-filter-label'),'@ai4s-neurips2026');
+      assert.equal(await page.innerText('.chat-filter-label'),'#ai4s-neurips2026');
       assert.equal(await page.locator('.answer-web a').count(),1);
       assert.equal(await page.locator('.answer-web a').getAttribute('href'),'https://example.org/paper');
       await ask('기본 모드 확인');await done();
@@ -479,7 +620,20 @@ const live=survey || compare || landscape || process.argv.includes('--live-local
       await page.fill('#chatQuestion','모델 연결 전 질문');assert.equal(await page.locator('#chatSend').isDisabled(),true);
       await waitText('#chatAvailability','로컬 모델 연결');
       mode='ok';await page.click('#chatReconnect');await page.waitForFunction(()=>!document.querySelector('#chatSend').disabled);
-      console.log(JSON.stringify({mode:'mock',passed:true,requests:requests.length,browserErrors:errors}));
+      // Right after a server start the local check can still be running: shown as being checked, other
+      // models stay selectable, and local becomes usable on its own without the reconnect button.
+      mode='pending';configChecks=0;await page.reload();await ready();
+      await page.waitForFunction(()=>document.querySelector('#chatProvider option[value="local"]')?.textContent.includes('확인 중'));
+      assert.equal(await page.locator('#chatProvider option[value="local"]').isDisabled(),true);
+      assert.equal(await page.locator('#chatProvider option[value="codex"]').isDisabled(),false);
+      await waitText('#chatAvailability','자동으로 반영');
+      await page.fill('#chatQuestion','확인 중 질문');
+      await page.waitForFunction(()=>!document.querySelector('#chatProvider option[value="local"]').disabled,null,{timeout:15000});
+      assert.equal(await page.inputValue('#chatProvider'),'local');
+      assert.equal(await page.locator('#chatSend').isDisabled(),false);
+      assert.equal(await page.textContent('#chatProvider option[value="local"]'),'Qwen3.8 Flash Next · 로컬');
+      assert.equal(configChecks,4,'rechecks stop once nothing is pending');
+      console.log(JSON.stringify({mode:'mock',passed:true,requests:requests.length,plans:plans.length,browserErrors:errors}));
     }
     assert.deepEqual(errors,[]);
   } finally {await browser.close();}

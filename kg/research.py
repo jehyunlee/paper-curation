@@ -16,6 +16,19 @@ ALIASES = {"구글 딥마인드": "google deepmind", "구글딥마인드": "goog
 NOISE = set(("현재 최근 지금까지 이제까지 연구 연구들 발표 발표한 수행한 출간한 논문 논문들 기관 소속 성과 현황 동향 흐름 추이 변천 과정 분야 "
              "상황 알려 정리 설명 설명해 요약 알려줘 줘 해줘 보고서 주제별 주제순 시간순 연대기 연도별 가량 분량 단어 진행한 "
              "and the for from of at on in by what is research status overview progress trends trend timeline survey publications papers state art").split())
+# A request verb never names a subject: '정리해줘', '요약해 주세요', '보여줄래'. As a subject term it
+# matched no paper, so the whole survey came back empty.
+REQUEST = re.compile(r"(?:줘|줘요|주세요|주십시오|줄래|줄래요|주실래요|주겠어요|주시겠어요)$")
+
+
+def _subject_term(term):
+    if len(term) < 2 or term in NOISE or REQUEST.search(term):
+        return False
+    # '정리해 주세요' leaves '정리해'; '분해' or '이해' stay subjects.
+    stem = re.sub(r"(?:해|하여|해서)$", "", term)
+    return stem == term or stem not in NOISE
+
+
 SCIENTIST = re.compile(r"\b(?:(?:ai|artificial intelligence) (?:co )?|co )scientists?\b|(?:ai|인공지능) (?:공동 )?과학자|자율 (?:과학자|연구)|과학 연구 자동화")
 # Rank named systems above surveys and narrower research tasks. "AI" alone never qualifies.
 CONCEPTS = (
@@ -60,7 +73,7 @@ def _intent(view, question, selected):
     subject = (" " + text + " ").replace(" " + name + " ", " ")
     subject = re.sub(r"(?:최근|최신)\s*(?:\d+\s*년(?:간)?)?", " ", subject)
     subject = re.sub(r"\b\d+(?: \d+)?\s*(?:단어|어절|words?)\b|(?:현황|동향|성과|흐름|추이|연구사)(?:인가요|입니다|이야|이니)?", " ", subject)
-    terms = {t for t in subject.split() if len(t) > 1 and t not in NOISE}
+    terms = {t for t in subject.split() if _subject_term(t)}
     label = min((view["nodes"][k]["label"] for k in groups[name]), key=len)
     return label, groups[name], terms, bool(SCIENTIST.search(subject))
 

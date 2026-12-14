@@ -5,8 +5,10 @@ from collections import Counter, defaultdict
 import difflib
 import re
 
-_MENTION = re.compile(r"(?<![\w@./])@([\w+-]+)")
+_URL = r"(?:https?://|www\.)[^\s<>]+"
+_MENTION = re.compile(_URL + r"|(?<![\w@#./])#([\w+-]+)", re.I)
 _SUFFIX = re.compile(r"(?:에서는|에서|으로|의|을|를|은|는|과|와|만)$")
+BARE_TOPIC = re.compile(_URL + r"|(?<![\w@#./-])(ai4s-neur(?:ips|ups|tips)\d{4})(?=(?:에서는|에서|의|은|는)?(?:\s|$))", re.I)
 
 
 def resolve(question, catalog):
@@ -14,24 +16,26 @@ def resolve(question, catalog):
     topics = []
 
     def parse(match):
+        if match[1] is None:  # URL fragments are document addresses, not topic selectors.
+            return match[0]
         token = match[1].casefold()
         if token not in names:
             token = _SUFFIX.sub("", token)
         if token not in names:
-            token = re.sub(r"^ai4s-neurups(?=\d{4}$|$)", "ai4s-neurips", token)
+            token = re.sub(r"^ai4s-neur(?:ups|tips)(?=\d{4}$|$)", "ai4s-neurips", token)
         options = [names[token]] if token in names else [
             names[key] for key in names if re.fullmatch(re.escape(token)+r"(?:19|20)\d\d", key)]
         if len(options) != 1:
             choices = options or [names[k] for k in difflib.get_close_matches(token, names, n=3)]
-            hint = " / ".join("@"+v for v in choices) or "@ 버튼에서 토픽을 선택해 주세요."
-            raise ValueError(f"@{match[1]}에 해당하는 토픽을 하나로 정할 수 없습니다. {hint}")
+            hint = " / ".join("#"+v for v in choices) or "# 버튼에서 토픽을 선택해 주세요."
+            raise ValueError(f"#{match[1]}에 해당하는 토픽을 하나로 정할 수 없습니다. {hint}")
         if options[0] not in topics:
             topics.append(options[0])
         return " "
 
-    clean = _MENTION.sub(parse, question).strip()
-    if re.search(r"(?<!\S)@", clean):
-        raise ValueError("@ 뒤에 토픽 이름을 입력해 주세요.")
+    clean = _MENTION.sub(parse, BARE_TOPIC.sub(lambda m: "#"+m[1] if m[1] else m[0], question)).strip()
+    if re.search(r"(?<!\S)#", clean):
+        raise ValueError("# 뒤에 토픽 이름을 입력해 주세요.")
     if topics and not re.search(r"\w", clean):
         raise ValueError("토픽과 함께 질문을 입력해 주세요.")
     return re.sub(r"[ \t]+"," ",clean) if topics else clean, topics

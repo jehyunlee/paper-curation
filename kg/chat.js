@@ -15,9 +15,16 @@
   let activeKey = keyFor(context);
   let configuration = null;
   let checking = false;
+  // A model whose check is still running (an OS keychain prompt can hold the first one after a server
+  // start) is asked about again in the background, a bounded number of times, without locking the form.
+  const RECHECK_MS = 1500, RECHECKS = 12;
+  let rechecks = 0, rechecking = false, recheckTimer = null, configurationTurn = 0;
   let pending = null;
+  let preparing = null;
   let sequence = 0;
   const input=$('#chatQuestion'), choices=$('#chatTopics'), web=$('#chatWebSearch');
+  const files=window.KGChatFiles.init({input,changed:()=>controls(),hideTopics});
+  files.setContext(activeKey);
   let mention=null, highlighted=0;
   function hideTopics() {
     choices.hidden=true; mention=null; input.removeAttribute('aria-activedescendant');
@@ -26,7 +33,7 @@
   function chooseTopic(id) {
     if(!mention || pending) return;
     const {start,end}=mention;
-    input.setRangeText('@'+id+' ',start,end,'end');
+    input.setRangeText('#'+id+' ',start,end,'end');
     hideTopics(); input.focus();
     input.dispatchEvent(new Event('input'));
   }
@@ -37,15 +44,16 @@
     if(active) {input.setAttribute('aria-activedescendant',active.id); active.scrollIntoView({block:'nearest'});}
   }
   function suggestTopics() {
-    const pos=input.selectionStart, token=input.value.slice(0,pos).match(/(?:^|\s)@([\w+-]*)$/);
+    const pos=input.selectionStart, token=input.value.slice(0,pos).match(/(?:^|\s)#([\w+-]*)$/);
     if(!token || pending || pos!==input.selectionEnd) return hideTopics();
-    const term=token[1].toLowerCase().replace(/^ai4s-neurups/,'ai4s-neurips');
+    files.hide();
+    const term=token[1].toLowerCase().replace(/^ai4s-neur(?:ups|tips)/,'ai4s-neurips');
     const options=[...$('#topic').options].filter(o=>o.value && o.value.toLowerCase().includes(term));
     if(!options.length) return hideTopics();
     mention={start:pos-token[1].length-1,end:pos+input.value.slice(pos).match(/^[\w+-]*/)[0].length};
     choices.replaceChildren();
     for(const o of options) {
-      const choice=element('button','','@'+o.textContent);
+      const choice=element('button','','#'+o.textContent);
       choice.type='button';choice.id='chatTopic'+o.index;
       choice.setAttribute('role','option');
       choice.onmousedown=e=>e.preventDefault();
@@ -60,8 +68,8 @@
     if(!choices.hidden) {hideTopics();input.focus();return;}
     input.focus();
     const pos=input.selectionStart;
-    if(!/(?:^|\s)@[\w+-]*$/.test(input.value.slice(0,pos))) {
-      const prefix=pos && !/\s/.test(input.value[pos-1]) ? ' @' : '@';
+    if(!/(?:^|\s)#[\w+-]*$/.test(input.value.slice(0,pos))) {
+      const prefix=pos && !/\s/.test(input.value[pos-1]) ? ' #' : '#';
       const suffix=input.value.slice(input.selectionEnd).match(/^\S/) ? ' ' : '';
       input.setRangeText(prefix+suffix,pos,input.selectionEnd,'end');
       input.setSelectionRange(pos+prefix.length,pos+prefix.length);
@@ -76,7 +84,7 @@
   web.checked=false;
   web.onchange=()=>{$('#chatWebNote').hidden=!web.checked;};
   function clearOptions() {
-    hideTopics(); web.checked=false; web.onchange();
+    hideTopics(); files.hide(); web.checked=false; web.onchange();
   }
   function keyFor(scope) { return scope.mode === 'topic' ? `topic:${scope.topic}` : scope.mode; }
   function thread(key=activeKey) {
@@ -112,7 +120,7 @@
       const option = document.createElement('option');
       option.value = item.id;
       option.disabled = !item.available;
-      option.textContent = [item.label, EXECUTION_LABELS[item.execution], item.available ? '' : '사용 불가'].filter(Boolean).join(' · ');
+      option.textContent = [item.label, EXECUTION_LABELS[item.execution], item.available ? '' : item.pending ? '확인 중' : '사용 불가'].filter(Boolean).join(' · ');
       option.title = item.available ? item.model || item.label : item.reason || '사용할 수 없습니다.';
       select.append(option);
     }
@@ -170,56 +178,91 @@
     const parts = [];
     if (typeof label === 'string' && label) parts.push(`추론 ${label}`);
     if (providerId==='local' && Number.isFinite(used.max_output_tokens)) parts.push(`출력 ${formatTokens(used.max_output_tokens)} 토큰`);
+    if (used.plan_calls>0) parts.push(used.plan_failed ? '답변 계획 실패 · 핵심어 검색' : '답변 계획 후 검색');
+    if (used.plan_calls>1) parts.push(`계획 요청 ${used.plan_calls}회`);
+    if (Number.isInteger(used.unverified_claims) && used.unverified_claims>0) parts.push(`인용 미확인 문단 ${used.unverified_claims}개 제외`);
     if (providerId!=='local' && used.calls>1) {
-      parts.push(used.sections>1?'긴 답변 분할 작성':'출력 한도 자동 확장',`요청 ${used.calls}회`);
+      if(used.sections>1)parts.push('긴 답변 분할 작성');
+      else if(used.calls-(used.synthesis_calls||0)>1)parts.push('출력 한도 자동 확장');
+      if(used.synthesis_calls)parts.push('시사점 종합');
+      parts.push(`요청 ${used.calls}회`);
+    }
+    if (Number.isFinite(used.estimated_cost_usd) && used.estimated_cost_usd >= 0
+        && ['usage', 'upper_estimate'].includes(used.cost_basis)) {
+      const amount = new Intl.NumberFormat('en-US', {style:'currency',currency:'USD',
+        minimumSignificantDigits:2,maximumSignificantDigits:4}).format(used.estimated_cost_usd);
+      const basis = used.cost_basis === 'usage' ? '사용량 기준' : '상한 추정';
+      parts.push(`예상 API 비용 ${amount} (${basis}; 실제 청구액 아님)`);
     }
     return parts.join(' · ');
   }
   function controls() {
     const provider = selectedProvider();
     const available = Boolean(configuration?.available && provider?.available);
-    $('#chatSend').disabled = !context.ready || !available || Boolean(pending) || checking || !$('#chatQuestion').value.trim();
-    $('#chatQuestion').disabled = Boolean(pending);
-    web.disabled=Boolean(pending);
-    $('#chatTopicButton').disabled=Boolean(pending) || !context.ready;
+    const working=Boolean(pending || preparing);
+    files.setDisabled(working);
+    $('#chatSend').disabled = !context.ready || !available || working || files.busy() || files.blocked() || checking || !$('#chatQuestion').value.trim();
+    $('#chatQuestion').disabled = working;
+    web.disabled=working;
+    $('#chatTopicButton').disabled=working || !context.ready;
     $('#chatPending').hidden = !pending;
+    const route=pending?.message.plan?.route;
     $('#chatPending > span:nth-child(2)').textContent = pending?.key === activeKey
-      ? (/흐름|동향|분야별|주제별|AI[\s-]*(4|for)[\s-]*s/i.test(pending.question)
-        ? '논문과 리뷰를 확인하고 있습니다. 흐름별 분석은 몇 분 걸릴 수 있습니다.'
-        : '그래프 근거를 확인하고 답변을 작성하고 있습니다.')
+      ? (!route ? '질문과 찾은 근거를 검토해 답변 계획을 세우고 있습니다.'
+        : route==='research-landscape' ? '계획에 따라 논문과 리뷰를 검토하고 있습니다. 흐름별 분석은 몇 분 걸릴 수 있습니다.'
+        : '계획에 따라 그래프 근거를 모으고 답변을 작성하고 있습니다.')
       : '이전 그래프의 답변을 작성하고 있습니다. 해당 그래프로 돌아가면 확인할 수 있습니다.';
-    $('#chatProvider').disabled = !configuration?.providers?.length || Boolean(pending) || checking;
-    $('#chatEffort').disabled = !provider?.available || !effortSpec(provider).options?.length || Boolean(pending) || checking;
-    $('#chatTokens').disabled = !provider?.available || !manualTokens(provider) || Boolean(pending) || checking;
+    $('#chatProvider').disabled = !configuration?.providers?.length || working || checking;
+    $('#chatEffort').disabled = !provider?.available || !effortSpec(provider).options?.length || working || checking;
+    $('#chatTokens').disabled = !provider?.available || !manualTokens(provider) || working || checking;
     const runs = EXECUTION_LABELS[provider?.execution];
     $('#chatModel').textContent = provider?.model ? [runs, provider.label, provider.model].filter(Boolean).join(' · ')
       : checking ? '대화 모델 확인 중…' : '대화 모델 연결 필요';
     $('#chatAvailability').textContent = !context.ready ? '그래프를 불러온 뒤 질문할 수 있습니다.'
-      : !available ? provider?.reason || configuration?.error || '사용 가능한 대화 모델이 없습니다. 서버의 모델 설정을 확인해 주세요.'
-      : provider.cost?.cap_usd ? `질문·최근 대화와 근거를 ${provider.label} 유료 API로 보냅니다. 출력 한도 도달 시 자동 재요청하며 질문당 누적 예상 비용은 ${provider.cost.cap_usd} USD 이하입니다.`
+      : !available ? [provider?.reason || configuration?.error || '사용 가능한 대화 모델이 없습니다. 서버의 모델 설정을 확인해 주세요.',
+                      provider?.pending && rechecking ? '확인되는 대로 자동으로 반영합니다.' : ''].filter(Boolean).join(' ')
+      : provider.execution === 'cloud-api' ? `질문·최근 대화와 근거를 ${provider.label} 유료 API로 보냅니다. 답변 아래 예상 API 비용은 참고용이며 실제 청구액과 다를 수 있습니다.`
       : provider.execution === 'installed-cli' ? '이 Mac의 Codex 로그인으로 질문·최근 대화와 근거를 OpenAI로 보냅니다. 긴 답변은 나눠서 요청할 수 있습니다.'
       : 'KG와 논문 리뷰에 근거해 답합니다. 대화는 현재 페이지에서만 유지됩니다.';
     $('#chatReconnect').hidden = available || checking;
     $('#chatError').hidden = !thread().error;
     $('#chatError').textContent = thread().error;
   }
-  async function checkConfiguration() {
-    if (checking) return;
-    checking = true; controls();
+  // The latest request wins, so a background recheck never overwrites a newer manual one.
+  async function loadConfiguration() {
+    const turn = ++configurationTurn;
+    let body;
     try {
       const response = await fetch('/api/chat/config',{signal:AbortSignal.timeout(15000),cache:'no-store'});
-      const body = await response.json().catch(()=>({}));
+      body = await response.json().catch(()=>({}));
       if (!response.ok) throw new Error(body.error || `모델 상태를 확인하지 못했습니다 (${response.status}). KG 실행 파일을 다시 열어주세요.`);
       if (!Array.isArray(body.providers)) throw new Error('모델 상태 응답을 읽지 못했습니다.');
-      configuration = body;
     } catch (error) {
-      configuration = {available:false,providers:[],error:error.name === 'TimeoutError' ? '로컬 모델 상태 확인이 늦어지고 있습니다. 다시 확인해 주세요.' : error.message};
-    } finally { checking = false; renderProviders(); renderSettings(); controls(); }
+      body = {available:false,providers:[],error:error.name === 'TimeoutError' ? '로컬 모델 상태 확인이 늦어지고 있습니다. 다시 확인해 주세요.' : error.message};
+    }
+    if (turn !== configurationTurn) return;
+    // Rebuilding the list only on a change keeps an open selector from closing under the user.
+    const changed = JSON.stringify(body) !== JSON.stringify(configuration);
+    configuration = body;
+    rechecking = body.providers.some(item => item.pending) && rechecks < RECHECKS;
+    if (rechecking) {
+      rechecks += 1;
+      recheckTimer = setTimeout(() => { recheckTimer = null; loadConfiguration(); }, RECHECK_MS);
+    }
+    if (changed) { renderProviders(); renderSettings(); }
+    controls();
+  }
+  async function checkConfiguration() {
+    if (checking) return;
+    clearTimeout(recheckTimer); recheckTimer = null; rechecks = 0;
+    checking = true; controls();
+    try { await loadConfiguration(); }
+    finally { checking = false; renderProviders(); renderSettings(); controls(); }
   }
   function updateContext(next) {
     thread().draft = $('#chatQuestion').value;
     const nextKey = keyFor(next);
-    const inspecting=next.inspect && nextKey!==activeKey && Boolean(thread().messages.length || thread().draft || thread().error);
+    const inspecting=next.inspect && nextKey!==activeKey && Boolean(thread().messages.length || thread().draft || thread().error || files.hasFiles());
     $('#chatUseView').hidden=!inspecting;
     if (inspecting) {
       $('#chatUseView').textContent=next.label+' 기준으로 전환';
@@ -229,6 +272,7 @@
     context = next;
     const changed = nextKey !== activeKey;
     activeKey = nextKey;
+    files.setContext(activeKey);
     $('#chatScope').textContent = context.label || '그래프 확인 중…';
     $('#chatSelection').hidden = !context.selected_id;
     $('#chatSelectedLabel').textContent = context.selected_label || '';
@@ -286,11 +330,69 @@
     } catch (_) { /* A malformed source link is displayed as text only. */ }
     return null;
   }
+  function elapsedText(message) {
+    // Read the clock rather than counting ticks. Inactive tabs may skip updates.
+    const waiting=message.elapsedMs===undefined;
+    const ms=waiting ? performance.now()-message.startedAt : message.elapsedMs;
+    const tenths=Math.floor(ms/100);
+    const pad=n=>String(n).padStart(2,'0');
+    const time=pad(Math.floor(tenths/600))+':'+pad(Math.floor(tenths/10)%60);
+    return waiting ? '답변 대기 중 · '+time : '답변 소요 시간 · '+time+'.'+(tenths%10);
+  }
+  // The server's plan box: what it reviewed, what the answer must establish and how its evidence is gathered.
+  const PLAN_SOURCES={model:'모델이 세운 계획',procedure:'정해진 분석 절차',keywords:'계획 실패 · 핵심어 검색'};
+  function planCard(raw) {
+    if (!raw || typeof raw!=='object') return null;
+    const text=(value,limit)=>typeof value==='string' ? value.trim().slice(0,limit) : '';
+    const list=(value,count,limit)=>Array.isArray(value) ? value.map(item=>text(item,limit)).filter(Boolean).slice(0,count) : [];
+    const outline=Array.isArray(raw.outline) ? raw.outline.filter(item=>item && typeof item==='object')
+      .map(item=>({heading:text(item.heading,80),focus:text(item.focus,300)})).filter(item=>item.heading).slice(0,8) : [];
+    // Evidence numbers in the plan's text arrive as titles, so the text limits leave room for them.
+    const card={source:Object.hasOwn(PLAN_SOURCES,raw.source) ? raw.source : '',route:text(raw.route,60),title:text(raw.title,60),
+      goal:text(raw.goal,400),method:text(raw.method,400),reviewed:list(raw.reviewed,16,300),scope:text(raw.scope,1600),
+      queries:list(raw.queries,10,80),groups:list(raw.groups,24,400),checks:list(raw.checks,5,240),outline,
+      failure:text(raw.failure,600)};
+    return card.source && card.title ? card : null;
+  }
+  function planView(message) {
+    const plan=message.plan, box=element('article','chat-message plan'), details=element('details','chat-plan');
+    // Open while the answer is made; afterwards the answer gets the room unless the reader chose otherwise.
+    details.open=message.planOpen ?? message.elapsedMs===undefined;
+    const summary=element('summary');
+    summary.append(element('span','chat-plan-label','답변 계획'),element('span','chat-plan-route',plan.title+' · '+PLAN_SOURCES[plan.source]));
+    if (plan.goal) summary.append(element('span','chat-plan-goal',plan.goal));
+    summary.addEventListener('click',()=>{message.planOpen=!details.open;});
+    const rows=element('dl','chat-plan-body');
+    const row=(term,content)=>{rows.append(element('dt','',term));const value=element('dd');value.append(content);rows.append(value);};
+    const items=(tag,values,className='')=>{const list=element(tag,className);for(const value of values)list.append(value instanceof Node ? value : element('li','',value));return list;};
+    if (plan.failure) row('계획 실패 사유',plan.failure);
+    if (plan.reviewed.length) row('계획 전에 검토한 자료',items('ul',plan.reviewed,'chat-plan-chips'));
+    if (plan.method) row(plan.source==='model' ? '답변 형식' : '분석 방법',plan.method);
+    if (plan.scope) row('근거 수집',plan.scope);
+    if (plan.groups.length) row(plan.source==='model' ? '계획이 고른 근거' : plan.route==='research-landscape' ? '연구 흐름'
+      : plan.route==='paper-comparison' ? '비교 논문' : '분석 묶음',items(plan.source==='model' ? 'ol' : 'ul',plan.groups,
+        plan.source==='model' ? '' : 'chat-plan-chips'));
+    if (plan.queries.length) row('더 찾을 검색어',items('ul',plan.queries,'chat-plan-chips'));
+    if (plan.checks.length) row('확인할 사항',items('ol',plan.checks));
+    if (plan.outline.length) row('답변 구성',items('ol',plan.outline.map(item=>{
+      const entry=element('li');entry.append(element('strong','',item.heading));
+      if (item.focus) entry.append(document.createTextNode(' — '+item.focus));
+      return entry;
+    })));
+    details.append(summary,rows);box.append(details);return box;
+  }
   function messageView(message) {
     const box=element('article',`chat-message ${message.role}`);
     box.append(element('div','chat-author',message.role==='user'?'나':'KG 답변'));
     if (message.role==='user') {
       box.append(element('div','chat-text',message.content));
+      if(message.attachments?.length)box.append(element('div','chat-message-files','첨부: '+message.attachments.join(' · ')));
+      const elapsed=element('div','chat-elapsed',elapsedText(message));
+      if (message.elapsedMs===undefined) {
+        elapsed.setAttribute('role','timer');
+        elapsed.setAttribute('aria-live','off');
+      }
+      box.append(elapsed);
       if (message.scope.selected_label) box.append(element('div','chat-message-scope',`선택 노드 · ${message.scope.selected_label}`));
       return box;
     }
@@ -316,55 +418,120 @@
       else evidence.scrollIntoView({block:'nearest'});
     });
     const landscape=message.view?.landscape;
-    const [scopeText,...highlights]=(landscape?.summary || '').split('\n\n');
-    if(message.view) box.append(window.KGAnswers.mount(message,landscape ? narrative(scopeText) : null));
     if (landscape) {
-      if(highlights.length) box.append(narrative(highlights.join('\n\n')));
-      const themes=element('div','landscape-sections');
-      themes.append(element('p','','연한 청록은 분석 대상, 진한 청록은 펼친 흐름, 금색은 본문 인용 논문입니다.'));
-      for (const section of landscape.sections) {
-        const details=element('details','landscape-section');
-        details.append(element('summary','',section.title+' · '+section.count+'편'),narrative(section.body));
-        const papers=message.corpus.filter(p=>p.group===section.title);
-        const list=element('details','landscape-list');
-        list.append(element('summary','','이 흐름의 전체 논문 '+papers.length+'편'));
-        list.ontoggle=()=>{
-          if (!list.open || list.childElementCount>1) return;
-          const ol=element('ol');
-          for (const paper of papers) {
-            const li=element('li');
-            const title=element('button','chat-source-title',paper.label);
-            title.type='button';title.onclick=()=>reveal({...paper,kind:'paper',in_scope:false},message.scope);
-            li.append(title,element('small','',[paper.year,paper.track,paper.sub].filter(Boolean).join(' · ')));
-            if (paper.reviewURL) {
-              const link=element('a','','리뷰 ↗');link.href=paper.reviewURL;link.target='_blank';link.rel='noopener noreferrer';li.append(link);
-            }
-            ol.append(li);
+      const linked=(text,refs=[])=>{
+        const value=String(text??'');
+        const suffix=(Array.isArray(refs)?refs:[]).filter(id=>!value.includes('['+id+']')).map(id=>'['+id+']');
+        return narrative([value,...suffix].filter(Boolean).join(' '));
+      };
+      const research=element('section','landscape-chat-chapter');
+      research.append(element('h3','','I. 연구 흐름'));
+      research.append(element('h4','','1. 범위와 분포'));
+      if(landscape.scope)research.append(narrative(landscape.scope+' [G1]'));
+      research.append(window.KGAnswers.mount(message));
+      research.append(element('h4','','2. 주요 방법 계열'));
+      const families=element('ul','landscape-method-families');
+      for(const section of landscape.sections||[]) {
+        const family=element('li','landscape-method-family');
+        const name=section.title||'연구 흐름';
+        family.append(element('strong','',`(${name}${section.count===undefined?'':`: ${section.count}편`})`));
+        const branches=element('ul','landscape-branches');
+        for(const branch of section.branches||[]) {
+          const item=element('li');
+          if(branch.text)item.append(linked(branch.text,branch.refs));
+          else if(branch.refs?.length)item.append(linked('',branch.refs));
+          if(branch.note) {
+            const notes=element('ul','landscape-branch-notes'),note=element('li');
+            note.append(document.createTextNode('※ '),linked(branch.note));
+            notes.append(note);item.append(notes);
           }
-          list.append(ol);
-        };
-        details.append(list);
-        details.ontoggle=()=>{
-          if (!box.isConnected) return;
-          if (details.open) {
-            for(const item of themes.querySelectorAll('.landscape-section[open]')) if(item!==details)item.open=false;
-            if(thread().highlight!==message) box.querySelector('.chat-ref-button')?.click();
-          } else if(themes.querySelector('.landscape-section[open]') || thread().highlight!==message) return;
-          window.PaperKG.displayReferences(references,message.corpus,details.open ? section.title : '');
-        };
-        themes.append(details);
+          if(item.textContent.trim())branches.append(item);
+        }
+        if(branches.childElementCount)family.append(branches);
+        families.append(family);
       }
-      box.append(themes);
-      if(landscape.conclusion) box.append(narrative(landscape.conclusion));
-    } else box.append(narrative(message.content));
+      if(families.childElementCount)research.append(families);
+      box.append(research);
+
+      const detail=element('section','landscape-chat-chapter');
+      detail.append(element('h3','','II. 방법론별 상세'));
+      const order=[['overview','개관'],['motivation','동기'],['approach','접근'],['result','결과'],['limit','한계']];
+      for (const [i,section] of (landscape.sections||[]).entries()) {
+        const flow=element('section','landscape-section');
+        flow.dataset.ref=section.representative||section.example?.ref||'';
+        flow.tabIndex=-1;
+        flow.append(element('h4','',`${i+1}. ${section.title||'연구 흐름'}`));
+        const outline=section.outline||{};
+        const hasOutline=order.some(([key])=>Array.isArray(outline[key])&&outline[key].length);
+        if(hasOutline){
+          const list=element('ol','landscape-outline');
+          for(const [key,label] of order) {
+            const claims=Array.isArray(outline[key])?outline[key]:[];
+            if(!claims.length)continue;
+            const step=element('li','landscape-outline-step');
+            step.append(element('strong','',`(${label}) `));
+            for(const [index,claim] of claims.entries()){
+              if(index)step.append(document.createTextNode(' '));
+              if(claim?.text || claim?.refs?.length)step.append(linked(claim?.text,claim?.refs));
+            }
+            list.append(step);
+          }
+          flow.append(list);
+        }else{
+          const legacy=[['기존 개관',section.overview,section.overview_refs],
+            ['기존 비교',section.comparison,section.refs]].filter(([,text])=>typeof text==='string'&&text.trim());
+          if(!legacy.length && typeof section.body==='string'&&section.body.trim())
+            legacy.push(['기존 상세',section.body,section.refs]);
+          if(!legacy.length && typeof section.description==='string'&&section.description.trim())
+            legacy.push(['기존 설명',section.description,section.refs]);
+          if(legacy.length){
+            const list=element('ul','landscape-outline landscape-outline-legacy');
+            for(const [label,text,refs] of legacy){
+              const item=element('li','landscape-outline-step');
+              item.append(element('strong','',`(${label}) `),linked(text,refs));list.append(item);
+            }
+            flow.append(list);
+          }
+        }
+        const example=section.example||{},ref=example.ref||section.representative;
+        if(example.title||example.text||ref) {
+          const representative=element('article','landscape-representative');
+          representative.append(element('p','landscape-report-label','대표 논문'));
+          const source=citations.find(item=>item.id===ref),reference=source?.bibliography?.text;
+          representative.append(reference ? element('p','landscape-reference',reference)
+            : element('h4','',example.title||source?.label||'대표 논문'));
+          if(ref)representative.append(linked('['+ref+']'));
+          const points=window.KGAnswers?.representativePoints?.(example)||[];
+          if(points.length) {
+            const list=element('ul','landscape-representative-points');
+            for(const [label,text] of points) {
+              const item=element('li');
+              item.append(element('strong','',`(${label}) `),linked(text));
+              list.append(item);
+            }
+            representative.append(list);
+          } else if(example.text) representative.append(linked(example.text));
+          flow.append(representative);
+        }
+        detail.append(flow);
+      }
+      box.append(detail);
+    } else {
+      if(message.view?.insights?.items.length)box.append(window.KGAnswers.insightsBlock(message,true,narrative));
+      if(message.view)box.append(window.KGAnswers.mount(message));
+      box.append(narrative(window.KGAnswers.mainText(message)));
+    }
     if(message.web) box.append(window.KGAnswers.webSection(message.web));
+    if(!landscape && message.view?.insights?.items.length)box.append(window.KGAnswers.insightsBlock(message,false,narrative));
     function sourceList(details, sources, label) {
       if (!sources?.length) return;
       details.append(element('summary','',label));
       const list=element('ol');
       for (const source of sources) {
         const item=element('li');
-        const prefix=source.id ? '['+source.id+'] ' : '';
+        if(source.id)item.dataset.ref=source.id;
+        const prefix=(source.id ? '['+source.id+'] ' : '')+
+          (source.group ? source.group+(source.representative?' · 대표 논문':'')+' / ' : '');
         const title=element(source.node_id?'button':'div','chat-source-title',prefix+source.label);
         if (source.node_id) {title.type='button';title.onclick=()=>reveal(source,message.scope);}
         item.append(title);
@@ -380,7 +547,8 @@
       }
       details.append(list);box.append(details);
     }
-    sourceList(evidence,citations,'참고한 근거 '+citations.length+'개');
+    sourceList(evidence,citations,landscape?'참고문헌 '+citations.filter(c=>c.kind==='paper').length+'편 · 집계 근거 1건':
+      '참고한 근거 '+citations.length+'개');
     if (message.shared?.length) {
       sourceList(element('details','chat-evidence'),message.shared,'공통 노드 '+message.shared.length+'개 보기');
     }
@@ -389,6 +557,8 @@
     }
     // The server answers with the settings it actually used, so a dial is checked against the reply.
     if (message.settings) box.append(element('div','chat-message-settings',`이 답변 설정 · ${message.settings}`));
+    for(const file of message.fileContext || [])box.append(element('div','chat-message-settings',
+      `${file.name} · ${file.partial?'관련 부분 발췌':'전달한 텍스트'} ${Number(file.chars).toLocaleString('ko-KR')}자`));
     return box;
   }
   function renderMessages() {
@@ -396,10 +566,17 @@
     const items=thread().messages;
     window.PaperKG.displayReferences(evidenceNodes(thread().highlight),thread().highlight?.corpus);
     if (!items.length) messages.append(welcome());
-    else for (const message of items) messages.append(messageView(message));
+    for (const message of items) {
+      messages.append(messageView(message));
+      if (message.plan) messages.append(planView(message));
+    }
     const last = messages.lastElementChild;
-    if (last?.classList.contains('assistant') && last.offsetHeight > messages.clientHeight) {
-      messages.scrollTop += last.getBoundingClientRect().top - messages.getBoundingClientRect().top - 8;
+    const question=last?.classList.contains('plan') ? last.previousElementSibling
+      : last?.previousElementSibling?.classList.contains('plan') ? last.previousElementSibling.previousElementSibling : last?.previousElementSibling;
+    if ((last?.classList.contains('assistant') || last?.classList.contains('plan')) && question?.classList.contains('user')) {
+      // Keep the elapsed time in view and reserve most of the panel for the reply.
+      const start=question.offsetHeight<=messages.clientHeight/3 ? question : question.querySelector('.chat-elapsed');
+      messages.scrollTop += (start || last).getBoundingClientRect().top - messages.getBoundingClientRect().top - 8;
     } else {
       messages.scrollTop=messages.scrollHeight;
     }
@@ -407,6 +584,7 @@
   function stopWaiting() {
     if (!pending) return;
     const request=pending;
+    clearInterval(request.clock);
     pending=null; ++sequence;request.controller.abort();
     const previous=thread(request.key);
     previous.error='응답 대기를 중지했습니다. 서버의 계산은 잠시 계속될 수 있습니다.';
@@ -419,28 +597,60 @@
   async function send(event) {
     event.preventDefault();
     if ($('#chatSend').disabled) return;
-    const question=$('#chatQuestion').value.trim();
+    let question=$('#chatQuestion').value.trim();
     if (!question) return;
     const current=thread(), key=activeKey, scope={...context};
     const provider=selectedProvider(), chosen=chosenSettings(provider);
+    const preparation={key};preparing=preparation;controls();
+    let attached;
+    try {
+      attached=await files.prepare(question,key);
+      if(preparing!==preparation)return;
+      question=attached.question;current.draft=question;
+      if(key!==activeKey)return;
+      $('#chatQuestion').value=question;
+    } catch(error) {
+      if(preparing===preparation){current.error=error.message;if(key===activeKey)controls();}
+      return;
+    } finally {if(preparing===preparation){preparing=null;controls();}}
     const history=current.messages.slice(-8).map(message=>({role:message.role,content:(message.role==='user' && message.scope.selected_label ? `[당시 선택 노드: ${message.scope.selected_label}]\n` : '')+message.content.slice(0,2500)}));
     const search=web.checked;
     clearOptions();
-    const message={role:'user',content:question,scope};
+    const message={role:'user',content:question,scope,attachments:attached.names,startedAt:performance.now()};
     const id=++sequence,controller=new AbortController();
-    pending={id,key,controller,question,message};
-    current.messages.push(message);current.draft='';current.error='';$('#chatQuestion').value='';renderMessages();controls();
+    const clock=setInterval(()=>{
+      if (key!==activeKey || id!==sequence) return;
+      const elapsed=$('#chatMessages .chat-elapsed[role=timer]');
+      if (elapsed) elapsed.textContent=elapsedText(message);
+    },1000);
+    pending={id,key,controller,question,message,clock};
+    current.messages.push(message);current.draft='';current.error='';$('#chatQuestion').value='';controls();renderMessages();
+    const body={question,history,scope:{mode:scope.mode,topic:scope.topic,selected_id:scope.selected_id || null},provider:provider.id,...chosen,
+      ...(search ? {web_search:true} : {}),...(attached.ids.length?{attachments:attached.ids}:{})};
     // Local answers were measured at 15초~4분, and the owner asked to triple the original 5분 wait,
-    // so the page now waits 15분; the server caps a request at 1,200초 and gives up after that.
-    const timer=setTimeout(()=>controller.abort('timeout'),900000);
+    // so each step waits 15분: the plan (300초 a call, 600초 at 최대·Ultra), then the answer it frames
+    // (the server ends one within 870초 and caps a request at 1,200초).
+    const post=async(path,payload)=>{
+      const timer=setTimeout(()=>controller.abort('timeout'),900000);
+      try {
+        const response=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},signal:controller.signal,body:JSON.stringify(payload)});
+        const result=await response.json().catch(()=>({}));
+        if (id===sequence && !response.ok) throw new Error(typeof result.error==='string' ? result.error : result.error?.message || `답변을 받지 못했습니다 (${response.status}).`);
+        return result;
+      } finally {clearTimeout(timer);}
+    };
     try {
-      const response=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},signal:controller.signal,
-        body:JSON.stringify({question,history,scope:{mode:scope.mode,topic:scope.topic,selected_id:scope.selected_id || null},provider:provider.id,...chosen,
-          ...(search ? {web_search:true} : {})})});
-      const result=await response.json().catch(()=>({}));
+      // The plan comes first and is shown while the evidence it calls for is gathered and answered.
+      const planned=await post('/api/chat/plan',body);
       if (id!==sequence) return;
-      if (!response.ok) throw new Error(typeof result.error==='string' ? result.error : result.error?.message || `답변을 받지 못했습니다 (${response.status}).`);
+      const plan=planCard(planned.plan);
+      if (!plan || typeof planned.plan_id!=='string') throw new Error('답변 계획을 읽지 못했습니다. 다시 질문해 주세요.');
+      message.plan=plan;controls();
+      if (key===activeKey) renderMessages();
+      const result=await post('/api/chat',{...body,plan_id:planned.plan_id});
+      if (id!==sequence) return;
       if (typeof result.answer!=='string' || !result.answer.trim() || !Array.isArray(result.citations)) throw new Error('답변 형식을 읽지 못했습니다. 다시 질문해 주세요.');
+      message.elapsedMs=performance.now()-message.startedAt;
       const seen=new Set();
       const citations=result.citations.filter(source=>{
         if (!source || !/^G\d+$/.test(source.id) || seen.has(source.id) || typeof source.label!=='string') return false;
@@ -454,6 +664,7 @@
       const corpus=nodes(result.context?.corpus).map(p=>({...p,reviewURL:safeReviewURL(p.url)}));
       current.messages.push({role:'assistant',content:result.answer,citations,scope,additional,shared,corpus,
         filterLabel:result.context?.filter_label,web:result.context?.web_search,
+        fileContext:(result.context?.attachments || []).filter(file=>typeof file.name==='string' && Number.isFinite(file.chars)),
         view,question,answerId:result.answer_id,model:result.model || provider.label,
         date:new Date().toLocaleDateString('ko-KR'),
         settings:settingsSummary(result.settings, result.provider || provider.id)});
@@ -467,11 +678,11 @@
         : error.message || '서버에 연결하지 못했습니다. KG 서버와 모델 연결을 확인해 주세요.';
       if (key===activeKey) $('#chatQuestion').value=question;
     } finally {
-      clearTimeout(timer);
+      clearInterval(clock);
       if (id===sequence) {
         pending=null;
-        if (key===activeKey) renderMessages();
         controls();
+        if (key===activeKey) renderMessages();
       }
     }
   }
@@ -498,8 +709,9 @@
     rememberSettings(provider.id,{max_output_tokens:Number($('#chatTokens').value)});
   };
   $('#chatForm').onsubmit=send;
-  $('#chatQuestion').oninput=()=>{thread().draft=$('#chatQuestion').value;controls();suggestTopics();};
+  $('#chatQuestion').oninput=()=>{thread().draft=$('#chatQuestion').value;controls();suggestTopics();files.suggest();};
   $('#chatQuestion').onkeydown=event=>{
+    if(files.keydown(event))return;
     if(!choices.hidden && !event.isComposing) {
       if(event.key==='Escape'){event.preventDefault();hideTopics();return;}
       if(event.key==='ArrowDown' || event.key==='ArrowUp'){
@@ -514,7 +726,9 @@
   $('#chatStop').onclick=stopWaiting;
   $('#chatNew').onclick=()=>{
     clearOptions();
+    if(preparing?.key===activeKey)preparing=null;
     if (pending?.key===activeKey) stopWaiting();
+    files.clear();
     threads.set(activeKey,{messages:[],draft:'',error:''});$('#chatQuestion').value='';renderMessages();controls();$('#chatQuestion').focus();
   };
   $('#chatReconnect').onclick=checkConfiguration;

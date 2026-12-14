@@ -1,4 +1,4 @@
-/* Charts are passive, deterministic SVG. Only the opt-in illustration button calls an image service. */
+/* Charts are passive, deterministic SVG. Only an online figure method calls an image service. */
 (() => {
   'use strict';
   const ns='http://www.w3.org/2000/svg';
@@ -6,27 +6,31 @@
   const figureKey='paperKG.figureMode';
   const modeFor=value=>value==='banana'||value==='claude'?value:'offline';
   const figureMode=()=>modeFor(figureSetting?.value);
+  const figureTool={banana:'Paper Banana',claude:'Claude SVG'};
 
-  // Save the choice of tool only. Consent always belongs to one click on one answer.
+  // The chosen online method draws each new answer once, without another click. Answers that quote
+  // attached files, and answers already on screen when the method changes, are sent from their own button.
+  // The offline SVG diagrams are drawn only under 오프라인 · SVG; an online method shows its own figure.
+  const drawsSVG=()=>figureMode()==='offline';
+  const fileNotice='첨부 파일을 근거로 한 답변은 자동으로 보내지 않습니다. 온라인 그림에서 전송하거나 '+
+    '그림 방식을 오프라인 · SVG로 바꾸면 기본 도식이 보입니다.';
   function syncFigureTools(details) {
     const mode=figureMode();
     const offline=mode==='offline';
-    const tool=mode==='banana'?'Paper Banana':'Claude SVG';
+    const tool=figureTool[mode];
     const request=details.querySelector('.answer-request');
     details.hidden=offline && !details.querySelector('a');
-    details.querySelector('summary').textContent=offline?'추가한 그림 관리':'온라인 그림 추가 · '+tool;
+    details.querySelector('summary').textContent=offline?'추가한 그림 관리':'온라인 그림 · '+tool;
     request.hidden=offline;
     request.querySelector('p').textContent=!navigator.onLine
-      ? '인터넷 연결이 없습니다. 기본 SVG 도식을 사용합니다.'
+      ? '인터넷 연결이 없어 그림을 만들 수 없습니다. 기본 SVG 도식은 그림 방식을 오프라인 · SVG로 바꾸면 보입니다.'
       : '이 답변의 표와 관계 요약을 '+tool+'로 보냅니다. 비용이 발생할 수 있습니다.'
         +(mode==='banana'?' 두 번 실패하면 GPT Image를 한 번 사용합니다.':'');
     request.querySelector('button').disabled=offline || !navigator.onLine || details.dataset.busy==='true';
   }
   function refreshFigureTools() {
-    for (const details of document.querySelectorAll('details.answer-online')) {
-      details.open=false;
-      syncFigureTools(details);
-    }
+    // The method decides which figures an answer shows, so every answer on screen is drawn again.
+    for (const wrap of document.querySelectorAll('section.answer-tools')) wrap.paintAnswer?.();
   }
   if (figureSetting) {
     try { figureSetting.value=modeFor(localStorage.getItem(figureKey)); }
@@ -61,25 +65,103 @@
   function label(parent,x,y,text,options={}) {
     return shape(parent,'text',{x,y,'font-size':12,'font-weight':600,fill:'#18353c',...options},text);
   }
-  function wrap(text,width) {
-    const lines=['']; let n=0;
-    for (const ch of text.replace(/\s+/g,' ').trim()) {
-      const size=ch.codePointAt(0)>255 || /[MW@%]/.test(ch) ? 1 : .64;
-      if(n+size>width) {
-        lines.push('');n=0;
+  // Use the same font metrics on screen and in both exports. Keep each Korean
+  // eojeol (including its particle), number with unit and model name intact.
+  const measure=document.createElement('canvas').getContext('2d');
+  function wrapLabel(text,preferred,size,weight=600) {
+    measure.font=weight+' '+size+'px "Apple SD Gothic Neo","Noto Sans KR",sans-serif';
+    const words=text.trim().split(/[ \t\r\n]+/);
+    const widths=words.map(word=>measure.measureText(word).width);
+    const space=measure.measureText(' ').width;
+    const limit=Math.min(preferred*2,Math.max(preferred,...widths));
+    // Prefer fewer lines, then balance their widths so a short final word isn't stranded.
+    const best=Array(words.length+1);
+    best[words.length]={count:0,cost:0};
+    for(let i=words.length-1;i>=0;i--) {
+      let width=0;
+      for(let j=i;j<words.length;j++) {
+        width+=widths[j]+(j>i?space:0);
+        if(j>i && width>limit)break;
+        const tail=best[j+1],count=tail.count+1;
+        const cost=tail.cost+(limit-width)**2;
+        if(!best[i] || count<best[i].count || (count===best[i].count && cost<best[i].cost))
+          best[i]={count,cost,next:j+1};
       }
-      if(n || ch!==' '){lines[lines.length-1]+=ch;n+=size;}
     }
-    return lines;
+    const lines=[];
+    for(let i=0;i<words.length;i=best[i].next) {
+      const value=words.slice(i,best[i].next).join(' ');
+      // For an exceptional unspaced string, fit only that line to the expanded box.
+      const fit=measure.measureText(value).width>limit?{textLength:limit,lengthAdjust:'spacingAndGlyphs'}:{};
+      lines.push({value,fit});
+    }
+    return {lines,width:Math.ceil(limit)};
   }
-  function diagram(fig) {
+  function diagram(fig,paper=false) {
     const svg=document.createElementNS(ns,'svg');
     svg.setAttribute('role','img');svg.setAttribute('aria-label',fig.title);
     svg.setAttribute('font-family','Apple SD Gothic Neo, Noto Sans KR, sans-serif');
-    const height=fig.nodes ? landscape(svg,fig) :
-      fig.kind==='timeline'?metro(svg,fig.events):network(svg,fig.edges,fig.kind==='directed');
-    svg.setAttribute('viewBox','0 0 350 '+height);svg.setAttribute('width',350);svg.setAttribute('height',height);
+    const {width,height}=fig.kind==='timeline'?timeline(svg,fig.events,paper):
+      fig.kind==='mindmap'?mindMap(svg,fig):
+      fig.nodes?{width:350,height:landscape(svg,fig)}:network(svg,fig.edges,fig.kind==='directed');
+    svg.setAttribute('viewBox','0 0 '+width+' '+height);svg.setAttribute('width',width);svg.setAttribute('height',height);
     return svg;
+  }
+  function mindMap(svg,fig) {
+    const colors=['#036959','#275b96','#744998','#984519','#326632','#8e4061','#42566f'];
+    // The map is drawn on a 16:9 canvas, the frame used on screen and in HWPX. Wider
+    // branch boxes need fewer lines, so the rows and both columns fill the same canvas.
+    const pad=8,rootWidth=120,reach=80,rows=Math.ceil(fig.nodes.length/2);
+    let layout=null;
+    for(let preferred=175;preferred<=320;preferred+=5) {
+      const nodes=fig.nodes.map((node,i)=>({...node,color:colors[i%colors.length],
+        title:wrapLabel(node.name,preferred-20,15,700),subtitle:wrapLabel(node.task,preferred-20,12)}));
+      // A long unbroken name can widen its line. The box always contains every line.
+      const box=Math.max(preferred,...nodes.flatMap(n=>[n.title.width,n.subtitle.width]).map(w=>w+20));
+      const pitch=Math.max(...nodes.map(n=>47+n.title.lines.length*19+n.subtitle.lines.length*15))+16;
+      const unit=Math.ceil(Math.max(Math.max(164,pitch*rows)/9,(2*box+2*reach+rootWidth+2*pad)/16));
+      const gap=(16*unit-2*box-rootWidth-2*pad)/2;
+      if(!layout || unit<layout.unit || (unit===layout.unit && Math.abs(gap-reach)<Math.abs(layout.gap-reach)))
+        layout={unit,box,nodes,pitch,gap};
+    }
+    const {box,nodes,pitch}=layout,width=16*layout.unit,height=9*layout.unit,mid=width/2,cy=height/2;
+    // Rows share any spare height, close enough to read as one map.
+    const slot=Math.min(pitch*1.35,Math.max(pitch,(height-2*pad)/rows));
+    function write(g,lines,x,y,size,weight,fill) {
+      for(const line of lines){
+        label(g,x,y,line.value,{'text-anchor':'middle','font-size':size,'font-weight':weight,fill,...line.fit});
+        y+=size+4;
+      }
+      return y;
+    }
+    nodes.forEach((n,i)=>{
+      const side=i%2===0?-1:1,amount=Math.ceil((nodes.length-i%2)/2);
+      const x=side<0?pad:width-box-pad,y=cy+slot*(Math.floor(i/2)-(amount-1)/2);
+      const start=mid+side*51,end=side<0?x+box:x,bend=Math.abs(end-start)/2;
+      shape(svg,'path',{d:'M'+start+' '+cy+' C'+(start+side*bend)+' '+cy+' '+(end-side*bend)+' '+y+' '+end+' '+y,
+        stroke:n.color,'stroke-width':3,opacity:.8,fill:'none'});
+      const g=shape(svg,'g',{class:'map-branch','data-ref':n.representative,transform:'translate('+x+' '+y+')'});
+      const h=pitch-16;
+      shape(g,'rect',{x:0,y:-h/2,width:box,height:h,rx:13,fill:'#fff',stroke:n.color,'stroke-width':1.5});
+      const next=write(g,n.title.lines,box/2,19-h/2,15,700,n.color);
+      write(g,n.subtitle.lines,box/2,next-2,12,600,'#354e55');
+      label(g,14,h/2-11,n.count+'편',{'font-size':14,'font-weight':700,fill:n.color});
+      const compact=n.count>12;
+      if(compact){
+        label(g,box-13,h/2-11,(100*n.count/fig.count).toFixed(1)+'%',{'text-anchor':'end',fill:n.color});
+      }else{
+        n.refs.forEach((ref,j)=>{
+          const lead=ref===n.representative;
+          shape(g,'circle',{class:lead?'map-paper representative':'map-paper',cx:box-15-9*(n.count-1-j),
+            cy:h/2-16,r:lead?3.9:3.1,fill:lead?'#dd8a18':n.color,stroke:lead?'#884800':'none'});
+        });
+      }
+    });
+    const root=wrapLabel(fig.root,106,15,700), h=48+root.lines.length*19;
+    shape(svg,'rect',{x:mid-60,y:cy-h/2,width:120,height:h,rx:18,fill:'#133c42'});
+    write(svg,root.lines,mid,cy-h/2+23,15,700,'#fff');
+    label(svg,mid,cy+h/2-14,fig.count+'편',{'font-size':21,'text-anchor':'middle',fill:'#b6f4e9'});
+    return {width,height};
   }
   function landscape(svg,fig) {
     const largest=Math.max(...fig.nodes.map(n=>n.count));
@@ -101,28 +183,86 @@
     }
     return 350;
   }
-  function metro(svg,events) {
-    const stops=[]; let y=22;
-    for(const event of events) {
-      const lines=wrap(event.label,17);
-      stops.push({...event,lines,y}); y+=28+15*lines.length;
+
+  // Slide labels only. Subtracting one slot per label turns minimum separation
+  // into a nondecreasing sequence. Pool adjacent violations to share the shift.
+  function placeTimelineLabels(side,width) {
+    const blocks=[];
+    let occupied=0;
+    for(const stop of side) {
+      stop.offset=occupied+stop.slot/2;
+      occupied+=stop.slot;
+      let sum=stop.x-stop.offset, count=1;
+      while(blocks.length && blocks.at(-1).mean>sum/count) {
+        const prev=blocks.pop();
+        sum+=prev.mean*prev.count;
+        count+=prev.count;
+      }
+      blocks.push({mean:sum/count,count});
     }
-    const years=[...new Set(stops.map(s=>s.date.slice(0,4)))];
-    const color=date=>['#12776c','#365f9d','#9a5731','#754986'][years.indexOf(date.slice(0,4))%4];
-    for(let i=1;i<stops.length;i++){
-      shape(svg,'path',{d:'M100 '+stops[i-1].y+' V'+stops[i].y,stroke:color(stops[i-1].date),'stroke-width':5,fill:'none'});
+    const left=12, right=width-occupied-left;
+    let i=0;
+    for(const {mean,count} of blocks) {
+      const start=Math.min(right,Math.max(left,mean));
+      for(let j=0;j<count;j++,i++)side[i].labelX=start+side[i].offset;
     }
-    stops.forEach(({label:title,lines,y,date,refs},i)=>{
-      const transfer=i===0 || i===events.length-1 || date.slice(0,4)!==events[i-1].date.slice(0,4);
-      const group=shape(svg,'g',{});
-      shape(group,'title',{},date+' · '+title);
-      label(group,82,y+4,date.replaceAll('-','.'),{'text-anchor':'end','font-size':11,fill:'#396263'});
-      shape(group,'circle',{cx:100,cy:y,r:transfer?8:5.5,fill:'white',stroke:color(date),'stroke-width':3});
-      if(transfer) shape(group,'circle',{cx:100,cy:y,r:3.5,fill:'#df8435'});
-      lines.forEach((line,j)=>label(group,120,y+4+15*j,line));
-      label(group,120,y+5+lines.length*15,refs.map(id=>'['+id+']').join(' '),{'font-size':10,fill:'#567977'});
+    // All leaders on one side share a clear band between the axis and text.
+    const shift=Math.max(0,...side.map(s=>Math.abs(s.labelX-s.x)));
+    const stem=32+Math.min(112,shift*.34);
+    for(const stop of side)stop.stem=stem;
+    return stem+Math.max(0,...side.map(s=>s.height));
+  }
+  function timeline(svg,events,paper) {
+    if(!events.length)return {width:420,height:40};
+    const columns=Math.ceil(events.length/2);
+    const span=paper?Math.max(124,Math.min(196,Math.floor(756/columns))):events.length<=4?222:184;
+    const stops=events.map(event=>{
+      const [year,month,day]=event.date.split('-').map(Number);
+      // UTC avoids daylight-saving offsets. Preserve the original date precision in the label.
+      const time=day?Date.UTC(year,month-1,day):Date.UTC(year,month||12,0);
+      const {lines,width}=wrapLabel(event.label,span-14,14);
+      const refs=paper?[]:wrapLabel(event.refs.map(id=>'['+id+']').join(' '),span-14,11,500).lines;
+      return {event,time,lines,refs,slot:width+14,height:22+lines.length*20+refs.length*16};
+    }).sort((a,b)=>a.time-b.time || b.event.date.length-a.event.date.length);
+    const sides=[0,1].map(parity=>stops.filter((s,i)=>i%2===parity));
+    const needed=Math.max(...sides.map(side=>side.reduce((sum,s)=>sum+s.slot,0)))+24;
+    const width=paper?Math.max(needed,440,columns*span+36):
+      Math.max(needed,events.length<=3?420:660,(events.length-1)*(span/2+14)+span+36);
+    const pad=span/2+18;
+    const first=stops[0].time, duration=stops.at(-1).time-first;
+    stops.forEach((s,i)=>{
+      s.x=duration ? pad+(s.time-first)/duration*(width-2*pad) : width/2;
+      s.above=i%2===0;
     });
-    return y-13;
+    const y=16+placeTimelineLabels(sides[0],width);
+    let height=y+placeTimelineLabels(sides[1],width)+22;
+    shape(svg,'line',{class:'time-axis',x1:18,x2:width-18,y1:y,y2:y,stroke:'#24404a','stroke-width':2});
+    const points=[...new Set(stops.map(s=>s.x))];
+    for(const {event,lines,refs,stem,above,x,labelX,height:boxHeight} of stops) {
+      const g=shape(svg,'g',{'data-date':event.date});
+      shape(g,'title',{},event.date+' · '+event.label);
+      const sign=above?-1:1, end=y+sign*stem;
+      shape(g,'polyline',{points:[[x,y],[x,y+sign*9],[labelX,end-sign*8],[labelX,end]].join(' '),
+        fill:'none',stroke:'#cb6048','stroke-width':1.6,'stroke-linejoin':'round'});
+      const center={'text-anchor':'middle'};
+      let ty=(above?end-boxHeight:end+5)+13;
+      label(g,labelX,ty,event.date.replaceAll('-','.'),{...center,'font-size':13,'font-weight':700,fill:'#a33d26'});
+      for(const {value,fit} of lines)label(g,labelX,ty+=20,value,{...center,...fit,'font-size':14});
+      for(const {value,fit} of refs)label(g,labelX,ty+=16,value,{...center,...fit,'font-size':11,'font-weight':500,fill:'#436d69'});
+    }
+    // Simultaneous events share one marker. Close dates get smaller dots, never extra time.
+    points.forEach((x,i)=>{
+      const gap=Math.min(x-(points[i-1]??-Infinity),(points[i+1]??Infinity)-x);
+      const r=Math.min(5.3,gap*.37);
+      shape(svg,'circle',{cx:x,cy:y,r,fill:r<2?'#24404a':'white',stroke:'#24404a','stroke-width':Math.min(2,r*.55)});
+    });
+    if(paper && events.some(e=>e.date.length<10)) {
+      label(svg,width/2,height+4,'월·일 미상은 해당 연도 또는 월의 마지막 날에 표시',
+        {'text-anchor':'middle','font-size':11,fill:'#436d69'});
+      height+=14;
+    }
+    svg.style.minWidth=width+'px';
+    return {width,height};
   }
   function network(svg,edges,directed) {
     // Alternate adjacent nodes between columns. Reuse the same node at a fork or join.
@@ -134,16 +274,21 @@
     const sides=[0,1].map(side=>[...nodes.values()].filter(n=>n.side===side));
     // Grow each node to fit its label and distribute spare space between nodes.
     for (const n of nodes.values()) {
-      n.lines=wrap(n.name,10);
-      n.height=Math.max(54,14*n.lines.length+12);
+      const {lines,width}=wrapLabel(n.name,114,11.5);
+      n.lines=lines;
+      n.width=width+20;
+      n.height=Math.max(54,16*n.lines.length+16);
     }
+    const widths=sides.map(side=>Math.max(134,...side.map(n=>n.width)));
+    const width=widths[0]+82+widths[1], center=widths[0]+41;
     const heights=sides.map(side=>side.reduce((sum,n)=>sum+n.height+22,0));
     const height=Math.max(...heights)+6;
     sides.forEach((side,i)=>{
       const gap=22+(height-6-heights[i])/Math.max(1,side.length);
       let top=3+gap/2;
       for(const n of side){
-        n.x=n.side?263:87;n.y=top+n.height/2;
+        n.x=n.side?width-20-widths[1]/2:20+widths[0]/2;
+        n.y=top+n.height/2;
         top+=n.height+gap;
       }
     });
@@ -151,9 +296,9 @@
       const from=nodes.get(a),to=nodes.get(b);
       const same=from.side===to.side;
       const sign=from.side?-1:1, dir=same?-sign:sign;
-      const start=from.x+dir*67, end=to.x+(same?dir:-dir)*67;
+      const start=from.x+dir*from.width/2, end=to.x+(same?dir:-dir)*to.width/2;
       const d=same?'M'+start+' '+from.y+' C'+(start+dir*22)+' '+from.y+' '+(end+dir*22)+' '+to.y+' '+end+' '+to.y:
-        'M'+start+' '+from.y+' C175 '+from.y+' 175 '+to.y+' '+end+' '+to.y;
+        'M'+start+' '+from.y+' C'+center+' '+from.y+' '+center+' '+to.y+' '+end+' '+to.y;
       const stroke=directed?'#b95a24':'#5d9995';
       const path=shape(svg,'path',{d,stroke,fill:'none','stroke-width':1.9});
       shape(path,'title',{},a+(directed?' → ':' — ')+b+' · '+refs.join(', '));
@@ -162,16 +307,16 @@
         shape(svg,'polygon',{points:end+','+to.y+' '+x+','+(to.y-4.5)+' '+x+','+(to.y+4.5),fill:stroke});
       }
     }
-    for(const {name,x,y,side,lines,height:boxHeight} of nodes.values()) {
+    for(const {name,x,y,side,lines,height:boxHeight,width:boxWidth} of nodes.values()) {
       const group=shape(svg,'g',{});
       shape(group,'title',{},name);
-      shape(group,'rect',{x:x-67,y:y-boxHeight/2,width:134,height:boxHeight,rx:10,fill:side?'#edf2fb':'#e7f5f1',stroke:side?'#c5d6ee':'#badfd5'});
-      lines.forEach((line,j)=>label(group,x,y+4+(j-(lines.length-1)/2)*14,line,
-        {'text-anchor':'middle','font-size':11.5,fill:side?'#294e83':'#0d655c'}));
+      shape(group,'rect',{x:x-boxWidth/2,y:y-boxHeight/2,width:boxWidth,height:boxHeight,rx:10,fill:side?'#edf2fb':'#e7f5f1',stroke:side?'#c5d6ee':'#badfd5'});
+      lines.forEach(({value,fit},j)=>label(group,x,y+4+(j-(lines.length-1)/2)*16,value,
+        {...fit,'text-anchor':'middle','font-size':11.5,fill:side?'#294e83':'#0d655c'}));
     }
-    return height;
+    return {width,height};
   }
-  function table(view,full) {
+  function table(view,full,citations) {
     const frame=tag('div','answer-table'), t=tag('table'), tr=t.createTHead().insertRow();
     t.createCaption().textContent=view.title;
     for(const name of view.columns) {
@@ -183,13 +328,32 @@
       cells.forEach((value,i)=>{
         const cell=tag(i?'td':'th');
         if(!i)cell.scope='row';
-        for (const line of value.split('\n')) cell.append(tag('span','',line));
-        if(!i)cell.append(tag('small','',refs.map(id=>'['+id+']').join(' ')));
+        for (const line of String(value??'').split('\n')) {
+          const span=tag('span');
+          if(view.landscape){
+            for(const token of line.split(/(\[G\d+\])/g))
+              span.append(/^\[G\d+\]$/.test(token)?answerReferenceMark(token.slice(1,-1),view,citations,full):document.createTextNode(token));
+          }else span.textContent=line;
+          cell.append(span);
+        }
         r.append(cell);
       });
+      if(!view.landscape && refs?.length)r.cells[0].append(tag('small','',refs.map(id=>'['+id+']').join(' ')));
+      if(view.landscape && refs?.length){
+        const text=cells.join('\n'),present=new Set((text.match(/\[G\d+\]/g)||[]).map(id=>id.slice(1,-1)));
+        const remaining=[...new Set(refs.filter(id=>/^G\d+$/.test(id)&&!present.has(id)))];
+        if(remaining.length){
+          const marks=tag('small','landscape-citations');
+          remaining.forEach((id,index)=>{
+            if(index)marks.append(document.createTextNode(' '));
+            marks.append(answerReferenceMark(id,view,citations,full));
+          });
+          r.cells[r.cells.length-1].append(marks);
+        }
+      }
     }
     frame.append(t);
-    if(!full){
+    if(!full && !view.landscape){
       frame.classList.add('compact');
       if(view.rows.length>3 || view.rows.some(r=>r.cells.some(c=>c.includes('\n')))) {
         const more=button('표 전체 보기 · '+view.rows.length+'행',()=>{
@@ -204,11 +368,48 @@
   }
   function figures(m,full) {
     const section=tag('div','answer-figures');
-    for(const fig of m.view.figures) {
+    // A figure made online leads. The evidence-linked SVG diagrams follow only under 오프라인 · SVG.
+    if(m.extra){
+      const f=tag('figure','answer-figure online'), img=tag('img');
+      img.src=m.extra.src;img.alt='AI 생성 도식 · '+m.extra.provider;
+      f.append(tag('figcaption','',img.alt),img,tag('p','answer-hint','생성한 그림은 본문 및 원자료와 대조해 주세요.'));
+      section.append(f);
+    }
+    for(const fig of drawsSVG()?m.view.figures:[]) {
       const f=tag('figure','answer-figure '+fig.kind);
-      f.append(tag('figcaption','',fig.title),diagram(fig));
-      const hint=fig.nodes?'원 안은 주제별 논문 수입니다. 두 주제를 다루는 논문이 많을수록 선이 굵습니다.':
-        fig.kind==='timeline'?'발표일 기준 · 같은 연도 내 날짜 미상은 뒤에 표시':
+      f.append(tag('figcaption','',fig.title));
+      if(m.view.landscape){
+        const frame=tag('div','landscape-chart-frame');
+        frame.append(diagram(fig));f.append(frame);
+      }else if(fig.kind==='timeline'){
+        const track=tag('div','time-track');
+        track.tabIndex=0;track.setAttribute('aria-label','시계열 도식 가로 스크롤');
+        track.append(diagram(fig));f.append(track);
+      }else f.append(diagram(fig));
+      if(fig.kind==='mindmap'){
+        const chart=f.querySelector('svg');
+        if(!full)chart.setAttribute('role','group');
+        for(const branch of chart.querySelectorAll('.map-branch')){
+          const id=branch.dataset.ref, ref=m.citations.find(c=>c.id===id);
+          if(!ref)continue;
+          const title='대표 논문 ['+id+'] '+ref.label;
+          shape(branch,'title',{},title);
+          if(full)continue;
+          branch.setAttribute('role','button');branch.setAttribute('tabindex','0');
+          branch.setAttribute('aria-label',ref.group+' 펼치기. '+title);
+          branch.onclick=()=>{
+            const target=section.closest('.chat-message')?.querySelector('.landscape-section[data-ref="'+id+'"]');
+            if(target)target.scrollIntoView({block:'nearest'});
+          };
+          branch.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();branch.onclick();}};
+        }
+      }
+      const hint=fig.kind==='mindmap'?'각 논문은 주된 연구 질문 한 곳에만 집계했습니다. '+
+        (fig.nodes.some(n=>n.count<=12)?'점 하나가 한 편이며 금색은 대표 논문입니다. ':'')+
+        (full?'':'가지를 누르면 해당 흐름의 해설이 열립니다.'):
+        fig.nodes?'원 안은 주제별 논문 수입니다. 두 주제를 다루는 논문이 많을수록 선이 굵습니다.':
+        fig.kind==='timeline'?'점 사이 거리는 경과 일수에 비례합니다. 같은 날은 한 점에 표시합니다.'+
+          (fig.events.some(e=>e.date.length<10)?' 월·일 미상은 해당 기간 끝에 표시합니다.':''):
         fig.kind==='directed'?'화살표는 근거에 나온 원인에서 결과로 향합니다.':'연결선은 공통점이나 병렬 관계를 표시합니다.';
       f.append(tag('p','answer-hint',hint));
       if(fig.edges?.length){
@@ -220,13 +421,7 @@
       }
       section.append(f);
     }
-    if(m.view.rows.length)section.append(table(m.view,full));
-    if(m.extra){
-      const f=tag('figure','answer-figure online'), img=tag('img');
-      img.src=m.extra.src;img.alt='AI 생성 도식 · '+m.extra.provider;
-      f.append(tag('figcaption','',img.alt),img,tag('p','answer-hint','생성한 그림은 본문 및 원자료와 대조해 주세요.'));
-      section.append(f);
-    }
+    if(m.view.rows.length)section.append(table(m.view,full,m.citations));
     return section;
   }
   function download(blob,filename) {
@@ -237,8 +432,10 @@
     return 'KG_'+m.question.replace(/[^\p{L}\p{N} _-]+/gu,'').trim().slice(0,50);
   }
   function corpusCSV(m) {
-    const rows=[['연구 흐름','세부 과제','발표연도','학회·학술지','구분','논문명','연결 주제','로컬 리뷰']];
-    for(const p of m.corpus) rows.push([p.group,p.sub,p.year,p.venue,p.track,p.label,(p.secondary||[]).join(' · '),p.reviewURL]);
+    const reps=new Set(m.citations.filter(c=>c.representative).map(c=>c.id));
+    const rows=[['연구 흐름','세부 과제','발표연도','학회·학술지','구분','논문명','연결 주제','로컬 리뷰','인용 번호','대표 논문','상세 분석','검토 메모']];
+    for(const p of m.corpus) rows.push([p.group,p.sub,p.year,p.venue,p.track,p.label,(p.secondary||[]).join(' · '),p.reviewURL,p.ref,
+      reps.has(p.ref)?'대표':'',p.detail?'상세':'',p.note||'']);
     const cell=value=>{
       let s=String(value??'');
       if(/^\s*[=+\-@]/.test(s)) s="'"+s;
@@ -299,9 +496,32 @@
     for(let i=0;i<items.length;i+=4)await Promise.all(items.slice(i,i+4).map(read));
     return media;
   }
+  function mainText(m) {
+    const end=m.view?.insights?.ending;
+    return end && m.content.endsWith(end)?m.content.slice(0,-end.length).trimEnd():m.content;
+  }
+  function insightsBlock(m,brief,render) {
+    const section=tag('section',brief?'answer-takeaways':'answer-conclusion');
+    section.append(tag('h2','',brief?'핵심 요약':'시사점'));
+    for(const item of m.view.insights.items) {
+      const row=tag('div','insight-row');
+      row.append(tag('strong','',item.label==='시사점' && !brief?'의미와 과제':item.label));
+      const text=brief?item.summary:item.detail;
+      if(render)row.append(render(text+' '+item.refs.map(id=>'['+id+']').join(' ')));
+      else {
+        const body=tag('p','',text);
+        for(const id of item.refs){
+          const a=tag('a','insight-source','['+id+']');a.href='#ref-'+id;body.append(a);
+        }
+        row.append(body);
+      }
+      section.append(row);
+    }
+    return section;
+  }
   function narrative(m,media) {
     const text=tag('div','answer-narrative');
-    const paragraphs=m.content.split(/\n\n+/);
+    const paragraphs=mainText(m).split(/\n\n+/);
     const positions=new Map();
     // Prefer the paper's own detailed paragraph over a summary citing the whole group.
     paragraphs.forEach((part,i)=>{
@@ -361,18 +581,220 @@
       tools.append(link('paper-public','공개 출처 ↗',paper.bibliography.url));
     parent.append(link('paper-title',title,paper.reviewURL),tools);
   }
+  function referenceMark(id) {
+    const link=tag('a','landscape-ref','['+id+']');
+    link.href='#ref-'+id;
+    return link;
+  }
+  function answerReferenceMark(id,view,citations,full) {
+    if(!view.landscape || full)return referenceMark(id);
+    const source=citations?.find(item=>item.id===id),citation=tag('button','chat-citation','['+id+']');
+    citation.type='button';citation.title=source?.label||id;
+    citation.setAttribute('aria-label','['+id+'] '+(source?.label||'근거 보기'));
+    citation.onclick=()=>{
+      const message=citation.closest('.chat-message'),evidence=message?.querySelector('.chat-evidence');
+      if(!evidence)return;
+      evidence.open=true;
+      const item=[...evidence.querySelectorAll('[data-ref]')].find(entry=>entry.dataset.ref===id);
+      (item||evidence).scrollIntoView({block:'nearest'});
+    };
+    return citation;
+  }
+  function appendReferenceMarks(parent,ids) {
+    const refs=[...new Set((Array.isArray(ids)?ids:[]).filter(id=>typeof id==='string' && id))];
+    if(!refs.length)return;
+    const marks=tag('p','landscape-citations','근거 논문 ');
+    refs.forEach((id,index)=>{
+      if(index)marks.append(document.createTextNode(' '));
+      marks.append(referenceMark(id));
+    });
+    parent.append(marks);
+  }
+  function appendReportInline(parent,value) {
+    for(const token of String(value??'').split(/(\*\*[^*\n]+\*\*|\[G\d+\])/g)) {
+      if(token.startsWith('**') && token.endsWith('**'))parent.append(tag('strong','',token.slice(2,-2)));
+      else if(/^\[G\d+\]$/.test(token))parent.append(referenceMark(token.slice(1,-1)));
+      else parent.append(document.createTextNode(token.replaceAll('**','')));
+    }
+  }
+  function appendReportRefsInline(parent,ids,usedText='') {
+    const refs=[...new Set((Array.isArray(ids)?ids:[]).filter(id=>/^G\d+$/.test(id) && !usedText.includes('['+id+']')))];
+    for(const id of refs)parent.append(document.createTextNode(' '),referenceMark(id));
+  }
+  function representativePoints(example) {
+    return [['contribution','기여점'],['originality','독창성']]
+      .filter(([key])=>typeof example?.[key]==='string'&&example[key].trim())
+      .map(([key,label])=>[label,example[key].trim()]);
+  }
+  function appendReportText(parent,value) {
+    const paragraphs=String(value??'').trim().split(/\n\s*\n+/).filter(Boolean);
+    for(const paragraph of paragraphs) {
+      const p=tag('p');appendReportInline(p,paragraph);parent.append(p);
+    }
+  }
+  function appendPaperFigures(parent,id,media,items,letterbox=false) {
+    const matching=items.filter(item=>item.c.id===id);
+    if(!matching.length)return false;
+    const gallery=tag('div','review-gallery');
+    for(const {c,f,url} of matching) {
+      const src=media ? media.get(url) : url;
+      if(!src)continue;
+      const figure=tag('figure','review-figure'),img=tag('img'),caption=tag('figcaption');
+      img.src=src;img.alt=f.caption;img.decoding='async';
+      if(!media)img.onerror=()=>figure.remove();
+      caption.append(referenceMark(c.id),document.createTextNode(' '+f.caption));
+      if(c.reviewURL) {
+        const paper=tag('a','review-paper',c.label+' ↗');
+        paper.href=c.reviewURL;paper.target='_blank';paper.rel='noopener noreferrer';
+        caption.append(paper);
+      }
+      if(letterbox){
+        const frame=tag('div','landscape-image-frame');frame.append(img);figure.append(frame,caption);
+      }else figure.append(img,caption);
+      gallery.append(figure);
+    }
+    if(!gallery.childElementCount)return false;
+    parent.append(gallery);
+    return true;
+  }
+  function landscapeReport(article,m,media) {
+    const landscape=m.view.landscape;
+    const sections=Array.isArray(landscape.sections)?landscape.sections:[];
+    const figureItems=localFigures(m),figuresShown=new Set();
+    const range=tag('section','landscape-report-range');
+    range.append(tag('h2','','I. 연구 흐름'));
+    range.append(tag('h3','','1. 범위와 분포'));
+    const scope=tag('p','landscape-scope');
+    scope.append(document.createTextNode(String(landscape.scope||'')));
+    scope.append(document.createTextNode(' '),referenceMark('G1'));
+    range.append(scope,figures(m,true));
+    range.append(tag('h3','','2. 주요 방법 계열'));
+    const methods=tag('ul','landscape-method-families');
+    for(const section of sections){
+      const family=tag('li','landscape-method-family');
+      const name=section.title||'연구 흐름';
+      family.append(tag('strong','',`(${name}${section.count===undefined?'':`: ${section.count}편`})`));
+      const branches=tag('ul','landscape-branches');
+      for(const branch of section.branches||[]){
+        const item=tag('li');
+        if(branch.text)appendReportText(item,branch.text);
+        appendReferenceMarks(item,branch.refs);
+        if(branch.note){
+          const notes=tag('ul','landscape-branch-notes'),note=tag('li');
+          appendReportText(note,'※ '+branch.note);
+          notes.append(note);item.append(notes);
+        }
+        if(item.textContent.trim())branches.append(item);
+      }
+      if(branches.childElementCount)family.append(branches);
+      methods.append(family);
+    }
+    if(methods.childElementCount)range.append(methods);
+    article.append(range);
+
+    const flows=tag('section','landscape-report-flows');
+    flows.append(tag('h2','','II. 방법론별 상세'));
+    if(sections.length) {
+      const toc=tag('nav','landscape-flow-toc');
+      toc.setAttribute('aria-label','방법론별 상세 목차');
+      const list=tag('ol');
+      sections.forEach((section,index)=>{
+        const id='landscape-flow-'+(index+1),item=tag('li'),link=tag('a','',section.title||'연구 흐름');
+        link.href='#'+id;
+        item.append(link);
+        list.append(item);
+      });
+      toc.append(list);
+      flows.append(toc);
+    }
+    const outlineSteps=[['overview','개관'],['motivation','동기'],['approach','접근'],['result','결과'],['limit','한계']];
+    sections.forEach((section,index)=>{
+      const flow=tag('section','landscape-flow'),heading=tag('h3');
+      heading.id='landscape-flow-'+(index+1);
+      heading.append(document.createTextNode((index+1)+'. '+(section.title||'연구 흐름')));
+      flow.append(heading);
+      const outline=section.outline||{};
+      const hasOutline=outlineSteps.some(([key])=>Array.isArray(outline[key])&&outline[key].length);
+      if(hasOutline){
+        const list=tag('ol','landscape-outline');
+        for(const [key,label] of outlineSteps){
+          const claims=Array.isArray(outline[key])?outline[key]:[];
+          if(!claims.length)continue;
+          const step=tag('li','landscape-outline-step');
+          step.append(tag('strong','',`(${label}) `));
+          for(const [claimIndex,claim] of claims.entries()){
+            if(claimIndex)step.append(document.createTextNode(' '));
+            if(claim?.text)appendReportInline(step,claim.text);
+            appendReportRefsInline(step,claim?.refs,claim?.text||'');
+          }
+          list.append(step);
+        }
+        flow.append(list);
+      }else{
+        const legacy=[['overview','기존 개관',section.overview,section.overview_refs],
+          ['comparison','기존 비교',section.comparison,section.refs]]
+          .filter(([, ,text])=>typeof text==='string'&&text.trim());
+        if(!legacy.length && typeof section.body==='string'&&section.body.trim())legacy.push(['body','기존 상세',section.body,section.refs]);
+        if(!legacy.length && typeof section.description==='string'&&section.description.trim())
+          legacy.push(['description','기존 설명',section.description,section.refs]);
+        if(legacy.length){
+          const list=tag('ul','landscape-outline landscape-outline-legacy');
+          for(const [,label,text,refs] of legacy){
+            const item=tag('li','landscape-outline-step');
+            item.append(tag('strong','',`(${label}) `));appendReportInline(item,text);
+            appendReportRefsInline(item,refs,text);list.append(item);
+          }
+          flow.append(list);
+        }
+      }
+      const example=section.example||{},ref=example.ref||section.representative;
+      if(example.title||example.text||ref){
+        const representative=tag('article','landscape-representative');
+        representative.append(tag('p','landscape-report-label','대표 논문'));
+        // The Elsevier reference names the paper; without one the title stands in.
+        const citation=m.citations.find(item=>item.id===ref),reference=citation?.bibliography?.text;
+        const title=tag(reference?'p':'h4',reference?'landscape-reference':'');
+        if(ref)title.append(referenceMark(ref),document.createTextNode(' '));
+        title.append(reference?document.createTextNode(reference):tag('strong','',example.title||citation?.label||'대표 논문'));
+        representative.append(title);
+        const points=representativePoints(example);
+        if(points.length){
+          const list=tag('ul','landscape-representative-points');
+          for(const [label,text] of points){
+            const item=tag('li');item.append(tag('strong','',`(${label}) `));appendReportInline(item,text);list.append(item);
+          }
+          representative.append(list);
+        }else if(example.text)appendReportText(representative,example.text);
+        if(ref && !figuresShown.has(ref) && appendPaperFigures(representative,ref,media,figureItems,true))
+          figuresShown.add(ref);
+        flow.append(representative);
+      }
+      flows.append(flow);
+    });
+    article.append(flows);
+    if(m.web)article.append(webSection(m.web));
+
+    return {figureItems,figuresShown};
+  }
   function report(m,media) {
     const article=tag('article','answer-report');
     article.append(tag('small','eyebrow','PAPER CURATION   /   KG 연구 노트'),tag('h1','',m.question));
-    article.append(tag('p','answer-meta',[m.date,m.model,m.filterLabel].filter(Boolean).join('  ·  ')),
-                   figures(m,true),narrative(m,media));
-    if(m.web)article.append(webSection(m.web));
-    if(m.citations.length)article.append(tag('h2','','참고문헌과 분석 근거'));
-    if(m.citations.some(c=>c.reviewURL))article.append(tag('p','answer-hint',
+    article.append(tag('p','answer-meta',[m.date,m.model,m.filterLabel].filter(Boolean).join('  ·  ')));
+    const flowMedia=m.view.landscape?.scope ? landscapeReport(article,m,media) : null;
+    if(!flowMedia) {
+      if(m.view.insights?.items.length)article.append(insightsBlock(m,true));
+      article.append(figures(m,true),narrative(m,media));
+      if(m.web)article.append(webSection(m.web));
+      if(m.view.insights?.items.length)article.append(insightsBlock(m,false));
+    }
+    const bibliography=tag('section',flowMedia?'landscape-bibliography':'');
+    if(m.citations.length)bibliography.append(tag('h2','',flowMedia?'참고문헌':'참고문헌과 분석 근거'));
+    if(m.citations.some(c=>c.reviewURL))bibliography.append(tag('p','answer-hint',
       '논문 제목을 누르면 Paper Curation 리뷰가 열립니다. 리뷰와 원문 텍스트는 로컬 서버에서, PDF는 Zotero에서 열립니다.'));
     for(const c of m.citations) {
       const ref=tag('section','answer-ref');ref.id='ref-'+c.id;
       ref.append(tag('b','','['+c.id+'] '));
+      if(c.group)ref.append(tag('strong','',c.group+(c.representative?' · 대표 논문':'')+' / '));
       paperLinks(ref,c);
       if(c.bibliography?.text)ref.append(tag('p','paper-details',c.bibliography.text));
       if(c.affiliations?.length) ref.append(tag('p','','서지 소속 · '+c.affiliations.join(', ')));
@@ -381,18 +803,23 @@
         d.append(tag('summary','',c.reviewURL?'인용한 리뷰 대목':'집계 근거'),tag('blockquote','',c.excerpt));
         ref.append(d);
       }
-      article.append(ref);
+      if(flowMedia && !flowMedia.figuresShown.has(c.id))appendPaperFigures(ref,c.id,media,flowMedia.figureItems,true);
+      bibliography.append(ref);
     }
+    article.append(bibliography);
     const papers=m.corpus?.length?m.corpus:m.additional;
-    if (papers?.length) {
-      article.append(tag('h2','',(m.corpus?.length?'분석 대상 전체 ':'함께 검토한 논문 ')+papers.length+'편'));
+    if (papers?.length && !flowMedia) {
+      const listTitle=(m.corpus?.length?'분석 대상 전체 ':'함께 검토한 논문 ')+papers.length+'편';
+      const appendix=flowMedia?tag('details','landscape-list'):article;
+      appendix.append(tag(flowMedia?'summary':'h2','',listTitle));
       const list=tag('ol','landscape-list');
       for (const p of papers) {
         const info=[p.group,p.sub,p.year,p.track].filter(Boolean).join(' · ');
         const li=tag('li','',info?info+' — ':'');
         paperLinks(li,p);list.append(li);
       }
-      article.append(list);
+      appendix.append(list);
+      if(flowMedia)bibliography.append(appendix);
     }
     return article;
   }
@@ -405,7 +832,17 @@
     const policy=doc.createElement('meta');policy.httpEquiv='Content-Security-Policy';
     policy.content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'";
     const mobile=doc.createElement('meta');mobile.name='viewport';mobile.content='width=device-width, initial-scale=1';
-    const css=Array.from(document.querySelector('#answerStyles').sheet.cssRules).map(r=>r.cssText).join('\n');
+    const style=document.querySelector('#answerStyles');
+    let css;
+    try {
+      css=Array.from(style.sheet.cssRules).map(r=>r.cssText).join('\n');
+    } catch {
+      // Read only our local stylesheet when the browser denies access to cssRules.
+      const response=await fetch(style.href,{mode:'same-origin',redirect:'error',signal:AbortSignal.timeout(8000)});
+      if(!response.ok || !response.headers.get('Content-Type')?.startsWith('text/css'))
+        throw new Error('답변 서식을 읽지 못했습니다. 화면을 새로고침한 뒤 다시 저장해 주세요.');
+      css=await response.text();
+    }
     doc.head.append(policy,mobile,tag('style','',css));doc.body.append(report(m,media));
     download(new Blob(['<!doctype html>\n',doc.documentElement.outerHTML],{type:'text/html;charset=utf-8'}),filename(m)+'.html');
     return items.length ? 'HTML 저장 · 리뷰 그림 '+media.size+'개 포함'+
@@ -439,9 +876,10 @@
     return response;
   }
   async function hwpx(m) {
-    const images=[];
-    for(const [index,fig] of m.view.figures.entries()) {
-      const chart=diagram(fig);
+    // The figures on screen, in the same order: one made online, then the SVG diagrams under 오프라인 · SVG.
+    const images=m.extra?[{kind:'online',provider:m.extra.provider,png:await raster(m.extra.src)}]:[];
+    for(const [index,fig] of (drawsSVG()?m.view.figures:[]).entries()) {
+      const chart=diagram(fig,true);
       for(const el of chart.querySelectorAll('text')) {
         // Only the document builder knows final reference numbers. Cite in the editable caption.
         el.textContent=el.textContent.replace(/\s*\[G\d+\]/g,'');
@@ -450,7 +888,6 @@
       const png=await raster('data:image/svg+xml;charset=utf-8,'+encodeURIComponent(xml));
       images.push({kind:'local',index,png});
     }
-    if(m.extra)images.push({kind:'online',provider:m.extra.provider,png:await raster(m.extra.src)});
     const response=await post('hwpx',{answer_id:m.answerId,images});
     download(await response.blob(),filename(m)+'.hwpx');
     return '한글 초안 저장 · 확인이 필요한 항목 '+(response.headers.get('X-Review-Count')||0)+'건';
@@ -458,7 +895,23 @@
 
   function mount(m,scopeText) {
     const wrap=tag('section','answer-tools');
+    async function run(label,fn) {
+      if(m.busy)return;
+      m.busy=true;m.notice=label;m.repaint();
+      try {m.notice=await fn();} catch(e) {m.notice=e.message||'요청을 처리하지 못했습니다.';}
+      finally {m.busy=false;m.repaint();}
+    }
+    const illustrate=engine=>run(figureTool[engine]+' 그림을 만들고 있습니다. '+
+      (engine==='banana'?'1분 안팎이':'수십 초가')+' 걸립니다.',async()=>{
+      const response=await post('figure',{answer_id:m.answerId,engine,allow_online:true});
+      const img=await response.json();
+      if(!['image/png','image/svg+xml'].includes(img.mime))throw new Error('지원하지 않는 그림입니다.');
+      m.extra={src:'data:'+img.mime+';base64,'+img.content,provider:img.provider};
+      return img.provider==='GPT Image'?'Paper Banana 실패 후 GPT Image로 생성했습니다.':img.provider+' 그림을 추가했습니다. 저장 파일에도 포함됩니다.';
+    });
     function paint() {
+      // Once the SVG diagrams are drawn, the note on how to see them is done.
+      if(m.notice===fileNotice && drawsSVG())m.notice='';
       wrap.replaceChildren();
       const bar=tag('div','answer-bar');
       if(m.corpus?.length) bar.append(button('분석 논문 '+m.corpus.length+'편 CSV ↓',()=>corpusCSV(m),'answer-csv'));
@@ -471,12 +924,6 @@
       if(n) save.title='인용한 논문의 리뷰 그림 '+n+'개 포함';
       bar.append(button('크게 보기 ↗',()=>preview(m),'answer-expand'),save);
       const status=tag('p','answer-state',m.notice||'');status.setAttribute('role','status');
-      async function run(label,fn) {
-        if(m.busy)return;
-        m.busy=true;m.notice=label;m.repaint();
-        try {m.notice=await fn();} catch(e) {m.notice=e.message||'요청을 처리하지 못했습니다.';}
-        finally {m.busy=false;m.repaint();}
-      }
       if(m.answerId){
         const h=button('한글 HWPX ↓',()=>run('센터 서식으로 한글 초안 작성 중…',()=>hwpx(m)),'answer-hwpx');
         h.disabled=!!m.busy;bar.append(h);
@@ -485,16 +932,10 @@
       if(m.answerId) {
         const details=tag('details','answer-online'), request=tag('div','answer-request');
         details.dataset.busy=String(!!m.busy);
-        const generate=button('전송하고 생성',()=>{
+        const generate=button(m.extra?'다시 생성':'전송하고 생성',()=>{
           const engine=figureMode();
           if(engine==='offline' || !navigator.onLine || !details.open)return;
-          run('온라인 그림 생성 중…',async()=>{
-            const response=await post('figure',{answer_id:m.answerId,engine,allow_online:true});
-            const img=await response.json();
-            if(!['image/png','image/svg+xml'].includes(img.mime))throw new Error('지원하지 않는 그림입니다.');
-            m.extra={src:'data:'+img.mime+';base64,'+img.content,provider:img.provider};
-            return img.provider==='GPT Image'?'Paper Banana 실패 후 GPT Image로 생성했습니다.':'그림을 추가했습니다. 저장 파일에도 포함됩니다.';
-          });
+          illustrate(engine);
         });
         request.append(tag('p'),generate);
         details.append(tag('summary'),request);
@@ -512,7 +953,19 @@
       if(scopeText) wrap.append(scopeText);
       wrap.append(figures(m,false));
     }
-    m.repaint=paint;paint();return wrap;
+    m.repaint=wrap.paintAnswer=paint;paint();
+    // Decided once, when the answer first appears: switching methods later never sends answers in bulk.
+    if(m.answerId && m.figureAuto===undefined) {
+      const engine=figureMode();
+      m.figureAuto=engine!=='offline' && navigator.onLine && !m.extra && !m.fileContext?.length &&
+        !(m.citations||[]).some(c=>c.kind==='file');
+      if(m.figureAuto)illustrate(engine);
+      else if(engine!=='offline' && navigator.onLine && !m.extra){
+        m.notice=fileNotice;
+        paint();
+      }
+    }
+    return wrap;
   }
-  window.KGAnswers={mount,webSection};
+  window.KGAnswers={mount,webSection,insightsBlock,mainText,representativePoints};
 })();

@@ -21,7 +21,8 @@ MAX_EXPORT = 10_000_000
 
 
 class AnswerService:
-    def __init__(self):
+    def __init__(self, *, papers_root=None):
+        self.papers_root = papers_root
         self.answers = OrderedDict()
         self.lock = threading.Lock()
         self.workers = threading.BoundedSemaphore(2)
@@ -69,7 +70,7 @@ class AnswerService:
                 elif (item.get("kind") != "local" or type(item.get("index")) is not int or
                       not 0 <= item["index"] < len(result["presentation"]["figures"])):
                     raise ValueError
-            content, count = answer_export.render(question, result, images)
+            content, count = answer_export.render(question, result, images, papers_root=self.papers_root)
             return BridgeResponse(200, content, {"Content-Type":"application/hwp+zip",
                 "Content-Disposition":'attachment; filename="KG-answer.hwpx"', "X-Review-Count":str(count)})
         except answer_export.OutputError as exc:
@@ -78,7 +79,8 @@ class AnswerService:
             return json_error(504, "자료 생성 시간이 초과됐습니다. 자동으로 재요청하지 않았습니다.")
         except Exception:
             if path.endswith("/figure"):
-                return json_error(502, "온라인 그림을 생성하거나 검증하지 못했습니다. 기본 표와 도식은 그대로 유지됩니다.")
+                return json_error(502, "온라인 그림을 생성하거나 검증하지 못했습니다. 다시 생성하거나 그림 방식을 "
+                                       "오프라인 · SVG로 바꾸면 기본 도식이 보입니다.")
             return json_error(422, "한글 파일을 만들지 못했습니다. 첨부 그림과 답변 형식을 확인해 주세요.")
         finally:
             self.workers.release()

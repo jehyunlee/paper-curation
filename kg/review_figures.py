@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 import hashlib
+import io
 from pathlib import Path
 import re
 from urllib.parse import quote, unquote
@@ -54,15 +55,27 @@ def _paper_captions(path):
     return {m[2].lower():m[1] for m in re.finditer(pattern,text)}
 
 
-def _candidates(corpus, ref, question, passage):
+def review_path(papers_root, slug):
+    """Resolve the same canonical review for chat retrieval and document export."""
+    if (not isinstance(slug, str) or not slug or slug.startswith((".", "_"))
+            or any(char in slug for char in ("/", "\\", "\x00"))):
+        return None, None
+    directory = (papers_root / slug).resolve()
+    path = (directory / "review.md").resolve()
+    if not directory.is_relative_to(papers_root) or not path.is_relative_to(directory):
+        return None, None
+    return path, "/papers/" + quote(slug, safe="") + "/index.html"
+
+
+def _candidates(papers_root, ref, question, passage):
     match = re.fullmatch(r"/papers/([^/]+)/index\.html",ref.get("url",""))
     if not match:
         return []
     slug = unquote(match[1])
-    review, url = corpus._review_path({"slug":slug})
+    review, url = review_path(papers_root, slug)
     if not review or url!=ref["url"] or review.name!="review.md":
         return []
-    directory = corpus.papers_root / slug
+    directory = papers_root / slug
     images = directory / "figures"
     if directory.is_symlink() or images.is_symlink() or (directory/"review.md").is_symlink():
         return []
@@ -97,6 +110,45 @@ def _candidates(corpus, ref, question, passage):
     return sorted(found.values(),key=lambda c:-c[0])
 
 
+def section_figure(papers_root, refs, title, passage, representative, seen):
+    """Find one distinct, decodable figure from the chapter's own reviews.
+
+    Re-read the local reviews independently of the HTML gallery's size budget.
+    Neither the browser nor the model selects a filesystem path.
+    """
+    from PIL import Image
+
+    ranked = []
+    for ref in refs:
+        if ref.get("kind") != "paper" or not ref.get("url"):
+            continue
+        try:
+            candidates = _candidates(papers_root, ref, title, passage)
+        except (OSError, ValueError, RuntimeError):
+            continue
+        for score, path, info in candidates:
+            ranked.append((ref["id"] == representative, score, ref["id"], path, info))
+    for _, _, key, path, info in sorted(ranked, key=lambda item:item[:2], reverse=True):
+        try:
+            with path.open("rb") as stream:
+                data = stream.read(info["size"]+1)
+            if len(data) != info["size"]:
+                continue
+            digest = hashlib.sha256(data).digest()
+            if digest in seen:
+                continue
+            with Image.open(io.BytesIO(data), formats=["PNG","JPEG","WEBP"]) as pic:
+                if pic.width * pic.height > 40_000_000 or getattr(pic,"is_animated",False):
+                    continue
+                pic.load()
+                size = pic.size
+        except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+            continue
+        seen.add(digest)
+        return key, info["caption"], data, path.suffix.lower(), size
+    return None
+
+
 def enrich(corpus, question, answer, citations):
     """Reserve coverage across papers before adding more illustrations per paper."""
     passages = defaultdict(list)
@@ -108,7 +160,7 @@ def enrich(corpus, question, answer, citations):
         if ref["kind"]!="paper" or not ref.get("url"):
             continue
         try:
-            picks = _candidates(corpus,ref,question," ".join(passages[ref["id"]]))
+            picks = _candidates(corpus.papers_root,ref,question," ".join(passages[ref["id"]]))
         except (OSError,ValueError):
             continue
         for rank, (score,path,info) in enumerate(picks[:4]):

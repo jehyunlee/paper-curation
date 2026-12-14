@@ -7,7 +7,9 @@ import hashlib
 import importlib.util
 import json
 import math
+import re
 import sys
+import unicodedata
 
 from lib.text_providers import DEFAULT_MODELS, TextProviderError, generate_structured, output_token_bound
 
@@ -74,6 +76,28 @@ def _estimate(request):
     return estimate, "estimated cost exceeds max_cost_usd" if estimate > cap else None
 
 
+_EMPHASIS = re.compile(r"\*\*|__|`")
+_SPACE = re.compile(r"\s+")
+
+
+def _plain(text):
+    """The words of `text` without the formatting a model drops when it copies a passage: the Unicode
+    composition, markdown emphasis markers and the length of whitespace (a line break, a doubled space)."""
+    return _SPACE.sub(" ", _EMPHASIS.sub("", unicodedata.normalize("NFC", text))).strip()
+
+
+def quoted(quote, text):
+    """True when `quote` is a passage of `text`: as given, as the decoded content of a JSON string in it, or
+    with the same words once formatting is set aside. Evidence facts are serialized as JSON and a model copies
+    a string's content unescaped (`"term"` for `\\"term\\"`); a review's `**Gap**:` copied as `Gap:` or a
+    title's doubled space copied once is the same passage too. The KG chat service applies the same rule."""
+    encoded = json.dumps(quote, ensure_ascii=False)[1:-1]
+    if quote in text or encoded in text:
+        return True
+    plain, source = _plain(quote), _plain(text)
+    return bool(plain) and (plain in source or _plain(encoded) in source)
+
+
 def _validate_claims(data, sources):
     if not isinstance(data, dict) or not isinstance(data.get("status"), str) or data["status"] not in {"completed", "insufficient-data"}:
         raise TextProviderError("provider returned invalid evidence status")
@@ -87,7 +111,7 @@ def _validate_claims(data, sources):
     for claim in claims:
         if not isinstance(claim, dict) or not all(isinstance(claim.get(k), str) and claim[k] for k in ("text", "source_id", "quote")):
             raise TextProviderError("provider returned unsupported claims payload")
-        if claim["source_id"] not in index or claim["quote"] not in index[claim["source_id"]]:
+        if claim["source_id"] not in index or not quoted(claim["quote"], index[claim["source_id"]]):
             raise TextProviderError("provider returned unsupported citation")
     return claims
 

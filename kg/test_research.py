@@ -20,6 +20,7 @@ class ResearchTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
+        self.enterContext(patch.object(chat_models, "GENERATION_ERROR_LOG", root / "generation.jsonl"))
         self.kg = root / "kg"
         self.kg.mkdir()
         self.papers = root / "docs" / "papers"
@@ -104,6 +105,15 @@ class ResearchTests(unittest.TestCase):
         s, _, info = self.retrieve("Example Lab의 solar energy 연구 현황")
         self.assertEqual(info["institution"], "Example Lab")
         self.assertEqual([p["title"] for p in s[1:]], ["Solar energy research"])
+        # A request verb is not a subject; it used to filter out every paper of the institution.
+        for question in ("Example Lab의 연구 현황을 정리해줘", "Example Lab의 연구 현황을 요약해 주세요",
+                         "Example Lab의 solar 연구 동향을 보여줄래"):
+            with self.subTest(question=question):
+                s, _, info = self.retrieve(question)
+                self.assertEqual(info["retrieval"], "institution-survey")
+                self.assertEqual([p["title"] for p in s[1:]], ["Solar energy research"])
+        self.assertEqual(research._intent(self.service.corpus._view({}), "Example Lab의 단백질 분해 연구 현황을 정리해줘",
+                                          None)[2], {"단백질", "분해"})
         self.assertEqual(self.retrieve("Google의 논문은 몇 편인가요?")[2]["retrieval"], "whole-kg-keyword-and-neighbours")
 
     def test_no_match_does_not_substitute_an_unrelated_article_or_call_model(self):

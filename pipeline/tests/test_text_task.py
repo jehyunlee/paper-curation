@@ -38,6 +38,38 @@ class TextTaskTests(unittest.TestCase):
             result = run(self.request, execute=True)
         self.assertEqual(result["status"], "failed")
 
+    def test_a_quote_of_json_string_content_is_exact_in_either_form(self):
+        from text_task import quoted
+        facts = '{"essence": "모델별로 \\"conservatism-as-abstention\\" 양상과 C:\\\\data의 줄\\n바꿈"}'
+        for quote in ('모델별로 "conservatism-as-abstention" 양상', '모델별로 \\"conservatism-as-abstention\\"',
+                      'C:\\data의 줄\n바꿈', '"essence": '):
+            with self.subTest(quote=quote):
+                self.assertTrue(quoted(quote, facts))
+        for quote in ('"conservatism-as-abstention"이라는', '"essence": "모델별로 "conservatism', 'C:\\data의 줄 바꿈'):
+            with self.subTest(quote=quote):
+                self.assertFalse(quoted(quote, facts))
+        request = {**self.request, "sources": [{"id": "one", "title": "One", "text": facts}]}
+        payload = {"data": {"status": "completed", "claims": [
+            {"text": "fact", "source_id": "one", "quote": '"conservatism-as-abstention" 양상'}]}}
+        with patch("text_task.generate_structured", return_value=payload):
+            self.assertEqual(run(request, execute=True)["status"], "completed")
+
+    def test_a_quote_with_only_formatting_set_aside_is_the_same_passage(self):
+        import unicodedata
+        from text_task import quoted
+        review = ("- **Gap**: GNN은 효율적이지만\n모호한 사례에서  신뢰성이 낮다. "
+                  + unicodedata.normalize("NFD", "검증 한계") + ' {"label": "Seeing or  Rationalizing?"}')
+        # Emphasis markers dropped, a line break or doubled space copied as one space, the other Unicode form.
+        for quote in ("Gap: GNN은 효율적이지만 모호한 사례에서 신뢰성이 낮다.", "효율적이지만 모호한", "검증 한계",
+                      "**Gap**: GNN은", "Seeing or Rationalizing?", '"label": "Seeing or Rationalizing?"'):
+            with self.subTest(quote=quote):
+                self.assertTrue(quoted(quote, review))
+        self.assertTrue(quoted(unicodedata.normalize("NFD", "신뢰성이 낮다"), review))
+        # Other words, a passage stitched across a gap, or nothing but formatting are not a passage.
+        for quote in ("GNN은 효율적이며 모호한", "Gap: GNN은 … 신뢰성이 낮다.", "효율적이지만 신뢰성이", "`"):
+            with self.subTest(quote=quote):
+                self.assertFalse(quoted(quote, review))
+
     def test_plan_hash_matches_execution_provenance_input(self):
         payload = {"data": {"status": "completed", "claims": [{"text": "fact", "source_id": "one", "quote": "Supported fact."}]},
                    "provenance": {"input_sha256": "placeholder"}}

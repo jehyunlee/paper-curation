@@ -43,6 +43,41 @@ class ReferenceTests(unittest.TestCase):
             self.assertNotIn("Smith", str(paper))
             self.assertFalse(paper["bibliography"]["url"])
 
+    def test_elsevier_reference_forms(self):
+        def entry(folder, review, zotero=None, **paper):
+            folder.mkdir(parents=True)
+            (folder / "review.md").write_text("---\n" + review + "---\n")
+            if zotero is not None:
+                (folder / "bibliography.json").write_text(json.dumps(dict(zotero=zotero)))
+            return paper_refs.bibliography(folder, dict(label="x", **paper), {}, None)["text"]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            people = "authors:\n  - Alice Jones\n  - Bo Kim 외 12명\n  - Carol Lee\ndate: '2026-12-02'\n"
+            main = entry(root / "main", "title: Main Paper\n" + people, publication="NeurIPS · 본회의")
+            self.assertEqual(main, "A. Jones, B. Kim, et al., Main Paper, in: Advances in Neural Information "
+                                   "Processing Systems, 2026.")
+            # A screening label is never printed; the OpenReview venue names the track or workshop.
+            track = entry(root / "track", "title: Track Paper\n" + people,
+                          dict(itemType="conferencePaper", extra="Venue: NeurIPS 2026 Evaluations and Datasets Track poster"),
+                          publication="NeurIPS · 발표 미확인")
+            self.assertIn(", in: Advances in Neural Information Processing Systems (Evaluations and Datasets Track), "
+                          "2026.", track)
+            workshop = entry(root / "ws", "title: Workshop Paper\n" + people,
+                             dict(itemType="conferencePaper", extra="Venue: NeurIPS 2026 Workshop AI4Science poster\n"
+                                  "Workshop: AI for Science: Verification"), publication="NeurIPS · 투고·심사")
+            self.assertTrue(workshop.endswith(", in: NeurIPS Workshop on AI for Science: Verification, 2026."))
+            for text in (main, track, workshop):
+                self.assertNotRegex(text, r"[가-힣]")
+            journal = entry(root / "journal", "title: Journal Paper\nauthors:\n  - Alice Jones\ndate: '2024'\n",
+                            dict(itemType="journalArticle", title="Journal Paper", publicationTitle="Nature",
+                                 volume="630", pages="493-500", DOI="10.1038/s41586-024-07487-w"))
+            self.assertEqual(journal, "A. Jones, Journal Paper, Nature 630 (2024) 493–500. "
+                                      "https://doi.org/10.1038/s41586-024-07487-w.")
+            preprint = entry(root / "preprint", "title: Preprint Paper\nauthors:\n  - Alice Jones 등\ndate: '2025'\n"
+                             "arxiv: '2503.17407'\n", dict(itemType="preprint", title="Preprint Paper"))
+            self.assertEqual(preprint, "A. Jones et al., Preprint Paper, arXiv:2503.17407 (2025).")
+
     def test_only_canonical_public_identifiers(self):
         for u in [
             "file:///tmp/report",
