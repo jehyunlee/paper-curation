@@ -419,8 +419,18 @@ def main():
         status = snapshots.freshness(args.output.resolve(), args.index, args.db)
         print(json.dumps({"status": status}))
         return int(status != "fresh")
+    try:
+        previous = snapshots.resolve(args.output.resolve())
+    except (ValueError, OSError):
+        previous = None
     path = snapshots.publish(args.output, args.index, args.db, build, write_snapshot, force=not args.refresh)
     print((path / "metadata.json").read_text(encoding="utf-8"))
+    if path != previous:
+        if __package__:
+            from . import quality_checks
+        else:
+            import quality_checks
+        quality_checks.report(args.output, args.index.parent)
     return 0
 
 

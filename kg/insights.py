@@ -7,9 +7,9 @@ import json
 import re
 
 if __package__:
-    from . import answer_text
+    from . import answer_text, claim_evidence
 else:
-    import answer_text
+    import answer_text, claim_evidence
 
 LABELS = {"trend": "전체 흐름", "case": "주목할 사례", "implication": "시사점"}
 CITATION = re.compile(r"\[G\d+\]")
@@ -93,6 +93,8 @@ def prompt(request, claims):
         "trend는 그 논점을 첫 문장에 쓰고 서로 다른 분야의 근거를 비교한다. 두 연구를 차례로 소개하지 않는다. "
         f"{contrast}"
         "summary와 detail 양쪽에 그 연구의 실제 이름 또는 구체적 과제를 명시. 자료에 없으면 예외라고 단정하지 않는다. "
+        "관찰 결과가 상반되면 평가 조건이나 비교 대상이 같은지 먼저 밝힌다. 원인 추정은 가설로 표시한다. "
+        "각 수치와 지표, 비교 대상은 같은 근거 문장 안에 있는 조합만 사용한다. "
         "implication은 case의 근거를 다시 인용하고 그 결과를 고려하면 무엇을 다르게 평가해야 하는지 제안. "
         "각 항목의 summary는 주체가 있는 55자 이내의 독립적인 요점. detail은 같은 논점을 구체적으로 풀어 쓴 쉬운 두 문장. "
         "명사를 길게 나열하지 말고 독자가 앞 문단을 안 봐도 이해하도록 쓸 것. 최초·유일·최고·변곡점 등 과장 금지. "
@@ -150,6 +152,10 @@ def validate(raw, cards):
         source = " ".join(" ".join(cards[i]["titles"]) + " " + cards[i]["text"] for i in chosen)
         summary, detail = (" ".join(row[k].split()) for k in ("summary", "detail"))
         text = summary + " " + detail
+        # A value appearing in some card does not establish its metric or direction.
+        evidence = {i: cards[i]["text"] for i in chosen}
+        if any(claim_evidence.evidence(part, evidence) is None for part in (summary, detail)):
+            raise ValueError("unsupported synthesis measurement")
         if (
             not 3 <= len(summary) <= 110
             or not 8 <= len(detail) <= 560

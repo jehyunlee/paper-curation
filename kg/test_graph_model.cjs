@@ -100,6 +100,42 @@ test('strict mode drops uncertain links and unmarked related papers, retaining n
   assert.deepEqual(filtered.data.edges.filter(e=>e.relation==='related_paper').map(e=>e.source),['p2']);
   assert.ok(filtered.nodes.has('p4'));
 });
+test('answer neighbours distinguish citation direction and withhold uncertain claims',()=>{
+  const graph=M.index({metadata:{snapshot_id:'v1'}, nodes:[
+    ...nodes.slice(1), {...nodes[0],id:'preprint',work_id:'w1'}, {...nodes[0],work_id:'w1'},
+    {id:'p3',kind:'paper',label:'Later'}, {id:'p4',kind:'paper',label:'Disputed'},
+    {id:'p5',kind:'paper',label:'Neighbour'}
+  ], edges:[
+    ...edges, {source:'p1',target:'p4',relation:'related_paper',direction_status:'conflicting_directions'},
+    {source:'p1',target:'p5',relation:'related_paper',direction_status:'neutral'},
+    {source:'p1',target:'p2',relation:'related_paper',direction_status:'supported'},
+    {source:'p1',target:'p2',relation:'cites'}, {source:'p3',target:'p1',relation:'cites'},
+    {source:'p1',target:'preprint',relation:'cites'}
+  ]});
+  const query={node_id:'p1',snapshot_id:'v1'};
+  const enabled={kinds:filters.kinds,relations:new Set(graph.data.edges.map(e=>e.relation))};
+  const result=M.relatedPapers(graph,query,enabled);
+  assert.deepEqual(result,[
+    {node_id:'p2',label:'Scientific teams',relation:'근거 논문이 인용한 연구',kind:'paper'},
+    {node_id:'p3',label:'Later',relation:'근거 논문을 인용한 연구',kind:'paper'},
+    {node_id:'p5',label:'Neighbour',relation:'관련 논문',kind:'paper'},
+    {node_id:'p4',label:'Disputed',relation:'관련 논문 · 방향 보류',kind:'paper'},
+  ]);
+  assert.deepEqual(M.relatedPapers(graph,{...query,snapshot_id:'v0'},enabled),[]);
+  assert.deepEqual(M.relatedPapers(graph,{...query,node_id:'a1'},enabled),[]);
+  assert.deepEqual(M.relatedPapers(graph,query,{...enabled,kinds:new Set()}),[]);
+  assert.deepEqual(M.relatedPapers(graph,query,{...enabled,relations:new Set(['cites'])}),result.slice(0,2));
+  assert.deepEqual(M.relatedPapers(M.restrict(graph,{trusted:true}),query,enabled),result.slice(0,3));
+});
+test('answer neighbours bound large lists and avoid exposing mutable graph data',()=>{
+  const papers=Array.from({length:12},(_,i)=>({id:'p'+i,kind:'paper',label:'Paper '+i}));
+  const graph=M.index({metadata:{snapshot_id:'v1'},nodes:papers,
+    edges:papers.slice(1).map(p=>({source:'p0',target:p.id,relation:'related_paper',direction_status:'neutral'}))});
+  const result=M.relatedPapers(graph,{node_id:'p0',snapshot_id:'v1'},{kinds:filters.kinds,relations:new Set(['related_paper'])});
+  assert.equal(result.length,5);
+  result[0].label='Changed';
+  assert.equal(graph.nodes.get('p1').label,'Paper 1');
+});
 test('shortest path respects kinds, allowed edge labels and both orientations',()=>{
   const path=M.pathBetween(idx,'p2','a1',filters);
   assert.deepEqual(path.map(s=>s.to),['i1','p1','a1']);

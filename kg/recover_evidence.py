@@ -1,12 +1,15 @@
-"""Offline, read-only triage for author order and relation chronology.
+"""Offline, read-only triage for DOI conflicts, bylines, affiliations and chronology.
 
 python -B -m kg.recover_evidence
 python -B -m kg.recover_evidence --report .cache/kg-maintenance/recovery.json
+
+The private report groups related pending assertions into review cases. Its
+pending_indexes are zero-based. No case changes the registry or bibliography.
 """
 from __future__ import annotations
 
 import argparse
-from collections import Counter
+from collections import Counter, defaultdict
 from datetime import datetime
 import hashlib
 import io
@@ -22,11 +25,18 @@ def _title(label):
 
 
 def local_source(folder, slug, paper):
+    """Never use a disputed paper to validate a byline or publication date."""
+    if not paper or paper.get("doi_status") == "conflict":
+        return None
+    return _matched_source(folder, slug, paper)
+
+
+def _matched_source(folder, slug, paper):
     """Require agreement between the catalog, original extraction and sidecar.
 
     Neither an author list nor a DOI in a sidecar independently proves identity.
     """
-    if (not folder or not paper or paper.get("doi_status") == "conflict" or not slug
+    if (not folder or not paper or not slug
             or Path(slug).name != slug or slug.startswith((".", "_"))):
         return None
     base = Path(folder) / slug
@@ -125,12 +135,79 @@ _REVIEW_DIRECTION = {
     "chronology_conflict": "inspect_claim_and_chronology",
 }
 
+# Order reflects verification dependencies. Identity comes before byline
+# and relationship checks. Group repeated assertions under a single decision.
+_GUIDE = {
+    "recheck_paper_identity": "색인 제목·본문 해시·서지 파일을 재대조한 후 원문 DOI를 확인하세요.",
+    "check_repository_version": "Zenodo의 전체 버전 DOI와 개별 버전 DOI를 대조하고 인용한 버전을 확인하세요.",
+    "check_multiple_identifiers": "원문 첫 페이지에서 해당 논문 DOI와 다른 논문·자료의 DOI를 구분하세요.",
+    "verify_paper_identifiers": "양쪽 논문의 색인 ID와 DB의 연결 대상을 대조하세요.",
+    "check_original_byline": "원문 저자란과 DB의 저자 순번을 대조하세요. 순번만으로 소속을 다른 저자에게 옮기지 마세요.",
+    "inspect_relation_deposit": "연결 근거의 원본 레코드를 확인하세요.",
+    "inspect_bidirectional_claims": "두 논문 간 방향 주장을 모두 검토하세요. 날짜만으로 한쪽을 채택할 수 없습니다.",
+    "inspect_claim_and_chronology": "관계 설명의 선후 주장과 두 논문의 공개 시점이 일치하는지 확인하세요.",
+    "verify_both_first_posting_dates": "두 논문 모두 최초 공개일을 확인하세요. 프리프린트와 출판일을 섞지 마세요.",
+    "verify_publication_dates": "두 논문의 발행일 범위가 겹치면 더 정밀한 발행일이 필요합니다.",
+    "verify_author_institution_deposit": "해당 논문의 저자 ID와 소속 표식을 대조하세요. 동명이인과 약어를 확인하세요.",
+}
 
-def triage(graph, findings, integrity_errors):
+
+def _doi_conflicts(graph, index):
+    """Report competing identifiers without granting them verified status."""
+    from pipeline.lib.doi import clean_doi
+    from pipeline.lib.doi_status import _header_dois
+
+    slugs = {n["slug"] for n in graph["nodes"] if n["kind"] == "paper" and n.get("doi_status") == "conflict"}
+    if not slugs:
+        return
+    papers = defaultdict(list)
+    if index:
+        for row in json.loads(index.read_bytes()):
+            if isinstance(row, dict) and row.get("slug"):
+                slug = unicodedata.normalize("NFC", str(row["slug"])).strip()
+                if slug in slugs:
+                    papers[slug].append(row)
+    for slug in sorted(slugs):
+        item = dict(issue="doi_conflict", slug=slug, action="recheck_paper_identity")
+        records = papers[slug]
+        if len(records) == 1 and records[0].get("doi_status") == "conflict":
+            source = _matched_source(index.parent, slug, records[0])
+            if source:
+                catalog = clean_doi(str(source["catalog_doi"] or "")).casefold()
+                deposit = clean_doi(str(source["zotero"].get("DOI") or "")).casefold()
+                front = source["header"]
+                found = _header_dois(front[:2500].rpartition("\n")[0] if len(front) > 2500 else front)
+                item.update(catalog_doi=catalog, sidecar_doi=deposit, header_dois=sorted(found),
+                            text_sha256=source["sha256"])
+                if catalog and found and found != {catalog}:
+                    item["action"] = "check_multiple_identifiers"
+                    if found == {deposit} and all(re.fullmatch(r"10\.5281/zenodo\.\d+", doi)
+                                                  for doi in (catalog, deposit)):
+                        item["action"] = "check_repository_version"
+        yield item
+
+
+def _review_queue(pending):
+    groups = defaultdict(list)
+    for i, item in enumerate(pending):
+        papers = {item["slug"]}
+        if item.get("target"):
+            papers.add(item["target"])
+        groups[item["action"], tuple(sorted(papers))].append(i)
+    priority = {action: i for i, action in enumerate(_GUIDE)}
+    ordered = sorted(groups, key=lambda key: (priority[key[0]], -len(groups[key]), key[1]))
+    return [dict(action=action, papers=list(papers), pending_indexes=groups[action, papers])
+            for action, papers in ordered]
+
+
+def triage(graph, findings, integrity_errors, *, index=None):
     """Count assertions, not distinct authors, papers or pairs."""
-    confirmed, pending = [], []
+    confirmed, pending = [], list(_doi_conflicts(graph, index))
+    positions = {}
     for edge in graph["edges"]:
-        if edge["relation"] == "author_affiliated_with":
+        if edge["relation"] == "authored":
+            positions[edge["source"].removeprefix("paper:"), edge.get("author_order")] = edge["target"]
+        elif edge["relation"] == "author_affiliated_with":
             for slug, ref in edge["papers"].items():
                 for proof in ref.get("order_evidence", []):
                     confirmed.append(dict(issue="affiliation_order_mismatch", slug=slug,
@@ -146,11 +223,16 @@ def triage(graph, findings, integrity_errors):
         action = _ACTIONS[issue]
         if issue == "direction_held":
             action = _REVIEW_DIRECTION.get(finding.get("reason"), action)
-        pending.append(dict(action=action, **{k: v for k, v in finding.items() if k not in {"index", "db"}}))
+        item = dict(action=action, **{k: v for k, v in finding.items() if k not in {"index", "db"}})
+        if issue in {"affiliation_held", "affiliation_order_mismatch", "ambiguous_affiliation"}:
+            item["author_at_position"] = positions.get((item["slug"], item["position"]))
+            item["affiliation_status"] = "kept_by_id" if issue == "affiliation_order_mismatch" else "held"
+        pending.append(item)
     for items in (confirmed, pending):
         items.sort(key=lambda item: (item["slug"], item["issue"], json.dumps(item, sort_keys=True)))
     after = Counter(item["issue"] for item in pending)
     resolved = Counter(item["issue"] for item in confirmed)
+    queue = _review_queue(pending)
     summary = dict(papers=sum(n["kind"] == "paper" for n in graph["nodes"]),
                    integrity_errors=integrity_errors, warnings=len(graph["metadata"]["warnings"]),
                    before=dict(after + resolved), confirmed=dict(resolved), remaining=dict(after),
@@ -158,9 +240,11 @@ def triage(graph, findings, integrity_errors):
                                               if i["issue"] == "affiliation_order_mismatch"}),
                    confirmed_direction=dict(Counter(i["proof"]["previous"] for i in confirmed
                                                     if i["issue"] == "direction_held")),
-                   actions=dict(Counter(i["action"] for i in pending)))
+                   actions=dict(Counter(i["action"] for i in pending)),
+                   review_cases=len(queue), cases_by_action=dict(Counter(case["action"] for case in queue)))
     return dict(report_type="paper-curation-kg-recovery", schema_version=1,
-                summary=summary, confirmed=confirmed, pending=pending)
+                summary=summary, confirmed=confirmed, pending=pending, review_queue=queue,
+                guide={k: v for k, v in _GUIDE.items() if k in summary["actions"]})
 
 
 def main(argv=None):
@@ -172,6 +256,7 @@ def main(argv=None):
     parser.add_argument("--index", type=Path, default=audit.builder.INDEX)
     parser.add_argument("--db", type=Path, default=audit.builder.DB)
     parser.add_argument("--report", type=Path, help="New private JSON report outside served directories")
+    parser.add_argument("--strict", action="store_true", help="Also fail when any review case remains")
     args = parser.parse_args(argv)
     try:
         if args.report and args.report.exists():
@@ -187,14 +272,15 @@ def main(argv=None):
         graph = audit.builder.build(args.index, args.db, findings=findings)
         before = len(findings)
         audit.check_graph(graph, args.db, findings)
-        report = triage(graph, findings, len(findings) - before)
+        report = triage(graph, findings, len(findings) - before, index=args.index)
         if dest:
             audit.write_report(dest, report)
     except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
         print(json.dumps({"error": "recovery_failed", "type": type(exc).__name__}))
         return 2
     print(json.dumps(report["summary"], sort_keys=True))
-    return int(bool(report["summary"]["integrity_errors"] or report["summary"]["warnings"]))
+    return int(bool(report["summary"]["integrity_errors"] or report["summary"]["warnings"]
+                    or args.strict and report["pending"]))
 
 
 if __name__ == "__main__":

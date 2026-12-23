@@ -63,6 +63,8 @@ const live=survey || compare || landscape || process.argv.includes('--live-local
       const waiting=mode==='pending';
       // The same four providers the server publishes; which ones run is the server's answer alone.
       const offline=mode==='offline';
+      const execution=mode==='subscription'?'subscription-cli':'cloud-api';
+      const claudeAvailable=mode==='with-claude' || mode==='subscription';
       // Only local accepts a manually selected output limit.
       return json(route,{available:!offline,default_provider:offline?null:'local',providers:[
         {id:'local',label:'Qwen3.8 Flash Next',model:'test-model',available:!offline && !waiting,execution:'local',
@@ -71,9 +73,9 @@ const live=survey || compare || landscape || process.argv.includes('--live-local
           settings:{max_output_tokens:tokens({description:'표시 답변 한도; 선택한 추론 예산은 별도로 추가됩니다.'}),effort:{options:levels('none','low','medium','high'),default:'low'}}},
         {id:'codex',label:'GPT (Codex CLI)',model:'gpt-test',available:!offline,execution:'installed-cli',reason:offline?'Codex CLI에서 먼저 로그인해 주세요.':undefined,
           settings:{max_output_tokens:automatic,effort:{options:levels('low','medium','high'),default:'medium'}}},
-        {id:'anthropic',label:'Claude',model:'claude-test',available:mode==='with-claude',execution:'cloud-api',reason:mode==='with-claude'?undefined:'선택한 모델의 서버 인증 정보가 없습니다.',
+        {id:'anthropic',label:'Claude',model:'claude-test',available:claudeAvailable,execution,reason:claudeAvailable?undefined:'선택한 모델의 서버 인증 정보가 없습니다.',
           settings:{max_output_tokens:automatic,effort:{options:levels('low','medium','high','xhigh','max'),default:'medium'}}},
-        {id:'google',label:'Gemini',model:'gemini-test',available:!offline,execution:'cloud-api',reason:offline?'선택한 모델의 서버 인증 정보가 없습니다.':undefined,
+        {id:'google',label:'Gemini',model:'gemini-test',available:!offline,execution,reason:offline?'선택한 모델의 서버 인증 정보가 없습니다.':undefined,
           settings:{max_output_tokens:automatic,effort:{options:levels('low','medium','high','xhigh'),default:'medium'}}},
       ]});
     }
@@ -142,7 +144,7 @@ const live=survey || compare || landscape || process.argv.includes('--live-local
     if (landscape) {
       assert.equal(await page.inputValue('#chatProvider'),'local');
       const response=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/chat',{timeout:990000});
-      await page.getByRole('button',{name:/NeurIPS/}).click();
+      await page.fill('#chatQuestion','NeurIPS에서 발표된 AI for Science 연구를 흐름별로 묶고 세부 연구를 정리해 줘.');
       await page.click('#chatSend');await done();
       const data=await (await response).json();
       assert.equal(data.status,'completed',data.error?.message);
@@ -184,7 +186,7 @@ const live=survey || compare || landscape || process.argv.includes('--live-local
     } else if (compare) {
       assert.equal(await page.inputValue('#chatProvider'),'local');
       const response=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/chat' && r.request().method()==='POST',{timeout:990000});
-      await page.getByRole('button',{name:pairQuestion}).click();
+      await page.fill('#chatQuestion',pairQuestion);
       await page.click('#chatSend');await done();
       const data=await (await response).json();
       assert.equal(data.status,'completed',data.error?.message ?? String(data.error ?? data.status));
@@ -215,7 +217,7 @@ const live=survey || compare || landscape || process.argv.includes('--live-local
       const lead=data.answer.split('\n\n')[0];
       assert.match(lead,/(?:사람|인간|연구자|과학자).{0,30}(?:문제|과제|목표)|(?:문제|과제|목표).{0,20}(?:사람|인간|연구자|과학자)/);
       assert.doesNotMatch(data.answer,/개입 없이 문제를 설정|스스로 (?:연구 )?문제를 (?:설정|정의)/);
-      assert.equal(await page.locator('.chat-source-links a').count(),2);
+      assert.equal(await page.locator('.chat-source-links a.paper-review').count(),2);
       for (const paper of data.citations.slice(1)) {
         assert.ok(paper.excerpt);
         assert.equal((await page.request.get(new URL(paper.url,base).href)).status(),200);
@@ -315,7 +317,9 @@ const live=survey || compare || landscape || process.argv.includes('--live-local
       assert.equal(requests[0].effort,'low');
       assert.equal(requests[0].max_output_tokens,4096);
       assert.equal(await page.locator('#chatQuestion').isDisabled(),true);
-      await json(held,{...answer(requests.at(-1)),answer_id:'test'});held=null;await done();
+      await json(held,{...answer(requests.at(-1)),answer_id:'test',status:'completed',
+        continuation_id:'a'.repeat(32),settings:{evidence_retries:1}});held=null;await done();
+      assert.match(await page.innerText('#chatMessages'),/인용 근거 재검증 1회/);
       // The answer takes the room; the plan stays as a closed box the reader can reopen.
       assert.deepEqual(await classes(),['chat-message user','chat-message plan','chat-message assistant']);
       assert.equal(await planBox.locator('details').evaluate(item=>item.open),false);
@@ -362,6 +366,7 @@ const live=survey || compare || landscape || process.argv.includes('--live-local
       assert.equal(await elapsed.count(),2);
       assert.equal(await elapsed.first().innerText(),firstDuration);
       assert.equal(requests[1].history.length,2);
+      assert.equal(requests[1].continuation_id,'a'.repeat(32));
       assert.doesNotMatch(requests[1].history[0].content,/소요 시간|대기 중/);
       assert.match(requests[1].history[0].content,/당시 선택 노드/);
       assert.equal(requests[1].history[1].role,'assistant');
@@ -458,7 +463,7 @@ const live=survey || compare || landscape || process.argv.includes('--live-local
       assert.equal(await additional.locator('.chat-citation').count(),0);
       assert.equal(await highlights(),selected.selected_id,'Additional candidates are not cited nodes');
       mode='comparison';await page.click('#chatNew');
-      await page.getByRole('button',{name:pairQuestion}).click();
+      await page.fill('#chatQuestion',pairQuestion);
       assert.equal(await page.inputValue('#chatQuestion'),pairQuestion);
       await page.click('#chatSend');await done();
       const shared=page.locator('.chat-evidence').filter({hasText:'공통 노드 1개'});
@@ -527,6 +532,50 @@ const live=survey || compare || landscape || process.argv.includes('--live-local
         /예상 API 비용 \$0\.0165 \(사용량 기준; 실제 청구액 아님\)/,'Usage-based estimate is distinguished from an invoice');
       assert.match(await page.locator('.chat-message-settings').last().innerText(),
         /인용 미확인 문단 2개 제외/,'Paragraphs left out for an unverifiable quote are reported with the answer');
+      // Saved dials survive a switch to subscription logins. A stale API estimate alone
+      // must not imply that the subscription ran out.
+      mode='subscription';
+      await page.reload();await ready();
+      await waitText('#chatAvailability','Claude Code');
+      assert.equal(await page.inputValue('#chatProvider'),'anthropic');
+      for (const [id,label,model,cli,company,effort] of [
+        ['anthropic','Claude','claude-test','Claude Code','Anthropic','max'],
+        ['google','Gemini','gemini-test','Antigravity CLI','Google','xhigh'],
+      ]) {
+        await page.selectOption('#chatProvider',id);
+        assert.equal(await page.textContent('#chatProvider option:checked'),label+' · 구독');
+        assert.equal(await page.textContent('#chatModel'),`구독 · ${label} · ${model}`);
+        const notice=await page.textContent('#chatAvailability');
+        assert.ok(notice.includes(cli+' 로그인'));
+        assert.ok(notice.includes('질문·최근 대화와 근거를 '+company+'에 보냅니다'));
+        assert.ok(notice.includes('구독 한도를 소진하면 '+company+'의 유료 API로 자동 전환합니다'));
+        if (id==='anthropic') assert.match(notice,/추가 사용.*별도 요금/);
+        assert.doesNotMatch(notice,/무료|무제한/);
+        await ask(label+' 구독 설정 테스트');await done();
+        await noManualLimit();
+        assert.equal(requests.at(-1).provider,id);
+        assert.equal(requests.at(-1).effort,effort);
+        const summary=await page.locator('.chat-message-settings').last().innerText();
+        assert.match(summary,/구독 계정 사용/);
+        assert.doesNotMatch(summary,/유료 API 전환|API 비용|\$|출력 한도 자동 확장/);
+        if (id==='google') assert.match(summary,/요청 2회/);
+        // The server rolls plan and answer costs together. Show its fallback signal
+        // even if planning was the only paid step or a cost estimate is missing.
+        for (const withCost of [true,false]) {
+          holdNext=true;await ask(label+' 구독 한도 소진 테스트');await waitHeld();
+          const reply=answer(requests.at(-1));
+          Object.assign(reply.settings,{api_fallback:'subscription_limit',plan_calls:1});
+          if (!withCost) delete reply.settings.estimated_cost_usd;
+          await json(held,reply);held=null;await done();
+          assert.equal(requests.at(-1).provider,id);
+          const fallback=await page.locator('.chat-message-settings').last().innerText();
+          assert.match(fallback,/구독 한도 소진 · 유료 API 전환.*답변 계획 후 검색/);
+          assert.doesNotMatch(fallback,/구독 계정 사용|출력 한도 자동 확장/);
+          if (withCost) assert.match(fallback,id==='anthropic'
+            ? /예상 API 비용 \$0\.0165 \(사용량 기준/ : /예상 API 비용 \$0\.00001234 \(상한 추정/);
+          else assert.doesNotMatch(fallback,/API 비용|\$/);
+        }
+      }
       mode='ok';
       await page.selectOption('#chatProvider','local');
       await waitText('#chatAvailability','현재 페이지에서만 유지');

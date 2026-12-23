@@ -310,6 +310,7 @@ def enrich(papers_root, result):
     cited = {}
     for items, main in (
         (result.get("citations", []), True),
+        ((result.get("presentation") or {}).get("survey_supplement", []), True),
         (context.get("corpus", []), False),
         (context.get("additional_papers", []), False),
     ):

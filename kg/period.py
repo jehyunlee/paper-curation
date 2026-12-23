@@ -36,8 +36,9 @@ def resolve(question, dates, context):
         year = int(years[0])
         if re.search(r"\d{4}\s*년?\s*(?:부터|이후)|\bsince\s*\d{4}", question, re.I):
             years = sorted({years[0]} | {d[:4] for d in dates if d and YEAR.fullmatch(d[:4]) and int(d[:4]) >= year})
-        elif re.search(r"\d{4}\s*년?\s*(?:까지|이전)", question):
-            years = sorted({years[0]} | {d[:4] for d in dates if d and YEAR.fullmatch(d[:4]) and int(d[:4]) <= year})
+        elif bound := re.search(r"\d{4}\s*년?\s*(까지|이전)", question):
+            last = year - int(bound[1] == "이전")
+            years = sorted({str(last)} | {d[:4] for d in dates if d and YEAR.fullmatch(d[:4]) and int(d[:4]) <= last})
     context["filter_years"] = years
     return tuple(years)
 

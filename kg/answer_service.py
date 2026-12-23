@@ -8,12 +8,13 @@ import subprocess
 import threading
 import time
 from collections import OrderedDict
+from urllib.parse import quote
 
 if __package__:
-    from . import answer_export, answer_images
+    from . import answer_export, answer_images, answer_title
     from .report_bridge import BridgeResponse, json_error
 else:
-    import answer_export, answer_images
+    import answer_export, answer_images, answer_title
     from report_bridge import BridgeResponse, json_error
 
 ROUTES = {"/api/answers/hwpx", "/api/answers/figure"}
@@ -31,8 +32,10 @@ class AnswerService:
         if result.get("status") != "completed" or not result.get("presentation") or not result.get("citations"):
             return result
         key = secrets.token_urlsafe(24)
+        title = answer_title.for_result(question, result)
+        result = dict(result, presentation=dict(result["presentation"], report_title=title))
         with self.lock:
-            self.answers[key] = (time.monotonic(), question, result)
+            self.answers[key] = (time.monotonic(), title, result)
             while len(self.answers) > 80:
                 self.answers.popitem(last=False)
         return dict(result, answer_id=key)
@@ -47,7 +50,7 @@ class AnswerService:
             record = self.answers.get(key)
         if not record or time.monotonic()-record[0] > 86400:
             return json_error(410, "서버에 답변이 남아 있지 않습니다. HTML 저장은 계속 사용할 수 있습니다.")
-        _, question, result = record
+        _, title, result = record
         if not self.workers.acquire(blocking=False):
             return json_error(429, "다른 자료를 생성하고 있습니다. 잠시 후 다시 시도해 주세요.")
         try:
@@ -70,9 +73,11 @@ class AnswerService:
                 elif (item.get("kind") != "local" or type(item.get("index")) is not int or
                       not 0 <= item["index"] < len(result["presentation"]["figures"])):
                     raise ValueError
-            content, count = answer_export.render(question, result, images, papers_root=self.papers_root)
+            content, count = answer_export.render(title, result, images, papers_root=self.papers_root)
+            filename = quote("KG_" + title + ".hwpx", safe="")
             return BridgeResponse(200, content, {"Content-Type":"application/hwp+zip",
-                "Content-Disposition":'attachment; filename="KG-answer.hwpx"', "X-Review-Count":str(count)})
+                "Content-Disposition":'attachment; filename="KG-answer.hwpx"; filename*=UTF-8\'\'' + filename,
+                "X-Review-Count":str(count)})
         except answer_export.OutputError as exc:
             return json_error(502, str(exc))
         except subprocess.TimeoutExpired:

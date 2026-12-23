@@ -78,6 +78,17 @@ class ReviewSelectionTests(unittest.TestCase):
         lines = [item["quote"] for item in result["passages"].values()]
         self.assertEqual(lines, [primary[0], self.line, *primary[1:7]])
 
+    def test_late_measurement_survives_the_eight_line_selection_budget(self):
+        exact = "독립 평가에서 recall은 61.7%였다."
+        other = [f"{i}. 모델의 정확도는 {90 + i}%였다." for i in range(10)]
+        source, citation = self.records("\n".join([*other, exact]))
+        citation["excerpt"] += "\n재현율은 100%였다."
+        result = query_intent.review_selection("모델의 재현율은 몇 퍼센트야?", [source], [citation])
+        lines = [item["quote"] for item in result["passages"].values()]
+        self.assertEqual(len(lines), 8)
+        self.assertEqual(lines[0], exact)
+        self.assertNotIn("재현율은 100%였다.", lines)
+
     def test_exact_extra_marker_is_required_without_initial_excerpt(self):
         source, citation = self.records("초기 자료를 후보로 보내지 않는다.")
         citation.pop("excerpt")
@@ -232,6 +243,42 @@ class IntentTests(unittest.TestCase):
                 self.assertFalse(chat._quoted(opening + " " + detail, text))
                 self.assertTrue(chat._quoted(detail, text))
         self.assertNotIn(detail, query_intent.passage(review, "how", 160, ["sensor"], [detail]))
+
+    def test_requested_details_beat_title_overlap_and_unsupported_numbers(self):
+        cases = (
+            ("achievement", "‘Blue River Temperature’의 검증용 모델 재현율은 몇 퍼센트야?",
+             "Blue River Temperature 검증용 모델은 정확도 92%를 달성했다.", "검증 세트의 recall은 61.7%를 기록했다."),
+            ("achievement", "모델의 정확도는 몇 %였어?",
+             "1. 모델의 정확도는 CIFAR-10에서 측정했다.", "정확도는 93%였다."),
+            ("how", "모델 성능을 어떤 실험 조건에서 측정했어?",
+             "모델 성능 평가 실험은 반복 수행했다.", "온도 25℃, 습도 60%에서 측정했다."),
+            ("how", "실험 참가자는 몇 명이었어?",
+             "참가자는 교차 검증 실험에 참여했다.", "분석 대상은 성인 137명이었다."),
+            ("how", "실험에서 어떤 데이터셋을 사용했어?",
+             "데이터셋 구성 절차는 이미 공개되었다.", "학습에는 ImageNet 벤치마크를 사용했다."),
+            ("how", "실험 압력은 몇 kPa였어?",
+             "압력에 따라 수율이 78%로 늘었다.", "가열 중 27 kPa를 유지했다."),
+            ("how", "실험 압력은 몇 MPa였어?",
+             "최저 압력은 1 mPa로 설정했다.", "가열 중 27 MPa를 유지했다."),
+            ("limitation", "모델의 외부 검증 한계는?",
+             "모델의 한계와 외부 검증에 대해 논의했다.", "외부 검증은 한 병원에만 국한됐다."),
+            ("limitation", "방법의 후속 연구 과제는 뭐야?",
+             "방법의 검증이 아직 부족하다.", "향후 독립 실험을 추가할 계획이다."),
+        )
+        for field, question, other, detail in cases:
+            with self.subTest(question=question):
+                self.assertEqual(query_intent.section(question), field)
+                review = f"## {field}\n{other}\n{detail}\n## Notes\n" + question
+                found = query_intent.passage(review, field, max(len(other), len(detail)),
+                                             chat._terms(question), question=question)
+                self.assertEqual(found, detail)
+
+    def test_oversize_paragraph_retains_the_whole_qualification(self):
+        detail = "실험군의 성공률은 75.5%에 이르지 못했다."
+        review = "## Results\n분석 절차를 명시했다. " + detail + " 다른 자료도 검토했다."
+        question = "실험군의 성공률은 몇 퍼센트야?"
+        text = query_intent.passage(review, "achievement", len(detail), chat._terms(question), question=question)
+        self.assertEqual(text, detail)
 
     def test_private_blocks_and_short_english_substrings(self):
         for marker in ("### Private", "### 내 생각", "### 관련 논문", "1. **개인 메모**:",

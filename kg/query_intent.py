@@ -9,9 +9,9 @@ from itertools import zip_longest
 from urllib.parse import quote, unquote
 
 if __package__:
-    from . import period, research, review_passages, works
+    from . import answer_text, claim_evidence, period, research, review_passages, works
 else:
-    import period, research, review_passages, works
+    import answer_text, claim_evidence, period, research, review_passages, works
 
 
 _QUOTED = re.compile(r'''[“‘"'「《]([^”’"」》\n]{5,360})[”’"'」》]''')
@@ -76,7 +76,7 @@ def named_papers(view, question):
     return [ids[0] for ids in matches.values() if len(ids) == 1]
 
 
-def count(corpus, view, question, topics, mode):
+def count(corpus, view, question, topics, mode, *, paper_keys=None, label=""):
     context = {"retrieval": "registry-count", "mode": view["mode"], "topic": view.get("topic"),
                "label": view["entry"].get("label", "KG"), "selected_id": None,
                "generated_at": view["metadata"].get("generated_at", ""), "filter_topics": topics,
@@ -87,7 +87,7 @@ def count(corpus, view, question, topics, mode):
         if n["kind"] != "paper":
             continue
         tags = n.get("topics") or []
-        if not matches_topics(tags, required, mode):
+        if (paper_keys is not None and k not in paper_keys) or not matches_topics(tags, required, mode):
             continue
         papers[k] = n
     if period.YEAR.search(question) or period.RECENT.search(question):
@@ -96,7 +96,7 @@ def count(corpus, view, question, topics, mode):
                  for k, n in papers.items()}
         window = period.resolve(question, dates.values(), context)
         papers = {k: n for k, n in papers.items() if dates[k][:4] in window}
-    name = ({"intersection": " ∩ ", "exclusive": " 중 하나만 "}.get(mode, " ∪ ")).join("#"+t for t in topics) or "전체 소장 자료"
+    name = label or ({"intersection": " ∩ ", "exclusive": " 중 하나만 "}.get(mode, " ∪ ")).join("#"+t for t in topics) or "전체 소장 자료"
     unique = len({works.key(n) for n in papers.values()})
     total = len(papers)
     text = f"{name}에서 등록 논문은 {total:,}편입니다."
@@ -141,6 +141,12 @@ def section(question):
                  r"(?:까지|에도|도)\s*(?:일반화|적용|검증|입증)(?:됐|되|했|할|된)|"
                  r"(?:증거|근거|검증|입증).{0,15}(?:충분|부족|한정|어렵|어려)|\bcaveats?\b", text, re.I):
         return "limitation"
+    if re.search(r"(?:몇\s*(?:%|점|퍼센트)|얼마)", text) and claim_evidence.metric_names(text):
+        return "achievement"
+    if re.search(r"(?:어떤|무슨|어느)\s*(?:실험|학습|훈련|평가|검증|측정)?\s*(?:조건|설정|환경|데이터셋)|"
+                 r"(?:실험|학습|훈련|평가|검증|측정)\s*(?:조건|설정|환경)(?:은|이|을|\?)|"
+                 r"(?:표본|샘플|참가자|참여자|피험자|대상자)\s*(?:수|크기|규모|.{0,8}몇)", text):
+        return "how"
     if re.search(r"(?:얼마나|몇\s*(?:배|점|퍼센트|건|명)|어느\s*정도).{0,22}(?:올랐|줄[었였]|늘었|개선|향상|달성|증가|감소|높|낮)|"
                  r"(?:결과|수치|성과|성적|성능|정확도|차이)(?:가|는|를)?\s*(?:얼마|몇|어땠|어떠|뭐|어떻게\s*(?:나|바뀌|달라))", text):
         return "achievement"
@@ -161,35 +167,93 @@ def section(question):
 
 PASSAGE_BREAK = "\n[…]\n"
 
+_NUMBER_REQUEST = re.compile(r"얼마|몇|수치|어느\s*정도|표본\s*(?:수|크기)|규모")
+_UNIT_REQUEST = re.compile(r"몇\s*(퍼센트포인트|%p|퍼센트|%|명|건|개|회|번|배|점|시간|초|일|년)", re.I)
+_SETTINGS = re.compile(r"조건|설정|환경|온도|압력|습도|상온|실내|실외|야외|대조군|실험군|"
+                       r"\d\s*(?:°|℃|㎜|kPa|Hz)|condition|temperature|setting", re.I)
+_PHYSICAL_UNIT = re.compile(r"(?:몇|\d)\s*(°[CF]|℃|℉|[mkM]?Pa|[mkM]?Hz|mm|cm|kg|㎜)(?![a-zA-Z])")
+_DATA = re.compile(r"표본|샘플|참가자|참여자|피험자|대상자|데이터|자료|벤치마크|dataset|sample|benchmark", re.I)
+_METHOD = re.compile(r"사용|활용|적용|이용|채택|썼")
+_LIMIT = re.compile(r"제한|한정|국한|부족|미검증|검증되지|않|없|못했|못함|불확실|어렵|어려|편향|"
+                    r"limited|insufficient|unverified|not tested", re.I)
+_FUTURE = re.compile(r"추후|향후|후속|앞으로|추가\s*(?:연구|검증)|future work", re.I)
+_GENERIC_TERMS = set("모델 실험 평가 성능 결과 한계 한계점 검증 방법 조건 설정 환경".split())
+
+
+def _detail_ranker(ask, field):
+    """Prefer a requested detail within a section. These are ranking hints only."""
+    settings = _SETTINGS.search(ask)
+    physical = _PHYSICAL_UNIT.search(ask)
+    cues = [pattern for pattern in (_DATA, _METHOD) if field == "how" and pattern.search(ask)]
+    limitation = _FUTURE if _FUTURE.search(ask) else _LIMIT
+    numeric = _NUMBER_REQUEST.search(ask)
+    metrics = claim_evidence.metric_names(ask) if numeric else set()
+    if len(metrics) > 1:
+        metrics.discard("성능")
+    unit = _UNIT_REQUEST.search(ask)
+    wanted = unit[1].casefold() if unit else ""
+    wanted = {"퍼센트": "%", "퍼센트포인트": "%p", "번": "회"}.get(wanted, wanted)
+
+    def score(line):
+        points = sum(bool(pattern.search(line)) for pattern in cues)
+        if physical and physical[1] in _PHYSICAL_UNIT.findall(line):
+            points += 4
+        elif settings and _SETTINGS.search(line):
+            points += 2 if _PHYSICAL_UNIT.search(line) else 1
+        if field == "limitation" and limitation.search(line):
+            points += 2
+        if not numeric or not re.search(r"\d", line):
+            return points
+        # A numbered bullet, a year in the bibliography or a model identifier
+        # should not outrank an actual value with its metric and unit.
+        prose = re.sub(r"^\d+[.)]\s+", "", line)
+        best = max((1 + 3 * (fact["metric"] in metrics) + 3 * bool(wanted and fact["unit"] == wanted)
+                    for fact in claim_evidence.measurements(prose)
+                    if fact["unit"] or fact["metric"] and not re.fullmatch(r"(?:19|20)\d{2}", fact["value"])),
+                   default=0)
+        return points + best
+
+    return score
+
 
 def _sentences(text):
     for section_name, first, block in review_passages.blocks(text, legacy=True):
         for number, line in enumerate(block.splitlines(), first):
-            if len(line.strip()) >= 12:
+            if len(line.strip()) >= 8:
                 yield section_name, number, line.strip()
 
 
-def passage(text, field, limit, terms=(), known=()):
+def passage(text, field, limit, terms=(), known=(), *, question=""):
     """Rank complete source lines by intent and query coverage within a fixed budget."""
     if not field or limit < 1:
         return ""
+    ask = focus(question)
     words = {w.casefold() for w in terms if len(w) >= 2}
+    detail = _detail_ranker(ask, field) if ask else None
+    ask = ask.casefold()
     bounded = {w: re.compile(r"(?<![a-z0-9])" + re.escape(w) + r"(?![a-z0-9])")
                for w in words if w.isascii() and len(w) <= 3}
     ranked = []
     for section_name, number, line in _sentences(text):
-        parts = [line] if len(line) <= limit else re.split(r"(?<=[.!?])\s+", line)
+        primary = section_name == field or field == "auto"
+        if not primary and section_name not in {"how", "limitation", "achievement"}:
+            continue
+        parts = [line] if len(line) <= limit else answer_text.sentences(line)
         for part in parts:
-            if len(part) > limit or len(part) < 8 or any(part in seen for seen in known):
+            if (not 8 <= len(part) <= limit or part.endswith((":", "：", "…", "..."))
+                    or any(part in seen for seen in known)):
                 continue
             folded = part.casefold()
-            overlap = sum(1 for w in words if w in folded and (w not in bounded or bounded[w].search(folded)))
-            primary = section_name == field or field == "auto"
-            if not primary and (overlap < 2 or section_name not in {"how", "limitation", "achievement"}):
+            hits = [w for w in words if w in folded and (w not in bounded or bounded[w].search(folded))]
+            if not primary and len(hits) < 2:
                 continue
+            # Keep weak matches from a title or plan behind the actual ask.
+            relevance = sum(1 if not ask or (w in ask and w not in _GENERIC_TERMS) else 0.25 for w in hits)
+            if detail:
+                relevance += detail(part)
             # A neighbouring section may contribute a strongly relevant detail
             # but cannot displace the best line in the requested section.
-            ranked.append((primary, overlap, part, number if len(parts) == 1 else None))
+            ranked.append((primary, relevance, part, number if len(parts) == 1 else None))
     if not any(row[0] for row in ranked):
         return ""
     # Retain the opening definition along with the best matching detail.
@@ -279,13 +343,18 @@ def _public_lines(text):
                 yield line
 
 
-def _selection_lines(text, excerpt):
+def _selection_lines(text, excerpt, rank):
     """Alternate the original and plan-selected lines, starting with the original."""
     before, _, extra = text.partition(_EXTRA_REVIEW)
     _, marker, review = before.partition(_PRIMARY_REVIEW)
     originals = set(_public_lines(review if marker else before))
     first = dict.fromkeys(line for line in _public_lines(excerpt) if line in originals)
     added = dict.fromkeys(line for line in _public_lines(extra) if line not in first)
+    if len(first) + len(added) > 8:
+        # Rank only lines whose provenance was verified above. Keep each
+        # channel represented even if one contains many similar sentences.
+        first = sorted(first, key=rank, reverse=True)
+        added = sorted(added, key=rank, reverse=True)
     for pair in zip_longest(first, added):
         yield from (line for line in pair if line)
 
@@ -309,6 +378,7 @@ def review_selection(question, sources, citations):
     passages, papers = {}, set()
     result = {"question": question, "passages": passages}
     remaining = 12000 - len(json.dumps(result, ensure_ascii=False))
+    rank = _detail_ranker(focus(question), section(question))
     for c in citations:
         sid, title, url, excerpt = (c.get(k) for k in ("id", "label", "url", "excerpt"))
         if (c.get("kind") != "paper" or not isinstance(sid, str) or not re.fullmatch(r"G[1-9][0-9]*", sid)
@@ -320,7 +390,7 @@ def review_selection(question, sources, citations):
         if not isinstance(text, str) or source.get("title", title) != title:
             continue
         number = 0
-        for line in _selection_lines(text, excerpt or ""):
+        for line in _selection_lines(text, excerpt or "", rank):
             if title_key(line) == title_key(title):
                 continue
             key = f"{sid}:L{number + 1}"

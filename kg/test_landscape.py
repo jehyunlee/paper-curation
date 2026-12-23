@@ -99,6 +99,30 @@ class LandscapeTests(unittest.TestCase):
     def retrieve(self, question=QUESTION, scope=None):
         return self.service.corpus.retrieve(question, [], scope or {})
 
+    def test_review_path_checks_each_directory_and_file_after_warmup(self):
+        corpus = self.service.corpus
+        node = {"slug": "ab"}
+        path, _ = corpus._review_path(node)
+        self.assertEqual(path, corpus.papers_root / "ab/review.md")
+        path.rename(path.with_suffix(".old"))
+        path.symlink_to(corpus.papers_root / "bio/review.md")
+        self.assertEqual(corpus._review_path(node), (None, None))
+        path.parent.rename(corpus.root / "outside")
+        path.parent.symlink_to(corpus.root / "outside", target_is_directory=True)
+        self.assertEqual(corpus._review_path(node), (None, None))
+
+    def test_public_sections_keep_private_boundaries_and_exclude_links(self):
+        for heading in ("### 개인 의견", "1. **내 생각**", "이 자료의 참고 문헌:", "관련 논문",
+                        "Internal_Only", "Research NOTES", "**private**", "### Data Artifacts"):
+            raw = ("## Essence\n메모리 사용량을 측정했다.\n"
+                   "연구 정보 user.1@site.ac.kr\n/Users/myname/note\nhttps://example.org\n"
+                   "별도의 [자료](file)\n" + heading + "\n공개할 수 없는 내용.\n## How\n연구 절차.")
+            self.assertEqual(landscape._sections(raw), ("메모리 사용량을 측정했다.", "", "연구 절차.", "", ""), heading)
+
+    def test_classification_keeps_missing_summary_fallback(self):
+        self.assertIsNone(landscape._classify("A paper", ("Overview", "Protein", "Protein", "")))
+        self.assertIsNotNone(landscape._classify("A paper", ("", "Protein", "Protein", "")))
+
     def test_whole_corpus_reference_rejection_deduplication_and_exclusions(self):
         before = self.db.read_bytes()
         sources, refs, ctx = self.retrieve(scope={"mode":"topic","topic":"else"})
@@ -600,8 +624,7 @@ class LandscapeTests(unittest.TestCase):
         ids = [p["id"] for p in papers]
         notes = {p["id"]: f"방법 {p['id'][1:]} 제안과 결과 확인" for p in papers[skip:]}
         return dict(status="completed", notes=notes,
-                    picks=[dict(source_id=i, reason="결과 구체적") for i in (picks or ids[::-1])[:part["picks"]]],
-                    overview="이 배치의 그래프 방법은 탐색 갈래를 비교함.", overview_refs=ids[:3])
+                    picks=[dict(source_id=i, reason="결과 구체적") for i in (picks or ids[::-1])[:part["picks"]]])
 
     def test_full_review_batches_cover_every_paper_once(self):
         request = self.triage_request({"A": 100, "B": 7}, {"A": 9, "B": 2})
@@ -615,6 +638,9 @@ class LandscapeTests(unittest.TestCase):
         system, user, schema = report.triage_prompt(parts[0])
         self.assertIn("정확히 3편", user)
         self.assertIn("하나도 빠짐없이", user)
+        self.assertEqual(set(schema["properties"]), {"status", "notes", "picks"})
+        self.assertEqual(set(schema["required"]), set(schema["properties"]))
+        self.assertNotIn("overview", system + user)
         note_schema = schema["properties"]["notes"]
         batch_ids = [paper["id"] for paper in parts[0]["params"]["sources"][1:]]
         self.assertEqual(note_schema["type"], "object")
@@ -624,7 +650,11 @@ class LandscapeTests(unittest.TestCase):
         item = report.triaged(self.triage_reply(parts[0]), parts[0])
         self.assertEqual(len(item["notes"]), 34)
         self.assertEqual(len(item["picks"]), 3)
-        # The report names the research, not the batch the model read or a '갈래'.
+        self.assertEqual((item["overview"], item["overview_refs"]), ("", []))
+        # Direct readers of older records still validate their optional preview.
+        legacy = dict(self.triage_reply(parts[0]), overview="이 배치의 그래프 방법은 탐색 갈래를 비교함.",
+                      overview_refs=batch_ids[:3])
+        item = report.triaged(legacy, parts[0])
         self.assertEqual(item["overview"], "그래프 방법은 탐색 범주를 비교함.")
         missing = self.triage_reply(parts[0], skip=1)
         missing_id = parts[0]["params"]["sources"][1]["id"]
@@ -644,12 +674,12 @@ class LandscapeTests(unittest.TestCase):
             report.triaged(malformed, parts[0])
         self.assertEqual(caught.exception.category, "schema")
         self.assertNotIn("PRIVATE_MODEL_OUTPUT", str(caught.exception))
-        unsupported = self.triage_reply(parts[0])
+        unsupported = dict(legacy)
         unsupported["overview"] = "그래프 방법은 99% 개선을 확인함."
         with self.assertRaises(report.TriageValidationError) as caught:
             report.triaged(unsupported, parts[0])
         self.assertEqual(caught.exception.category, "overview")
-        unfinished = self.triage_reply(parts[0])
+        unfinished = dict(legacy)
         unfinished["overview"] = "그래프 방법을 비교하며…"
         with self.assertRaises(report.TriageValidationError) as caught:
             report.triaged(unfinished, parts[0])
@@ -667,6 +697,56 @@ class LandscapeTests(unittest.TestCase):
         noisy["notes"]["G2"] = "정확도 97% 달성"
         self.assertEqual(report.validate_paper_notes(noisy["notes"], cards, {}), {"G2": ["note_ungrounded_number"]})
         self.assertEqual(set(report.triaged(noisy, parts[0])["notes"]), set(cards) - {"G2"})
+
+    def test_overview_numbers_use_only_cited_bodies_and_keep_metric_conditions(self):
+        request = self.triage_request({"A": 4}, {"A": 2})
+        part = next(report.triage_sections(request))
+        papers = part["params"]["sources"][1:]
+        papers[0]["card"] = "정확도 99%\n검증 자료에서 정확도 91.0%를 확인함."
+        papers[3]["card"] = "다른 논문\n검증 자료에서 정확도 95%를 확인함."
+        data = dict(self.triage_reply(part), overview_refs=["G2", "G3", "G4"],
+                    overview="1. 예측 방법을 비교함.\n2. 검증 자료에서 정확도 91%를 확인함.")
+        checked = report.triaged(data, part)
+        self.assertEqual(checked["overview"], "예측 방법을 비교함. 검증 자료에서 정확도 91%를 확인함.")
+        for claim in ("검증 자료에서 정확도 95%를 확인함.", "정확도 99%를 확인함.",
+                      "훈련 자료에서 정확도 91%를 확인함.", "검증 자료에서 오류율 91%를 확인함.",
+                      "검증 자료에서 정확도 91% 향상.", "검증 자료에서 정확도 91%p를 확인함."):
+            with self.subTest(claim=claim), self.assertRaises(report.TriageValidationError) as caught:
+                report.triaged(dict(data, overview=claim), part)
+            self.assertEqual(caught.exception.code, "overview_ungrounded_number")
+            self.assertEqual(caught.exception.affected_ids, ())
+
+    def test_unused_legacy_overview_cannot_abort_or_contaminate_detail(self):
+        request = self.triage_request({"A": 59, "B": 5}, {"A": 4, "B": 2})
+        calls = []
+
+        def generate(part, system, user, schema):
+            self.assertNotIn("PRIVATE_PREVIEW", system + user)
+            sources = part["params"]["sources"][1:]
+            ids = [p["id"] for p in sources]
+            if part.get("triage_pass"):
+                calls.append(tuple(ids))
+                data = self.triage_reply(part)
+                if ids[0] == "G61":
+                    data.update(overview="PRIVATE_PREVIEW 정확도 99% 향상.", overview_refs=ids)
+                return data
+            synthesis = structured_synthesis(ids)
+            synthesis["outline"]["overview"]["text"] = "방법을 비교함. 정확도 88% 개선."
+            return dict(status="completed", synthesis=synthesis,
+                        claims=[dict(source_id=sid, finding="방법 제안.", analysis="결과 검증.") for sid in ids],
+                        **lead_notes(schema))
+
+        with patch.object(chat_models, "_triage_effort", return_value="medium"):
+            claims, info = chat_models._remote(request, generate)
+        self.assertEqual(calls.count(("G61", "G62", "G63", "G64", "G65")), 1)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(info["review"]["notes"]), 64)
+        self.assertEqual(len(claims), 6)
+        self.assertNotIn("PRIVATE_PREVIEW", str((claims, info)))
+        self.assertNotIn("99%", str((claims, info)))
+        self.assertNotIn("88%", str(claims))
+        self.assertIn("방법을 비교함.", str(claims))
+        self.assertFalse(self.error_log.exists())
 
     def test_388_papers_are_reviewed_before_at_most_40_detailed_cases(self):
         request = self.triage_request({"A": 388}, {"A": 40})
@@ -687,7 +767,7 @@ class LandscapeTests(unittest.TestCase):
                 if ids[0] == papers[0]["id"] and ids[0] not in retried:
                     retried.add(ids[0])
                     bad = self.triage_reply(part)
-                    bad["overview"] = "PRIVATE_MODEL_OUTPUT"
+                    bad["picks"][0]["source_id"] = "PRIVATE_MODEL_OUTPUT"
                     return bad
                 return self.triage_reply(part)
             detail_ids.extend(ids)
@@ -711,7 +791,7 @@ class LandscapeTests(unittest.TestCase):
         self.assertEqual([claim["source_id"] for claim in claims], picks)
         self.assertLessEqual(len(claims), 40)
         self.assertEqual(len(retry_users), 1)
-        self.assertIn("흐름 개관이 비었거나", retry_users[0])
+        self.assertIn("상세 논문 선정이", retry_users[0])
         self.assertNotIn("PRIVATE_MODEL_OUTPUT", retry_users[0])
         self.assertGreaterEqual(calls.count("triage"), len(list(report.triage_sections(request))) + 1)
         self.assertGreaterEqual(calls.count("detail"), 1)
@@ -841,7 +921,7 @@ class LandscapeTests(unittest.TestCase):
         def broken(part, system, user, schema):
             if part.get("triage_pass"):
                 bad = self.triage_reply(part)
-                bad["overview"] = "PRIVATE_MODEL_OUTPUT"
+                bad["picks"][0]["source_id"] = "PRIVATE_MODEL_OUTPUT"
                 return bad
             return generate(part, system, user, schema)
 
@@ -853,8 +933,8 @@ class LandscapeTests(unittest.TestCase):
         self.assertEqual({e["attempt"] for e in events}, {1, 2})
         for event in events:
             self.assertEqual(event["affected_ids"], [])
-            self.assertEqual(event["category"], "overview")
-            self.assertEqual(event["code"], "overview_no_korean")
+            self.assertEqual(event["category"], "picks")
+            self.assertEqual(event["code"], "pick_unknown_id")
         self.assertNotIn("Paper", self.error_log.read_text())
         self.assertEqual(self.error_log.stat().st_mode & 0o777, 0o600)
 

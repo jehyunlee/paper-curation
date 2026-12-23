@@ -6,13 +6,18 @@ import unicodedata
 from collections import defaultdict
 
 if __package__:
-    from . import research, affiliations, query_intent
+    from . import research, affiliations, query_intent, institutions, period, review_passages
 else:
-    import research, affiliations, query_intent
+    import research, affiliations, query_intent, institutions, period, review_passages
 
-_INTENT = re.compile(r"관계|연관|연결|비교|차이|공통|유사|다른 점|어떻게 달|공유|후속|\b(?:vs|versus|compare|relationship|differences?|similarities|between)\b", re.I)
+_INTENT = re.compile(r"관계|연관|연결|비교|차이|공통|유사|다른\s*점|다르|달라|달랐|공유|후속|\b(?:vs|versus|compare|relationship|differences?|similarities|between)\b", re.I)
 _SEPARATOR = re.compile(r"(?:와|과|이랑|랑|하고)(?=\s|[A-Z])|\s+(?:vs\.?|versus|and|with|및|대)\s+|\s*[,，&]\s*", re.I)
-_END = re.compile(r"\s*(?:두\s*논문|논문|서로|사이|간|어떤|무슨|어떻게|연구|직접|주요|공통|관계|연관|연결|비교|차이|유사|다른 점|공유|후속)(?:\s|[가-힣?!.]|$)")
+_END = re.compile(r"\s*(?:두\s*논문|논문|서로|사이|간|어떤|무슨|어떻게|무엇|뭐|얼마나|연구|직접|주요|공통|관계|연관|연결|비교|차이|유사|다른\s*점|다르|달라|달랐|공유|후속)(?:\s|[가-힣?!.]|$)")
+_VERSION = re.compile(r" (?:v(?:ersion)? ?\d+|[2-9]\d*|ii|iii|iv)\b")
+_SECONDARY = re.compile(r"\b(?:evaluating|evaluation of|assessment of|audit of|benchmarking|replicating|critique of|review of|comment on|revisiting|reproduction of|limitations of|extension of)\b")
+_SECONDARY_SUBTITLE = re.compile(r"^(?:an? |the )?(?:independent |critical |external )?(?:critique|replication|reproduction|reassessment|follow up|reevaluation|independent evaluation)\b")
+_QUALIFIED = re.compile(r"(.{2,100}?)의\s+(.{2,250})")
+_QUOTED = re.compile(r'["“‘「《]([^"”’」》]+)["”’」》]')
 _KINDS = {"method":"방법", "dataset":"데이터셋", "limitation":"한계", "author": "저자", "institution": "소속 기관", "paper": "관련 논문",
           "subcategory": "세부 분류", "category": "분류", "topic": "주제"}
 
@@ -23,9 +28,12 @@ def _names(question):
     if not _INTENT.search(text):
         return None
     text = re.sub(r"^.*?\b(?:between|compare)\s+|^(?:두\s*논문|논문|비교\s*[:：])\s*", "", text, flags=re.I)
-    quoted = re.findall(r'["“‘「《]([^"”’」》]+)["”’」》]', text)
+    quoted = list(_QUOTED.finditer(text))
     if len(quoted) == 2:
-        return quoted
+        first, second = quoted
+        prefixes = [text[:first.start()], _SEPARATOR.split(text[first.end():second.start()], maxsplit=1)[-1]]
+        return [f"{prefix.strip()} {match[1]}" if prefix.strip().endswith("의") else match[1]
+                for prefix, match in zip(prefixes, quoted)]
     parts = _SEPARATOR.split(text, maxsplit=1)
     if len(parts) != 2:
         return None
@@ -34,14 +42,41 @@ def _names(question):
     return [re.sub(r"(?:라는 논문| 논문|의|은|는|를|을|가)$", "", s.strip()).strip() for s in (left, right)]
 
 
-def _resolve(name, nodes, selected):
+def _owner_keys(directory, owner, selected):
+    """Accept shorthand only for a unique institution. Never match arbitrary substrings."""
+    name = research._norm(owner)
+    name = research.ALIASES.get(name, name)
+    if name not in directory.by_name and len(name) >= 3:
+        longer = [name + " " + suffix for suffix in ("ai", "lab", "labs", "inc", "llc", "corp", "ltd")
+                  if name + " " + suffix in directory.by_name]
+        if len(longer) > 1:
+            return set()
+        if longer:
+            name = longer[0]
+    resolved = directory.resolve(name, selected, set(), named_only=True)
+    return set(resolved[1]) if resolved and not resolved[2].strip() else set()
+
+
+def _affiliated(directory, key, owners):
+    for edge in directory.view["adjacent"].get(key, ()):
+        if edge["relation"] != "affiliated_with" or not affiliations.confirmed(edge, strict=True):
+            continue
+        other = edge["target"] if edge["source"] == key else edge["source"]
+        if other in owners or (other in directory.identity and any(
+                directory.identity[owner] in directory.roots(other) for owner in owners)):
+            return True
+    return False
+
+
+def _resolve(name, nodes, selected, *, directory=None, owners=None):
     """An exact title or system name is stronger than a passing title mention. Never match review prose."""
     term = research._norm(name)
-    if term in {"이", "이 논문", "선택한", "선택한 논문"} and selected and nodes[selected]["kind"] == "paper":
+    if owners is None and term in {"이", "이 논문", "선택한", "선택한 논문"} and selected and nodes[selected]["kind"] == "paper":
         return [selected]
     if not 2 <= len(term) <= 500 or term in {"논문", "연구", "ai", "논문들", "the", "paper", "연구들"}:
         return []
     pattern = re.compile(r"\b" + r" ?".join(map(re.escape, term.split())) + r"\b")
+    acronym = re.fullmatch(r"[A-Z][A-Z0-9-]{1,11}", name)
     matches = {}
     for key, node in nodes.items():
         if node["kind"] != "paper":
@@ -53,12 +88,29 @@ def _resolve(name, nodes, selected):
             if term not in title.replace(" ", ""):
                 continue
             match = re.search(r"\b" + r" ?".join(map(re.escape, term)) + r"\b", title)
-        if not match or (len(term) < 3 and title != term):
+        if not match:
             continue
-        prefix = research._norm(node["label"].split(":", 1)[0])
-        strength = (5 if match.span() == (0, len(title)) else 4 if pattern.fullmatch(prefix)
-                    else 3 if match.start() == 0 or match.end() == len(title) else 2)
-        matches[key] = (strength, key == selected, bool(node.get("doi")))
+        heading, _, subtitle = node["label"].partition(":")
+        prefix = re.sub(r"^(?:the|an|a) ", "", research._norm(heading))
+        if match.span() == (0, len(title)):
+            strength = 5
+        elif (prefix.replace(" ", "") == term.replace(" ", "") or
+              (acronym and f"({name})" in heading)):
+            strength = 4
+        elif match.end() == len(title) and len(term) >= 3 and (
+                re.search(r"\b(?:with|using|via|introducing|towards?) (?:an? |the )?$", title[:match.start()])
+                or (owners is not None and " " in term)):
+            strength = 3
+        else:
+            # An incidental mention (e.g. a field at the start of a title) is not a named system.
+            continue
+        if strength < 5 and (_VERSION.match(title[match.end():]) or _SECONDARY.search(title[:match.start()])
+                             or _SECONDARY_SUBTITLE.match(research._norm(subtitle))):
+            continue
+        if owners is not None and not _affiliated(directory, key, owners):
+            continue
+        # A DOI can disambiguate a trailing abbreviated mention, not two identically named systems.
+        matches[key] = (strength, key == selected, strength == 3 and bool(node.get("doi")))
     if not matches:
         return []
     best = max(matches.values())
@@ -123,34 +175,43 @@ def _connections(view, pair, context):
 
 def _passages(text):
     """Pick verbatim review paragraphs. Never take front matter, related links, or figure captions."""
-    parts = re.split(r"(?m)^#{2,3}[ \t]+(.+)$", text)
-    if len(parts) == 1:
-        body = re.sub(r"\A---\s*\n.*?\n---(?:\s*\n|$)", "", text, flags=re.S)
-        parts = ["", "Essence", re.sub(r"(?m)^#\s+.*$", "", body)]
-    out = []
-    for heading, body in zip(parts[1::2], parts[2::2]):
-        if not re.match(r"Essence|Motivation|How\b|Achievement|Originality|Limitation|핵심|요약|방법|성과|한계|결과", heading, re.I):
-            continue
-        # Preserve punctuation, Markdown and spacing so quotes exist in the original review.md.
-        blocks = re.split(r"\n\s*\n", body.strip())
-        for block in blocks:
-            block = block.strip()
-            if block and not block.startswith(("!", "*Fig", "|", "<", "#", "---", "[[")):
-                out.append(block[:1300])
-                break
-    return out[:7]
+    first = {}
+    for section, _, block in review_passages.blocks(text, legacy=True):
+        if block.strip():
+            first.setdefault(section, block.strip()[:1300])
+    return list(first.values())[:7]
 
 
 def retrieve(corpus, view, question, selected, context, max_chars):
     names = _names(question)
-    if not names or not all(names):
+    scope = query_intent.scope_text(question)
+    if not names or not all(names) or period.YEAR.search(scope) or period.RECENT.search(scope):
         return None
     nodes = view["nodes"]
-    choices = [_resolve(name, nodes, selected) for name in names]
+    quoted = set(_QUOTED.findall(unicodedata.normalize("NFKC", question)))
+    parts = [None if name in quoted else _QUALIFIED.fullmatch(name) for name in names]
+    directory = institutions.Directory(view) if any(parts) else None
+    choices, evidence = [], []
+    for position, name, part in zip(("첫째", "둘째"), names, parts):
+        if part:
+            owners = _owner_keys(directory, part[1], selected)
+            choices.append(_resolve(part[2], nodes, selected, directory=directory, owners=owners) if owners else [])
+            if owners:
+                institution = directory.label(directory.identity[min(owners)])
+                evidence.append(f"{position} 논문의 소속 근거는 {institution} 또는 그 산하 기관입니다.")
+        else:
+            choices.append(_resolve(name, nodes, selected))
     if not any(choices) and not re.search(r"\b(?:vs|versus)\b", question, re.I):
-        return None
+        if not any(part and _resolve(part[2], nodes, selected) for part in parts):
+            return None
+    if directory:
+        context["qualified_comparison"] = True
     context.update(retrieval="paper-comparison", retrieved_nodes=0)
-    for name, candidates in zip(names, choices):
+    for name, part, candidates in zip(names, parts, choices):
+        if part and not candidates:
+            context["comparison_error"] = (f"‘{name}’의 기관과 원논문을 함께 확인하지 못했습니다. "
+                                           "소속 기관의 정식 명칭과 국가 또는 ROR ID, 논문 제목을 지정해 주세요.")
+            return [], [], context
         if len(candidates) != 1:
             titles = " / ".join(nodes[k]["label"][:160] for k in candidates[:3])
             context["comparison_error"] = (f"‘{name}’에 맞는 논문이 여러 편입니다. 제목을 지정해 주세요. {titles}" if titles
@@ -163,7 +224,7 @@ def retrieve(corpus, view, question, selected, context, max_chars):
     context.update(paper_ids=pair, retrieved_nodes=2, comparison_names=names)
     graph = _connections(view, pair, context)
     titles = [" ".join(nodes[k]["label"].split())[:350] for k in pair]
-    detail = f"첫째 · {titles[0]}\n둘째 · {titles[1]}\n{graph}"
+    detail = "\n".join([f"첫째 · {titles[0]}", f"둘째 · {titles[1]}", *evidence, graph])
     sources = [{"id": "G1", "title": "KG 공통 노드와 직접 연결", "text": detail}]
     citations = [{"id": "G1", "kind": "graph", "node_id": None, "label": sources[0]["title"], "in_scope": True}]
     records = research._metadata(corpus.root, {nodes[k].get("slug") for k in pair})

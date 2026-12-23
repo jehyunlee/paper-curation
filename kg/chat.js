@@ -3,7 +3,11 @@
   'use strict';
   const $ = selector => document.querySelector(selector);
   // GPT's server label already names the Codex CLI.
-  const EXECUTION_LABELS = {local:'로컬', 'cloud-api':'클라우드'};
+  const EXECUTION_LABELS = {local:'로컬', 'cloud-api':'클라우드', 'subscription-cli':'구독'};
+  const SUBSCRIPTION_LOGINS = {
+    anthropic:{cli:'Claude Code',company:'Anthropic'},
+    google:{cli:'Antigravity CLI',company:'Google'},
+  };
   const PROVIDER_STORAGE_KEY = 'paperKG.chatProvider';
   const SETTINGS_STORAGE_KEY = 'paperKG.chatSettings';
   const threads = new Map();
@@ -25,6 +29,9 @@
   const input=$('#chatQuestion'), choices=$('#chatTopics'), web=$('#chatWebSearch');
   const files=window.KGChatFiles.init({input,changed:()=>controls(),hideTopics});
   files.setContext(activeKey);
+  // Changing the graph also changes the conversation key for every topic.
+  window.KGChatIdle=()=>!pending && !preparing && !input.value && !files.hasActivity()
+    && ![...threads.values()].some(t=>t.messages.length || t.draft || t.error);
   let mention=null, highlighted=0;
   function hideTopics() {
     choices.hidden=true; mention=null; input.removeAttribute('aria-activedescendant');
@@ -176,27 +183,41 @@
     if (manualTokens(provider)) chosen.max_output_tokens = Number($('#chatTokens').value);
     return chosen;
   }
-  function settingsSummary(used, providerId) {
+  function subscriptionNotice(provider) {
+    const login = SUBSCRIPTION_LOGINS[provider.id];
+    if (!login) return `질문·최근 대화와 근거를 ${provider.label} 구독 계정으로 보냅니다.`;
+    const {cli,company} = login;
+    return `이 Mac의 ${cli} 로그인으로 질문·최근 대화와 근거를 ${company}에 보냅니다. ` +
+      `구독 한도를 소진하면 ${company}의 유료 API로 자동 전환합니다.` +
+      (provider.id==='anthropic' ? ' 계정에서 추가 사용을 켜 두면 별도 요금이 발생할 수 있습니다.' : '');
+  }
+  function settingsSummary(used, providerId, verificationNotice) {
     if (!used || typeof used !== 'object') return '';
-    const label = (effortSpec(providerFor(providerId)).options || []).find(item=>item.id===used.effort)?.label || used.effort;
+    const provider = providerFor(providerId);
+    const subscription = provider?.execution === 'subscription-cli';
+    const fallback = subscription && SUBSCRIPTION_LOGINS[providerId] && used.api_fallback === 'subscription_limit';
+    const label = (effortSpec(provider).options || []).find(item=>item.id===used.effort)?.label || used.effort;
     const parts = [];
+    if (subscription && used.subscription_overage) parts.push('Claude 추가 사용 크레딧 적용');
+    if (fallback) parts.push('구독 한도 소진 · 유료 API 전환');
+    else if (subscription && !used.subscription_overage) parts.push('구독 계정 사용');
     if (typeof label === 'string' && label) parts.push(`추론 ${label}`);
     if (providerId==='local' && Number.isFinite(used.max_output_tokens)) parts.push(`출력 ${formatTokens(used.max_output_tokens)} 토큰`);
     if (used.plan_calls>0) parts.push(used.plan_failed ? '답변 계획 실패 · 핵심어 검색' : '답변 계획 후 검색');
     if (used.plan_calls>1) parts.push(`계획 요청 ${used.plan_calls}회`);
-    if (Number.isInteger(used.unverified_claims) && used.unverified_claims>0) parts.push(`인용 미확인 문단 ${used.unverified_claims}개 제외`);
+    if (used.evidence_retries>0) parts.push(`인용 근거 재검증 ${used.evidence_retries}회`);
+    if (!verificationNotice && Number.isInteger(used.unverified_claims) && used.unverified_claims>0) parts.push(`인용 미확인 문단 ${used.unverified_claims}개 제외`);
     if (providerId!=='local' && used.calls>1) {
       if(used.sections>1)parts.push('긴 답변 분할 작성');
-      else if(used.calls-(used.synthesis_calls||0)>1)parts.push('출력 한도 자동 확장');
+      else if(!subscription && used.calls-(used.synthesis_calls||0)-(used.evidence_retries||0)>1)parts.push('출력 한도 자동 확장');
       if(used.synthesis_calls)parts.push('시사점 종합');
       parts.push(`요청 ${used.calls}회`);
     }
-    if (Number.isFinite(used.estimated_cost_usd) && used.estimated_cost_usd >= 0
-        && ['usage', 'upper_estimate'].includes(used.cost_basis)) {
+    const basis = used.cost_basis === 'usage' ? '사용량 기준' : used.cost_basis === 'upper_estimate' ? '상한 추정' : '';
+    if ((fallback || (!subscription && basis)) && Number.isFinite(used.estimated_cost_usd) && used.estimated_cost_usd >= 0) {
       const amount = new Intl.NumberFormat('en-US', {style:'currency',currency:'USD',
         minimumSignificantDigits:2,maximumSignificantDigits:4}).format(used.estimated_cost_usd);
-      const basis = used.cost_basis === 'usage' ? '사용량 기준' : '상한 추정';
-      parts.push(`예상 API 비용 ${amount} (${basis}; 실제 청구액 아님)`);
+      parts.push(`예상 API 비용 ${amount} (${basis ? basis+'; ' : ''}실제 청구액 아님)`);
     }
     return parts.join(' · ');
   }
@@ -206,8 +227,24 @@
     const working=Boolean(pending || preparing);
     files.setDisabled(working);
     const question = $('#chatQuestion').value.trim();
-    const lookup = !web.checked && !files.hasFiles() && /doi\b|디지털 객체 식별자|논문\s*(?:의\s*)?(?:건?수|총수)|몇\s*(?:편|건|개)|세\s*(?:줘|어|면|주)|합계|얼마나|how many/i.test(question);
-    $('#chatSend').disabled = !context.ready || (!available && !lookup) || working || files.busy() || files.blocked() || checking || !question;
+    const deeper=thread().deepen && question.startsWith(thread().deepen.original+'\n\n') && !web.checked && !files.hasFiles();
+    const note=$('#chatDeepNote');
+    if(note){
+      note.hidden=!deeper;
+      if(deeper)note.textContent=available ? '심층 조사 · 원래 질문의 검색 조건과 선택 노드를 사용합니다. 보내면 '+provider.label+' 모델이 답합니다.'
+        : '후속 질문을 보내려면 대화 모델을 연결해 주세요.';
+    }
+    // Only a UI hint. The server checks the complete scope before returning graph evidence.
+    const evidenceTask = /다르|차이|대조|비교|\bvs\b|최선|최적|추천|가장.*좋|적용|응용|타\s*분야|접목/i.test(question);
+    const lookup = !web.checked && !files.hasFiles() && (evidenceTask ||
+      /원문|전문에서|text\.md|뭐였|뭐더라|읽었던|전에.{0,12}본|기억|방법|접근법|기법|달라|달랐|추이|동향|변화|연구\s*(공백|기회)|잘할|미개척|활발|최다|편수|가장\s*많/.test(question) ||
+      /doi\b|디지털 객체 식별자|논문\s*(?:의\s*)?(?:건?수|총수)|몇\s*(?:편|건|개)|세\s*(?:줘|어|면|주)|합계|얼마나|how many/i.test(question));
+    $('#chatSend').disabled = !context.ready || (!available && (!lookup || deeper)) || working || files.busy() || files.blocked() || checking || !question;
+    const evidenceOnly=$('#chatEvidenceOnly');
+    if (evidenceOnly) {
+      evidenceOnly.hidden = !(available && lookup && evidenceTask && !deeper);
+      evidenceOnly.disabled = $('#chatSend').disabled;
+    }
     $('#chatQuestion').disabled = working;
     web.disabled=working;
     $('#chatTopicButton').disabled=working || !context.ready;
@@ -226,8 +263,9 @@
       : checking ? '대화 모델 확인 중…' : '대화 모델 연결 필요';
     $('#chatAvailability').textContent = !context.ready ? '그래프를 불러온 뒤 질문할 수 있습니다.'
       : !available ? [provider?.reason || configuration?.error || '사용 가능한 대화 모델이 없습니다. 서버의 모델 설정을 확인해 주세요.',
-                      '등록 논문 수와 확인된 DOI는 모델 없이 조회할 수 있습니다.',
+                      '논문 후보, 방법별 사례, 비교 근거, 기관별 편수, 등록 논문 수와 확인된 DOI는 모델 없이 조회할 수 있습니다.',
                       provider?.pending && rechecking ? '확인되는 대로 자동으로 반영합니다.' : ''].filter(Boolean).join(' ')
+      : provider.execution === 'subscription-cli' ? subscriptionNotice(provider)
       : provider.execution === 'cloud-api' ? `질문·최근 대화와 근거를 ${provider.label} 유료 API로 보냅니다. 답변 아래 예상 API 비용은 참고용이며 실제 청구액과 다를 수 있습니다.`
       : provider.execution === 'installed-cli' ? '이 Mac의 Codex 로그인으로 질문·최근 대화와 근거를 OpenAI로 보냅니다. 긴 답변은 나눠서 요청할 수 있습니다.'
       : 'KG와 논문 리뷰에 근거해 답합니다. 대화는 현재 페이지에서만 유지됩니다.';
@@ -297,21 +335,40 @@
     $('#chatScope').textContent = context.label || '그래프 확인 중…';
     $('#chatSelection').hidden = !context.selected_id;
     $('#chatSelectedLabel').textContent = context.selected_label || '';
-    if (changed) { clearOptions(); $('#chatQuestion').value = thread().draft; renderMessages(); }
+    if (changed) {
+      delete thread().continuationId;
+      clearOptions(); $('#chatQuestion').value = thread().draft; renderMessages();
+    }
     controls();
   }
+  const EXAMPLES=[
+    ['논문 찾기','전에 읽었던 논문인데, LLM 여러 개가 토론하면서 가설을 만드는 논문이 뭐였지?'],
+    ['방법 탐색','AI가 과학적 가설을 생성하는 방법에는 어떤 것들이 있지?'],
+    ['조건별 추천','적은 실험 데이터로 물성을 예측하려면 어떤 방법이 가장 좋을까?'],
+    ['논문 비교','Google의 AI Co-Scientist와 Sakana의 AI Scientist는 무엇이 다르지?'],
+    ['연도별 변화','2025년과 2026년의 AI4S 연구는 어떻게 달라졌지?'],
+    ['연구 기회','아직 충분히 연구되지 않았으면서 KIST가 잘할 수 있는 분야는 무엇일까?'],
+    ['분야 간 적용','신약 개발에서 사용한 연구 방법을 배터리 소재 개발에 적용할 수 있을까?'],
+    ['기관 순위','최근 3년간 자율실험실 연구를 가장 활발하게 수행한 기관은 어디지?'],
+    ['토픽 비교','#ai4s-neurips2026 에서 발표된 AI for Science 연구 내용들과, #ai4s+scisci 에 등장하는 과거 논문들과 구분되는 차이점은?'],
+    ['기관 연구','Google의 AI Scientist 연구 현황은?'],
+  ];
   function welcome() {
     const box = element('div','chat-welcome');
-    box.append(element('span','chat-symbol','✧'),element('h3','', '연결을 따라 대화해 보세요'));
-    box.append(element('p','', '논문을 비교하거나 연구 흐름, 기관의 연결을 물어보세요. 노드를 선택하면 그 노드를 질문의 맥락으로 사용합니다.'));
+    box.append(element('h3','','질문 예시'),element('p','','질문을 고른 뒤 입력창에서 수정하거나 그대로 보내세요.'));
     const suggestions = element('div','chat-suggestions');
-    const questions = context.mode === 'geography'
-      ? ['어떤 기관과 국가에 논문이 많이 연결되어 있나요?', '선택한 기관에 연결된 논문들을 설명해 줘.']
-      : ['NeurIPS에서 발표된 AI for Science 연구를 흐름별로 묶고 세부 연구를 정리해 줘.', 'Google의 AI Scientist 연구 현황은?',
-         'Co-Scientist와 ScientistTwo의 관계는?', '선택한 논문과 연결된 연구들의 공통점은 무엇인가요?'];
-    for (const question of questions) {
-      const button=element('button','',question); button.type='button';
-      button.onclick=()=>{if (pending) return;$('#chatQuestion').value=question;thread().draft=question;controls();$('#chatQuestion').focus();};
+    const questions=context.mode==='geography' ? [
+      ['국가·기관','어떤 기관과 국가에 논문이 많이 연결되어 있나요?'],
+      ['기관 연결','선택한 기관에 연결된 논문들을 설명해 줘.'],...EXAMPLES,
+    ] : EXAMPLES;
+    for (const [label,question] of questions) {
+      const button=element('button');button.type='button';
+      button.setAttribute('aria-label',question);
+      button.append(element('strong','',label),element('span','',question));
+      button.onclick=()=>{
+        if (pending || preparing)return;
+        input.value=question;input.dispatchEvent(new Event('input'));input.focus();
+      };
       suggestions.append(button);
     }
     box.append(suggestions); return box;
@@ -343,14 +400,7 @@
     }
     body.append(document.createTextNode(text.slice(end))); return body;
   }
-  function safeReviewURL(raw) {
-    if (typeof raw !== 'string') return null;
-    try {
-      const url=new URL(raw,location.origin);
-      if (url.origin===location.origin && /^\/papers\/[^/]+\/index\.html$/.test(url.pathname) && !url.search && !url.hash) return url.href;
-    } catch (_) { /* A malformed source link is displayed as text only. */ }
-    return null;
-  }
+  const safeReviewURL=raw=>window.KGAnswers.safeReviewURL(raw);
   function elapsedText(message) {
     // Read the clock rather than counting ticks. Inactive tabs may skip updates.
     const waiting=message.elapsedMs===undefined;
@@ -362,6 +412,12 @@
   }
   // The server's plan box: what it reviewed, what the answer must establish and how its evidence is gathered.
   const PLAN_SOURCES={model:'모델이 세운 계획',procedure:'정해진 분석 절차',keywords:'계획 실패 · 핵심어 검색'};
+  const scopeNote=value=>typeof value==='string' ? value.trim().slice(0,1600) : '';
+  function appliedScope(text) {
+    const note=element('span','chat-applied-scope');
+    note.append(element('strong','','적용한 검색 범위'), ' ', text);
+    return note;
+  }
   function planCard(raw) {
     if (!raw || typeof raw!=='object') return null;
     const text=(value,limit)=>typeof value==='string' ? value.trim().slice(0,limit) : '';
@@ -372,7 +428,7 @@
     const card={source:Object.hasOwn(PLAN_SOURCES,raw.source) ? raw.source : '',route:text(raw.route,60),title:text(raw.title,60),
       goal:text(raw.goal,400),method:text(raw.method,400),reviewed:list(raw.reviewed,16,300),scope:text(raw.scope,1600),
       queries:list(raw.queries,10,80),groups:list(raw.groups,24,400),checks:list(raw.checks,5,240),outline,
-      failure:text(raw.failure,600)};
+      scopeNote:scopeNote(raw.scope_note),failure:text(raw.failure,600)};
     return card.source && card.title ? card : null;
   }
   function planView(message) {
@@ -381,6 +437,8 @@
     details.open=message.planOpen ?? message.elapsedMs===undefined;
     const summary=element('summary');
     summary.append(element('span','chat-plan-label','답변 계획'),element('span','chat-plan-route',plan.title+' · '+PLAN_SOURCES[plan.source]));
+    // Keep the scope visible during streaming, then show it once with the completed reply.
+    if (plan.scopeNote && message.elapsedMs===undefined) summary.append(appliedScope(plan.scopeNote));
     if (plan.goal) summary.append(element('span','chat-plan-goal',plan.goal));
     summary.addEventListener('click',()=>{message.planOpen=!details.open;});
     const rows=element('dl','chat-plan-body');
@@ -402,9 +460,121 @@
     })));
     details.append(summary,rows);box.append(details);return box;
   }
+  function readingScope(scope) {
+    const details=element('details','chat-reading-scope'), summary=element('summary');
+    const counts=Array.isArray(scope.counts) ? scope.counts.filter(item=>typeof item?.label==='string'
+      && Number.isSafeInteger(item.count) && item.count>=0) : [];
+    const exclusions=Array.isArray(scope.exclusions) ? scope.exclusions.filter(reason=>typeof reason==='string') : [];
+    summary.append(element('strong','',exclusions.length?'검색 범위와 제외 사유':'검색 범위'));
+    if(typeof scope.label==='string')summary.append('  ·  '+scope.label);
+    const data=element('div','chat-counts');
+    for(const item of counts)data.append(element('span','',item.label+' '+item.count.toLocaleString('ko-KR')+'편'));
+    summary.append(data);
+    details.append(summary);
+    if(exclusions.length) {
+      const reasons=element('ul');
+      for(const text of exclusions)reasons.append(element('li','',text));
+      details.append(reasons);
+    } else {
+      details.append(element('p','','별도로 기록된 제외 사유가 없습니다.'));
+    }
+    return details;
+  }
+  function followUp(message,notice) {
+    if(pending || preparing) {notice.textContent='진행 중인 답변이 끝나면 다시 선택해 주세요.';return;}
+    if(input.value.trim()) {
+      notice.textContent='작성 중인 질문을 유지했습니다. 입력창을 비운 다음 다시 선택해 주세요.';
+      input.focus();return;
+    }
+    const focus={
+      'paper-recall':'가장 유력한 후보와 다른 후보가 각각 어떤 단서와 일치하고 어디서 어긋나는지',
+      'topic-contrast':'두 자료의 연구 방법과 검증 방식이 어떻게 다른지, 자료 구성 차이가 결과에 미칠 영향은 무엇인지',
+      'year-contrast':'두 연도의 연구 방법과 검증 방식이 어떻게 다른지, 수록 범위에 따른 편향은 무엇인지',
+      ranking:'기관별 대표 연구와 공동 연구의 기여를 구분하고 편수로 판단하기 어려운 점을',
+      transfer:'적용에 필요한 조건과 실패 사례, 검증할 기준선을',
+      opportunities:'후보별 선행 연구와 기관 역량의 근거, 반례와 검증 과제를',
+    }[message.route] || '접근법별 작동 원리와 검증 조건, 반례와 한계를';
+    const original=message.original || message.question;
+    const request=original+'\n\n'+focus+' 근거 논문을 인용해 더 깊게 조사해 줘. 확인한 사실과 추론을 구분해 줘.';
+    if(input.maxLength>0 && request.length>input.maxLength) {
+      notice.textContent='원래 질문이 길어 초안을 넣을 수 없습니다. 질문을 짧게 작성해 주세요.';return;
+    }
+    input.value=request;
+    thread().deepen={original,scope:message.scope};
+    input.dispatchEvent(new Event('input'));
+    input.focus();
+    notice.textContent='후속 질문 초안을 넣었습니다. 내용을 확인한 뒤 선택한 모델로 전송하세요.';
+  }
+  function readingActions(message,box) {
+    const papers=message.citations.filter(c=>c.kind==='paper');
+    const panel=element('section','chat-reading'), bar=element('div','chat-reading-actions');
+    const tray=element('div','chat-reading-tray'), notice=element('div','chat-action-notice');
+    notice.setAttribute('role','status');tray.hidden=true;
+    const action=(label,cls,callback)=>{
+      const b=element('button',cls,label);b.type='button';
+      b.onclick=()=>{notice.textContent='';callback(b);};
+      bar.append(b);return b;
+    };
+    const disclosure=(label,cls,render)=>{
+      const toggle=action(label,cls,b=>{
+        const open=b.getAttribute('aria-expanded')!=='true';
+        for(const other of bar.querySelectorAll('[aria-expanded]'))other.setAttribute('aria-expanded','false');
+        tray.replaceChildren();tray.hidden=!open;
+        if(open){b.setAttribute('aria-expanded','true');render();}
+      });
+      toggle.setAttribute('aria-expanded','false');
+    };
+    if(papers.length) {
+      const original=papers.some(p=>p.reviewURL && (p.has_text===true || /^[A-Z0-9]{8}$/.test(p.pdf_key)));
+      disclosure(original?'근거 원문 보기':'근거 보기','chat-show-papers',()=>{
+        const list=element('ol','chat-paper-list');
+        for(const paper of papers) {
+          const item=element('li');
+          const entry=element('button','chat-reading-title','['+paper.id+'] '+paper.label);
+          entry.type='button';entry.title='이 답변에서 인용한 근거로 이동';
+          entry.onclick=()=>window.KGAnswers.focusEvidence(box,paper.id);
+          item.append(entry);
+          const links=window.KGAnswers.paperActions(paper,'논문 리뷰 ↗');
+          if(!links.querySelector('.paper-text,.paper-pdf'))links.append(element('span','','소장 원문 미확인'));
+          item.append(links);list.append(item);
+        }
+        tray.append(list);
+      });
+    } else if(message.citations.length) {
+      action('근거 보기','chat-show-papers',()=>window.KGAnswers.focusEvidence(box,message.citations[0].id));
+    }
+    const nodes=papers.filter(c=>nodeID.test(c.node_id));
+    if(nodes.length && window.PaperKG?.relatedPapers)disclosure('관련 연구 연결 보기','chat-show-related',()=>{
+      const select=element('select'), list=element('ul','chat-related-list');
+      select.setAttribute('aria-label','연결을 확인할 근거 논문');
+      for(const paper of nodes)select.add(new Option('['+paper.id+'] '+paper.label,paper.node_id));
+      select.onchange=()=>{
+        list.replaceChildren();
+        // A graph can be inspected while the conversation stays on another view.
+        const graphScope=window.PaperKG.getContext();
+        if(graphScope.snapshot_id!==message.scope.snapshot_id) {
+          list.append(element('li','',STALE));return;
+        }
+        const links=window.PaperKG.relatedPapers({snapshot_id:message.scope.snapshot_id,node_id:select.value});
+        for(const paper of links) {
+          const item=element('li'), link=element('button','chat-reading-title',paper.label);
+          link.type='button';link.onclick=()=>reveal(paper,graphScope);
+          item.append(element('small','',paper.relation),link);list.append(item);
+        }
+        if(!links.length)list.append(element('li','','현재 그래프와 필터에서 직접 연결된 논문이 없습니다.'));
+      };
+      select.onchange();tray.append(select,list);
+    });
+    if(!message.localOnly && !message.fileContext.length && papers.length) {
+      const deep=action('더 깊게 조사','chat-deepen',()=>followUp(message,notice));
+      deep.title='전송 전에 수정할 수 있는 후속 질문을 작성합니다.';
+    }
+    panel.append(bar,tray,notice);
+    return panel;
+  }
   function messageView(message) {
     const box=element('article',`chat-message ${message.role}`);
-    box.append(element('div','chat-author',message.role==='user'?'나':'KG 답변'));
+    box.append(element('div','chat-author',message.role==='user'?'나':message.direct?'KG 직접 조회 · 모델 호출 없음':'KG 답변'));
     if (message.role==='user') {
       box.append(element('div','chat-text',message.content));
       if(message.attachments?.length)box.append(element('div','chat-message-files','첨부: '+message.attachments.join(' · ')));
@@ -417,7 +587,9 @@
       if (message.scope.selected_label) box.append(element('div','chat-message-scope',`선택 노드 · ${message.scope.selected_label}`));
       return box;
     }
-    if(message.filterLabel) box.append(element('p','chat-filter-label',message.filterLabel));
+    if(message.verificationNotice)box.append(element('aside','answer-verification-notice',message.verificationNotice));
+    if(message.scopeNote) box.append(appliedScope(message.scopeNote));
+    else if(message.filterLabel && !message.readingScope) box.append(element('p','chat-filter-label',message.filterLabel));
     const citations=message.citations || [];
     const evidence=element('details','chat-evidence');
     const references=evidenceNodes(message);
@@ -435,8 +607,38 @@
     }
     const narrative=text=>answerText(text,citations,source=>window.KGAnswers.focusEvidence(box,source.id));
     const landscape=message.view?.landscape;
-    // Keep the cited lead above charts. The complete text remains intact for export and history.
-    if (message.lead) box.append(narrative(message.lead));
+    // Use only complete, already verified passages. History and exports retain the authored text.
+    const insights=!landscape && message.view?.insights?.items.length;
+    const lead=message.lead;
+    if(insights)box.append(window.KGAnswers.insightsBlock(message,true,narrative));
+    if(lead) {
+      const intro=element('section','chat-conclusion');
+      intro.append(narrative(lead));box.append(intro);
+    }
+    if(message.readingScope)box.append(readingScope(message.readingScope));
+    const quality=message.quality;
+    const excluded=!message.verificationNotice && quality?.excluded_claims;
+    if(quality && (quality.cited_papers || excluded || quality.graph_sources)) {
+      const note=element('details','chat-quality');
+      const counts=['근거 확인'];
+      if(quality.cited_papers) counts.push('인용 논문 '+quality.cited_papers+'편 중 발췌 '+quality.excerpt_papers+'편');
+      if(quality.graph_sources) counts.push('KG 자료 '+quality.graph_sources+'건');
+      if(quality.checked_measurements) counts.push('수치 대조 '+quality.checked_measurements+'건');
+      if(excluded) counts.push('제외 문단 '+excluded+'개');
+      note.append(element('summary','',counts.join(' · ')));
+      if(quality.guidance) note.append(element('p','',quality.guidance));
+      for(const item of quality.contrasts || []) {
+        note.append(narrative(item.metric+' 증가 ['+item.up+'] · 감소 ['+item.down+'] — '+item.caution));
+      }
+      note.open=!!(excluded || quality.contrasts?.length);
+      box.append(note);
+    }
+    if(message.timing) {
+      const labels={retrieval:'검색',web:'웹',plan:'계획',refinement:'재검색',generation:'답변 생성·검증'};
+      const steps=Object.entries(message.timing).filter(([k,v])=>labels[k] && Number.isFinite(v));
+      if(steps.length)box.append(element('div','chat-elapsed',steps.map(([k,v])=>labels[k]+' '+Math.round(v)+'ms').join(' · ')));
+    }
+    if(citations.length)box.append(readingActions(message,box));
     if (landscape) {
       const linked=(text,refs=[])=>{
         const value=String(text??'');
@@ -536,11 +738,14 @@
       }
       box.append(detail);
     } else {
-      if(message.view?.insights?.items.length)box.append(window.KGAnswers.insightsBlock(message,true,narrative));
       if(message.view)box.append(window.KGAnswers.mount(message));
       const main=window.KGAnswers.mainText(message);
-      const body=message.lead ? main.split('\n\n').filter(p=>p!==message.lead).join('\n\n') : main;
-      if(body) box.append(narrative(body));
+      const body=lead ? main.split('\n\n').filter(p=>p!==lead).join('\n\n') : main;
+      if(body && message.direct && ['method-examples','paper-recall'].includes(message.route)) {
+        const details=element('details','chat-full-answer');
+        details.append(element('summary','','사례별 발췌와 선정 기준'),narrative(body));
+        box.append(details);
+      } else if(body)box.append(narrative(body));
     }
     if(message.web) box.append(window.KGAnswers.webSection(message.web));
     if(!landscape && message.view?.insights?.items.length)box.append(window.KGAnswers.insightsBlock(message,false,narrative));
@@ -564,30 +769,42 @@
           const nodeLink=element('button','','그래프에서 보기'); nodeLink.type='button';nodeLink.onclick=()=>reveal(source,message.scope);links.append(nodeLink);
         }
         const url=safeReviewURL(source.url);
-        if (url) {const link=element('a','','논문 리뷰 ↗');link.href=url;link.target='_blank';link.rel='noopener';links.append(link);}
+        if (url)links.append(window.KGAnswers.paperActions({...source,reviewURL:url},'논문 리뷰 ↗'));
         item.append(links); list.append(item);
       }
       details.append(list);box.append(details);
     }
     sourceList(evidence,citations,landscape?'참고문헌 '+citations.filter(c=>c.kind==='paper').length+'편 · 집계 근거 1건':
       '참고한 근거 '+citations.length+'개');
+    const supplement=window.KGAnswers.surveySupplement(message);
+    if(supplement)box.append(supplement);
     if (message.shared?.length) {
       sourceList(element('details','chat-evidence'),message.shared,'공통 노드 '+message.shared.length+'개 보기');
     }
     if (message.additional?.length) {
-      sourceList(element('details','chat-evidence'),message.additional,'함께 찾은 자료 '+message.additional.length+'건 · 본문 인용 제외');
+      sourceList(element('details','chat-evidence'),message.additional,'함께 찾은 자료 '+message.additional.length+
+        (supplement?'건 · 검색 결과에만 포함':'건 · 본문 인용 제외'));
     }
+    if(window.KGFeedback)box.append(window.KGFeedback.panel(message,element));
     // The server answers with the settings it actually used, so a dial is checked against the reply.
     if (message.settings) box.append(element('div','chat-message-settings',`이 답변 설정 · ${message.settings}`));
-    for(const file of message.fileContext || [])box.append(element('div','chat-message-settings',
-      `${file.name} · ${file.partial?'관련 부분 발췌':'전달한 텍스트'} ${Number(file.chars).toLocaleString('ko-KR')}자`));
+    for(const file of message.fileContext || []) {
+      const listed=message.route==='topic-contrast' && Number.isSafeInteger(file.listed_count) && file.listed_count>0;
+      const detail=listed ? `Natural/Applied Science 논문 링크 ${file.listed_count.toLocaleString('ko-KR')}편 확인`
+        : `${file.partial?'관련 부분 발췌':'전달한 텍스트'} ${Number(file.chars).toLocaleString('ko-KR')}자`;
+      box.append(element('div','chat-message-settings',`${file.name} · ${detail}`));
+    }
     return box;
   }
   function renderMessages(searchOnly=null) {
     const messages=$('#chatMessages');messages.replaceChildren();
     const items=thread().messages;
     window.PaperKG.displayReferences(evidenceNodes(thread().highlight),thread().highlight?.corpus);
-    if (!items.length && !searchOnly) messages.append(welcome());
+    if (!items.length && !searchOnly) {
+      messages.append(welcome());
+      messages.scrollTop=0;
+      return;
+    }
     for (const message of items) {
       messages.append(messageView(message));
       if (message.plan) messages.append(planView(message));
@@ -669,7 +886,9 @@
         if(Number.isSafeInteger(event.paper_count) && event.paper_count>0 &&
             /^G\d+$/.test(event.first?.id) && typeof event.first?.label==='string') {
           body.textContent='검토할 논문 자료 '+event.paper_count.toLocaleString('ko-KR')+'건';
-          body.append(element('div','chat-stream-source','['+event.first.id+'] '+event.first.label));
+          const papers=Array.isArray(event.papers) && event.papers.length ? event.papers.slice(0,5) : [event.first];
+          for(const p of papers)if(/^G\d+$/.test(p?.id) && typeof p.label==='string')
+            body.append(element('div','chat-stream-source','['+p.id+'] '+p.label));
         }
         publish('검색한 근거',body);
         return;
@@ -722,14 +941,14 @@
     if (request.key===activeKey) {$('#chatQuestion').value=previous.draft;renderMessages();}
     controls();
   }
-  async function send(event) {
+  async function send(event, evidenceOnly=false) {
     event.preventDefault();
     if ($('#chatSend').disabled) return;
     let question=$('#chatQuestion').value.trim();
     if (!question) return;
     clearCandidates();
-    const current=thread(), key=activeKey, scope={...context};
-    const provider=selectedProvider(), chosen=chosenSettings(provider);
+    const current=thread(), key=activeKey;
+    const provider=evidenceOnly ? null : selectedProvider(), chosen=chosenSettings(provider);
     const preparation={key};preparing=preparation;controls();
     let attached;
     try {
@@ -742,8 +961,11 @@
       if(preparing===preparation){current.error=error.message;if(key===activeKey)controls();}
       return;
     } finally {if(preparing===preparation){preparing=null;controls();}}
-    const history=current.messages.slice(-8).map(message=>({role:message.role,content:(message.role==='user' && message.scope.selected_label ? `[당시 선택 노드: ${message.scope.selected_label}]\n` : '')+message.content.slice(0,2500)}));
+    const history=current.messages.filter(item=>!item.localOnly).slice(-8).map(message=>({role:message.role,content:(message.role==='user' && message.scope.selected_label ? `[당시 선택 노드: ${message.scope.selected_label}]\n` : '')+message.content.slice(0,2500)}));
     const search=web.checked;
+    const follow=provider?.available && !search && !attached.ids.length && current.deepen &&
+      question.startsWith(current.deepen.original+'\n\n') ? current.deepen : null;
+    const scope={...(follow?.scope || context)};
     clearOptions();
     const message={role:'user',content:question,scope,attachments:attached.names,startedAt:performance.now()};
     const id=++sequence,controller=new AbortController();
@@ -756,6 +978,8 @@
     current.messages.push(message);current.draft='';current.error='';$('#chatQuestion').value='';controls();renderMessages();
     const body={question,history,scope:{mode:scope.mode,topic:scope.topic,selected_id:scope.selected_id || null,snapshot_id:scope.snapshot_id},
       provider:configuration?.available && provider?.available ? provider.id : 'kg',...chosen,
+      ...(current.continuationId ? {continuation_id:current.continuationId} : {}),
+      ...(follow ? {deepen:follow.original} : {}),
       ...(search ? {web_search:true} : {}),...(attached.ids.length?{attachments:attached.ids}:{})};
     // Local answers were measured at 15초~4분, and the owner asked to triple the original 5분 wait,
     // so each step waits 15분: the plan (300초 a call, 600초 at 최대·Ultra), then the answer it frames
@@ -807,13 +1031,32 @@
       const shared=nodes(result.context?.shared_nodes);
       for(const citation of citations) citation.reviewURL=safeReviewURL(citation.url);
       const view=result.presentation || {title:'핵심 내용',columns:[],rows:[],figures:[]};
+      const verificationNotice=window.KGAnswers.verificationNotice(view);
+      const direct=result.provider==='kg';
+      const paragraphs=result.answer.split('\n\n');
+      const headline=paragraphs.find(p=>/^\*\*(?:핵심 답변|결론|핵심 요약|종합 판단)\*\*/.test(p));
+      if(headline)lead=headline;
+      else if(!lead && citations.length && !view.landscape && !view.insights?.items.length)
+        lead=paragraphs.find(p=>!p.startsWith('**분석 범위**') && /\[G\d+\]/.test(p)) || '';
+      if(view.insights?.items.length && !view.landscape && !headline)lead='';
       const corpus=nodes(result.context?.corpus).map(p=>({...p,reviewURL:safeReviewURL(p.url)}));
-      current.messages.push({role:'assistant',content:result.answer,lead,citations,scope,additional,shared,corpus,
+      current.deepen=null;
+      message.localOnly=!!result.context?.local_only;
+      if (result.status==='completed' && !message.localOnly && typeof result.continuation_id==='string' &&
+          /^[A-Za-z0-9_-]{32}$/.test(result.continuation_id)) current.continuationId=result.continuation_id;
+      else delete current.continuationId;
+      current.messages.push({role:'assistant',localOnly:message.localOnly,content:result.answer,lead,citations,scope,additional,shared,corpus,
+        standalone:!history.length && !scope.selected_id && !search && !attached.ids.length && !follow,
+        route:result.context?.retrieval,timing:result.context?.timings_ms,quality:result.context?.evidence_quality,readingScope:result.context?.answer_scope,original:body.deepen,
+        methodRows:Array.isArray(result.context?.method_rows) ? result.context.method_rows : [],
+        scopeNote:scopeNote(result.context?.scope_note) || message.plan?.scopeNote,
         filterLabel:result.context?.filter_label,web:result.context?.web_search,
         fileContext:(result.context?.attachments || []).filter(file=>typeof file.name==='string' && Number.isFinite(file.chars)),
-        view,question,answerId:result.answer_id,model:result.model || provider?.label || 'KG',
+        // A saved figure preference must not send a direct lookup or a supplement-only result.
+        view,question,answerId:result.answer_id,direct,figureAuto:direct || result.context?.survey_supplement_only ? false : undefined,
+        model:result.model || (direct ? 'KG 직접 조회' : provider?.label || 'KG'),
         date:new Date().toLocaleDateString('ko-KR'),
-        settings:settingsSummary(result.settings, result.provider || provider?.id)});
+        verificationNotice,settings:direct ? '' : settingsSummary(result.settings, result.provider || provider?.id,verificationNotice)});
       current.highlight=current.messages.at(-1);
       if (current.messages.length>40) current.messages.splice(0,current.messages.length-40);
     } catch (error) {
@@ -857,7 +1100,13 @@
     rememberSettings(provider.id,{max_output_tokens:Number($('#chatTokens').value)});
   };
   $('#chatForm').onsubmit=send;
-  $('#chatQuestion').oninput=()=>{thread().draft=$('#chatQuestion').value;controls();suggestTopics();files.suggest();};
+  $('#chatEvidenceOnly')?.addEventListener('click',event=>send(event,true));
+  $('#chatQuestion').oninput=()=>{
+    const current=thread();
+    current.draft=input.value;
+    if(current.deepen && !current.draft.startsWith(current.deepen.original+'\n\n'))current.deepen=null;
+    controls();suggestTopics();files.suggest();
+  };
   $('#chatQuestion').onkeydown=event=>{
     if(files.keydown(event))return;
     if(!choices.hidden && !event.isComposing) {
@@ -883,6 +1132,9 @@
   $('[data-hide="chat"]')?.addEventListener('click',clearCandidates);
   $('[data-panel="chat"]')?.addEventListener('change',event=>{if(!event.target.checked)clearCandidates();});
   window.addEventListener('kg:context',event=>updateContext(event.detail));
-  window.addEventListener('pagehide',()=>{clearCandidates();stopWaiting();});
+  window.addEventListener('pagehide',()=>{
+    clearCandidates();stopWaiting();
+    for (const item of threads.values()) delete item.continuationId;
+  });
   renderMessages();updateContext(context);checkConfiguration();
 })();

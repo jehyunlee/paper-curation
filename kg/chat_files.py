@@ -313,6 +313,8 @@ def _extract(name: str, raw: bytes) -> dict:
         if suffix in {".html", ".htm"}:
             parser = _HTMLText()
             parser.feed(text)
+            # Trimming leading layout whitespace below may hide a clipped HTML body.
+            truncated = parser.chars > MAX_TEXT_CHARS
             text = "".join(parser.parts)
             outline = parser.outline
         elif suffix in {".md", ".markdown"}:

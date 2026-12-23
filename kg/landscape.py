@@ -11,12 +11,13 @@ import unicodedata
 from urllib.parse import unquote
 
 if __package__:
-    from . import period, works, research, answer_text
+    from . import period, works, research, answer_text, review_passages
 else:
     import period
     import works
     import research
     import answer_text
+    import review_passages
 
 
 VENUES = {
@@ -101,6 +102,12 @@ def _track(question):
     return track
 
 
+def _file_revision(path):
+    """Invalidate cached content on in-place edits and timestamp-preserving replacements."""
+    info = path.stat()
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
 @lru_cache(maxsize=8000)
 def _read_header(path, stamp):
     with path.open(encoding="utf-8", errors="replace") as stream:
@@ -119,7 +126,7 @@ def _header(corpus, node):
     try:
         if path.is_symlink():
             return ""
-        return _read_header(path, path.stat().st_mtime_ns)
+        return _read_header(path, _file_revision(path))
     except OSError:
         return ""
 
@@ -161,26 +168,20 @@ def _venue(node, venue, year, header, name):
 
 def _sections(raw):
     # Read review content only. No front matter, related-paper blurbs, figures, or private notes.
-    sections = {}
-    for heading, body in re.findall(r"(?ims)^##\s+([^\n]+)\n(.*?)(?=^#{1,3} |\Z)", raw):
-        key = heading.split(" & ")[0].strip().lower()
-        if key not in {"essence", "how", "achievement", "limitation", "originality",
-                       "방법", "성과", "요약", "한계", "독창성"}:
+    sections = defaultdict(list)
+    for key, _, body in review_passages.blocks(raw):
+        if key not in {"essence", "how", "achievement", "limitation", "originality"}:
             continue
-        lines = []
         for line in body.splitlines():
             if not line.strip() or line.lstrip().startswith(("!", "*Fig", "|", "<", "![", "http")):
                 continue
             line = re.sub(r"^(?:\d+\.\s*|[-*]\s+)", "", line.strip()).replace("**", "")
             if line and not re.search(r"\[[GS]\d+\]|(?:\.{3}|…)$", line):
-                lines.append(line)
-        sections[key] = " ".join(lines)
-    return tuple(sections.get(k) or sections.get(ko,"") for k,ko in (
-        ("essence","요약"), ("achievement","성과"), ("how","방법"), ("limitation","한계"),
-        ("originality","독창성")))
+                sections[key].append(line)
+    return tuple(" ".join(sections[k]) for k in ("essence","achievement","how","limitation","originality"))
 
 
-@lru_cache(maxsize=4200)
+@lru_cache(maxsize=8192)
 def _review(path, stamp):
     with path.open(encoding="utf-8") as stream:
         return _sections(stream.read(64000))
@@ -190,7 +191,7 @@ def _record(corpus, node):
     path, url = corpus._review_path(node)
     if path:
         try:
-            summary, result, method, limit, _ = _review(path, path.stat().st_mtime_ns)
+            summary, result, method, limit, _ = _review(path, _file_revision(path))
             if result or summary:
                 return (summary, result, method, limit), url
         except (OSError, UnicodeError):
@@ -203,7 +204,7 @@ def _originality(corpus, paper):
     path, _ = corpus._review_path({"slug": paper.get("slug", "")})
     if path:
         try:
-            return _review(path, path.stat().st_mtime_ns)[4]
+            return _review(path, _file_revision(path))[4]
         except (OSError, UnicodeError):
             pass
     return ""
@@ -211,13 +212,24 @@ def _originality(corpus, paper):
 
 def _classify(title, content):
     summary, result, method, _ = content
+    match = _classify_fields(title, summary, result[:400], method[:300])
+    return (match[0], match[1], list(match[2])) if match else None
+
+
+@lru_cache(maxsize=8192)
+def _classify_fields(title, summary, result, method):
+    """Reuse unchanged review classifications across overlapping topic comparisons."""
     if re.search(r"humanoid|home assistants?|robot (?:learning|navigation|manipulation)|robotic control",title,re.I):
         return None
     score = Counter()
     topics = {}
     for domain, sub, pattern in PATTERNS:
-        points = (6 * bool(pattern.search(title)) + 3 * bool(pattern.search(summary))
-                  + 1 * bool(pattern.search(result[:400])) + 1 * bool(pattern.search(method[:300])))
+        points = 6 * bool(pattern.search(title)) + 3 * bool(pattern.search(summary))
+        # With a summary, result and method together cannot reach the
+        # three-point threshold. Keep the fallback for missing summaries.
+        if summary and not points:
+            continue
+        points += bool(pattern.search(result)) + bool(pattern.search(method))
         if points >= 3 or (not summary and points):
             score[domain] += points
             if domain not in topics or topics[domain][0] < points:
@@ -225,7 +237,7 @@ def _classify(title, content):
     if not score:
         return None
     best = max(score, key=score.get)
-    return best, topics[best][1], [k for k in score if k != best and score[k]>=6]
+    return best, topics[best][1], tuple(k for k in score if k != best and score[k]>=6)
 
 def _short(value, limit):
     parts = []
@@ -283,7 +295,9 @@ def _representatives(members, vectors, adjacent, limit):
     for p in members:
         subgroups[p["sub"]].append(p)
     ranked = []
-    for name, rows in sorted(subgroups.items(),key=lambda x:(-len(x[1]),x[0])):
+    # The first round takes one paper per nonempty subgroup, so later
+    # groups cannot contribute when a comparison requests a single example.
+    for name, rows in sorted(subgroups.items(),key=lambda x:(-len(x[1]),x[0]))[:limit]:
         ids = {p["id"] for p in rows}
         vecs = [vectors[k] for k in sorted(ids) if k in vectors]
         center = list(map(sum, zip(*vecs))) if vecs else []
@@ -329,18 +343,28 @@ def _select(corpus, view, query, records):
         date, venue, kind = records.get(slug, ("","",""))
         year = (date or node.get("date",""))[:4]
         if venues:
+            # A paper presented in a given edition may be published later.
+            # Require the venue evidence to agree with that edition when it states a year.
+            edition = query.get("meeting_year")
+            if edition and (not period.YEAR.fullmatch(year) or int(year) < edition):
+                continue
             header = _header(corpus,node)
             candidates = []
             for name in venues:
                 publication = venue if kind!="preprint" or re.search(r"proceedings|conference|workshop",venue,re.I) else ""
-                track, yr = _venue(node, publication, year, header, name)
+                track, yr = _venue(node, publication, str(edition) if edition else year, header, name)
                 if track:
                     candidates.append((name,track,yr))
             if not candidates:
                 if not any(_alias(VENUES[v]).search(venue) for v in venues):
                     continue
                 candidates.append((venues[0],"발표 미확인", year))
-            name, track, year = min(candidates, key=lambda x:x[1] not in ("워크숍","본회의"))
+            name, track, venue_year = min(candidates, key=lambda x:x[1] not in ("워크숍","본회의"))
+            if edition:
+                if venue_year != str(edition):
+                    continue
+            else:
+                year = venue_year
         elif query.get("journal"):
             if venue.casefold()!=query["journal"].casefold():
                 continue
@@ -738,7 +762,7 @@ def _named(label, question):
             continue
         # A short Korean heading such as 실험 or 화학 is also an ordinary word (실험 결과, 화학 반응);
         # it names the heading only when used as a category.
-        after = (r"\s*(?:분야|부문|유형|계열|연구|논문|으로\s*분류|로\s*분류|만)" if korean and len(value) <= 3 else
+        after = (r"""['"’”]?\s*(?:분야|부문|분류|항목|유형|계열|연구|논문|으로\s*분류|로\s*분류|만)""" if korean and len(value) <= 3 else
                  "" if korean else r"s?(?![a-z0-9])")
         if re.search(r"(?<![\w])" + re.escape(value) + after, question):
             return True

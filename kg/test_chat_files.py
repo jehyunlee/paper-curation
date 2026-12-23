@@ -122,6 +122,12 @@ class FileStoreTests(unittest.TestCase):
             meta = self.store.upload("notes.txt", encoded("한글 텍스트".encode(encoding)))
             self.assertEqual(self.store.get([meta["id"]])[0]["text"], "한글 텍스트")
 
+    def test_html_truncation_survives_stripping_leading_whitespace(self):
+        html = "<p>    " + "x" * (chat_files.MAX_TEXT_CHARS + 10) + "</p>"
+        meta = self.store.upload("AI4S_list.html", encoded(html))
+        self.assertTrue(meta["truncated"])
+        self.assertTrue(self.store.get([meta["id"]])[0]["truncated"])
+
     def test_list_outline_keeps_heading_path_and_links(self):
         html = ("<h2>바이오</h2><h3>Knowledge Discovery</h3><h4>실험</h4><a href='/papers/a/'>Paper <b>A</b></a>"
                 "<h3>Agent System</h3><a href='/papers/b/'>B</a><h2>화학</h2><a href='/papers/c/'>C</a>")

@@ -73,6 +73,37 @@
   const year = n => Number(String(n.date || '').match(/^(?:19|20)\d{2}/)?.[0]) || null;
   const held = e => (e.relation === 'related_paper' || !!e.direction_status)
     && !['supported', 'neutral'].includes(e.direction_status);
+  function relatedPapers(idx, {snapshot_id, node_id}, {kinds, relations}) {
+    if (!snapshot_id || snapshot_id !== idx.data.metadata?.snapshot_id || !kinds.has('paper')) return [];
+    const source = idx.nodes.get(node_id);
+    if (source?.kind !== 'paper') return [];
+    // Browse the filtered index, independent of the renderer's node budget.
+    // A curated link never implies a citation or a particular chronology.
+    const candidates = [];
+    for (const edge of idx.adjacency.get(node_id)) {
+      if (!relations.has(edge.relation) || edge.confirmed === false) continue;
+      const paper = idx.nodes.get(other(edge, node_id));
+      if (paper.kind !== 'paper' || !paper.label) continue;
+      const outgoing = edge.source === node_id;
+      if (edge.relation === 'cites' && !held(edge)) {
+        candidates.push({paper, rank:0, relation:outgoing ? '근거 논문이 인용한 연구' : '근거 논문을 인용한 연구'});
+      } else if (edge.relation === 'related_paper') {
+        if (held(edge)) candidates.push({paper, rank:3, relation:'관련 논문 · 방향 보류'});
+        else candidates.push({paper, rank:outgoing ? 1 : 2, relation:'관련 논문'});
+      }
+    }
+    // Prefer a recorded citation over a parallel related-paper edge, even
+    // when different entries in the graph represent the same work.
+    const seen = new Set([source.work_id || source.id]), result = [];
+    for (const {paper, relation} of candidates.sort((a,b) => a.rank-b.rank)) {
+      const key = paper.work_id || paper.id;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      result.push({node_id:paper.id, label:paper.label, relation, kind:'paper'});
+      if (result.length === 5) break;
+    }
+    return result;
+  }
   function restrict(idx, {from, to, trusted = false}) {
     if (!from && !to && !trusted) return idx;
     const included = new Set(), queue = [];
@@ -157,7 +188,7 @@
       .sort((a,b) => b.works-a.works);
     return {works:byWork.size,comparison,collaborations};
   }
-  const api = {index, search, project, other, restrict, pathBetween, analyze, held, year};
+  const api = {index, search, project, other, restrict, pathBetween, analyze, relatedPapers, held, year};
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.KGModel = api;
 })(typeof window !== 'undefined' ? window : globalThis);

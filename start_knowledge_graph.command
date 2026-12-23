@@ -6,6 +6,9 @@ set -u
 KG_LAUNCHER="${0:A}"
 KG_REPO="${KG_LAUNCHER:h}"
 KG_PORT=8888
+if [[ "${KG_REPO:A}" == "$HOME/paper-curation" && -d "$HOME/Documents/ai4s/ai4s knowledge graph" ]]; then
+  export PAPER_KG_AI4S_URL="${PAPER_KG_AI4S_URL:-http://127.0.0.1:18765}"
+fi
 KG_URL="http://127.0.0.1:${KG_PORT}"
 
 kg_fail() {
@@ -24,6 +27,7 @@ KG_CANDIDATES=(
   "${KG_CURRENT_PYTHON:h}/../../py312/bin/python"
   "$(command -v python3.12 2>/dev/null || true)"
   "/opt/homebrew/Caskroom/miniconda/base/envs/py312/bin/python"
+  "/opt/homebrew/Caskroom/miniforge/base/envs/py312/bin/python3"
   "$HOME/miniconda3/envs/py312/bin/python"
   "$HOME/miniforge3/envs/py312/bin/python"
   "/opt/miniconda3/envs/py312/bin/python"

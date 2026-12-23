@@ -3,26 +3,31 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 if __package__:
-    from . import concepts
+    from . import concepts, period, query_intent
 else:
     import concepts
+    import period
+    import query_intent
 
 import difflib
 import re
 
 _URL = r"(?:https?://|www\.)[^\s<>]+"
 _MENTION = re.compile(_URL + r"|(?<![\w@#./])#([\w+-]+)", re.I)
-_SUFFIX = re.compile(r"(?:에서는|에서|으로|에도|에|의|을|를|은|는|과|와|만)$")
-BARE_TOPIC = re.compile(_URL + r"|(?<![\w@#./-])(ai4s-neur(?:ips|ups|tips)\d{4})(?=(?:에서는|에서|의|은|는)?(?:\s|$))", re.I)
+_PARTICLE = (r"(?:에서는|에서만|에서도|에서의|에는|에서|에선|에만|으로|에도|보다|와의|과의|"
+             r"와는|과는|이랑|랑|하고|에|의|을|를|은|는|과|와|만|이|가|중)")
+_SUFFIX = re.compile(_PARTICLE + "$")
+BARE_TOPIC = re.compile(_URL + r"|(?<![\w@#./-])(ai4s-neur(?:ips|ups|tips)\d{4})(?=" + _PARTICLE + r"?(?:\s|$))", re.I)
 
 
-def resolve(question, catalog):
+def _parts(question, catalog):
+    """Keep the text between mentions so 'A without B' retains its direction."""
     names = {t["id"].casefold(): t["id"] for t in catalog}
-    topics = []
-
-    def parse(match):
+    question = BARE_TOPIC.sub(lambda m: "#"+m[1] if m[1] else m[0], question)
+    parts, mentions, start = [], [], 0
+    for match in _MENTION.finditer(question):
         if match[1] is None:  # URL fragments are document addresses, not topic selectors.
-            return match[0]
+            continue
         token = match[1].casefold()
         if token not in names:
             token = _SUFFIX.sub("", token)
@@ -34,16 +39,121 @@ def resolve(question, catalog):
             choices = options or [names[k] for k in difflib.get_close_matches(token, names, n=3)]
             hint = " / ".join("#"+v for v in choices) or "# 버튼에서 토픽을 선택해 주세요."
             raise ValueError(f"#{match[1]}에 해당하는 토픽을 하나로 정할 수 없습니다. {hint}")
-        if options[0] not in topics:
-            topics.append(options[0])
-        return " "
+        parts.append(question[start:match.start()])
+        mentions.append(options[0])
+        start = match.end()
+    parts.append(question[start:])
+    return parts, mentions
 
-    clean = _MENTION.sub(parse, BARE_TOPIC.sub(lambda m: "#"+m[1] if m[1] else m[0], question)).strip()
+
+def resolve(question, catalog):
+    parts, mentions = _parts(question, catalog)
+    topics = list(dict.fromkeys(mentions))
+    clean = " ".join(parts).strip()
     if re.search(r"(?<!\S)#", clean):
         raise ValueError("# 뒤에 토픽 이름을 입력해 주세요.")
-    if topics and not re.search(r"\w", clean):
+    if topics and not re.search(r"\w", clean) and not (len(topics) == 2 and clean in {"-", "−", "∖"}):
         raise ValueError("토픽과 함께 질문을 입력해 주세요.")
     return re.sub(r"[ \t]+"," ",clean) if topics else clean, topics
+
+
+# Only membership language next to a topic changes which papers are eligible.
+# For instance, “#A #B에서 워크숍 제외” filters a track, not the whole second topic.
+_EXCLUDE_AFTER = re.compile(
+    r"^\s*(?:에는|에서|에|을|를|은|는)?\s*(?:"
+    r"(?:속하|포함되|등록되|수록되|들어가|해당하)지\s*않(?:는|은)|"
+    r"(?:포함|등록|수록)이?\s*안\s*된|없는|"
+    r"(?:논문(?:들)?을?\s*)?(?:빼고|뺀|제외(?:한|하고|해서|해|함)?)(?![가-힣]))")
+_EXCLUDE_BEFORE = re.compile(r"\b(?:except|excluding|minus|but not(?: in)?|not in|without)\s*$", re.I)
+_INCLUDE_AFTER = re.compile(
+    r"^\s*(?:(?:에서만|에서는|에서|에는|에만|에|의|중|가운데)(?=\s|$))?\s*"
+    r"(?:있지만|있는|속한|포함된)?")
+_CONTRAST = re.compile(r"비교|차이|대비|대조|(?<![가-힣])달라|달랐|다른\s*점|다르|구분되|비해|"
+                       r"\b(?:vs|versus|compar(?:e|ing|ison)|contrast|differ(?:s|ences?)?)\b", re.I)
+_KEEP_OVERLAP = re.compile(
+    r"(?:겹치는|겹친|중복(?:된|되는)?|공통)(?:\s*(?:논문|자료|연구|항목)들?)?[을를도은는]?\s*"
+    r"(?:포함|유지|허용|남겨|그대로|제거하지|빼지)|"
+    r"\b(?:include|including|keep|retain)\s+(?:the\s+)?(?:overlap\w*|duplicates?)\b", re.I)
+_PAST = re.compile(r"""(?:과거|이전|예전|기존|종전|선행)[”’'"]?\s*(?:의\s*)?(?:논문|연구|소장|수록|자료|문헌|발표|성과|작업)|"""
+                   r"(?:과거|예전|이전)(?:의)?\s+(?:(?!성능|점수|수치|실적|결과)[\w+.-]+\s+){1,4}(?:논문|연구|방법|문헌)|"
+                   r"""(?:과거|이전|예전)[”’'"]?(?:와|과|에|\s*(?:대비|비교|[?.!？。]?\s*$))|"""
+                   r"\b(?:prior|previous|past|older|earlier|historical)\s+(?:papers|work|research|studies|literature)\b", re.I)
+_CUTOFF = re.compile(r"(" + period.YEAR.pattern + r")\s*년?\s*(이전|까지)|"
+                     r"\b(before|through|up to)\s+(" + period.YEAR.pattern + r")", re.I)
+_FOCUS_YEAR = re.compile(r"(" + period.YEAR.pattern + r")\s*년(?:\s*(?:이후|부터))?(?:에는|에|의|도)?(?=\s|[,.)]|$)")
+
+
+def asks_comparison(text):
+    return bool(_CONTRAST.search(text) and not re.search(r"(?:비교|대조)\s*(?:하지|없이|말고)", text))
+
+
+def _comparison(parts, mentions, clean, text):
+    """Bind dates to individual topics before applying global publication filters."""
+    past = bool(_PAST.search(_CUTOFF.sub(" ", text)))
+    intent = dict(kind="compare", past=past, cutoff=None, query=clean)
+    if period.RECENT.search(text):
+        return intent
+    # A leading "2024년까지 #A와 #B" constrains the whole question.
+    upper = _CUTOFF.search(text)
+    if upper and (upper[0] in parts[0] or clean.count(upper[0]) != 1):
+        return intent
+    if not (past or upper):
+        return intent
+    years = period.YEAR.findall(text)
+    dated = [(i, m[0]) for i, t in enumerate(mentions) if (m := re.search(period.YEAR.pattern + "$", t))]
+    if len(dated) == 1 and len(years) == 1 + int(bool(upper)):
+        i, year = dated[0]
+        clause = parts[i+1]
+        focus = _FOCUS_YEAR.search(clause)
+        if (focus and focus[1] == year and focus[0] in query_intent.scope_text(clause)
+                and (not upper or upper[0] not in clause)):
+            intent["focus_year"] = int(year)
+            parts[i+1] = clause[:focus.start()] + clause[focus.end():]
+            intent["query"] = re.sub(r"[ \t]+", " ", " ".join(parts)).strip()
+    if upper and len(years) == 1 + ("focus_year" in intent):
+        inclusive = (upper[2] or upper[3]).lower() in ("까지", "through", "up to")
+        intent.update(past=True, cutoff=int(upper[1] or upper[4]) + int(inclusive),
+                      query=intent["query"].replace(upper[0], "과거", 1))
+    return intent
+
+
+def scope_intent(question, catalog, topics):
+    """Resolve requested set operations before comparing actual graph memberships."""
+    if len(topics) != 2:
+        return None
+    parts, mentions = _parts(question, catalog)
+    clean = re.sub(r"[ \t]+", " ", " ".join(parts)).strip()
+    text = query_intent.scope_text(re.sub(_URL, " ", clean))
+    if (set(mentions) != set(topics) or query_intent.topic_mode(text, topics) != "union"
+            or _KEEP_OVERLAP.search(text)
+            or re.search(r"합집합|교집합|합쳐|(?:비교|대조|제외)\s*(?:하지|없이|말고)|"
+                         r"빼지\s*말|하지\s*말|(?:do not|don't)\s+(?:compare|exclude)|"
+                         r"\b(?:union|intersection|symmetric difference)\b", text, re.I)):
+        return None
+    excluded = set()
+    for i, name in enumerate(mentions):
+        after = _EXCLUDE_AFTER.match(parts[i+1])
+        before = _EXCLUDE_BEFORE.search(parts[i]) or (i and re.fullmatch(r"\s*[-−∖]\s*", parts[i]))
+        if after or before:
+            excluded.add(name)
+            if after:
+                parts[i+1] = parts[i+1][after.end():]
+            if before:
+                parts[i] = parts[i][:before.start()]
+    if len(excluded) == 1:
+        omit = excluded.pop()
+        for i, name in enumerate(mentions):
+            if name != omit:
+                parts[i+1] = _INCLUDE_AFTER.sub("", parts[i+1])
+        query = re.sub(r"\(\s*\)", " ", " ".join(parts))
+        query = re.sub(r"^\s*(?:나머지\s*)?(?:의\s+)?", "", query)
+        return dict(kind="difference", include=next(t for t in topics if t != omit), exclude=omit,
+                    query=" ".join(query.split()) or "논문 수")
+    if (excluded or not asks_comparison(text) or query_intent.comparison_as_context(text)
+            or re.search(r"(?:비교|대조)(?:한|하는|했던)\s*(?:논문|연구|실험|사례)", text)
+            or len(query_intent._QUOTED.findall(clean)) >= 2 or query_intent.identifier(clean)):
+        return None
+    return _comparison(parts, mentions, clean, text)
 
 
 def general_survey(question):

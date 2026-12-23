@@ -41,6 +41,7 @@
 .answer-online a,.answer-report a{color:#0b7264}
 .answer-state{margin:6px 0;color:#93511f;line-height:1.6;overflow-wrap:anywhere}
 .answer-state:empty,.answer-figures:empty{display:none}
+.answer-verification-notice{margin:10px 0 16px;padding:10px 14px;border-left:4px solid #b56a19;border-radius:4px;background:#fff6e8;color:#713c0e;font-size:14px;font-weight:550;line-height:1.7;overflow-wrap:anywhere;white-space:pre-line;break-inside:avoid}
 .answer-takeaways,.answer-conclusion{margin:16px 0 20px;font-size:14px;line-height:1.75;color:#1e3b40;overflow-wrap:anywhere}
 .answer-takeaways{padding:16px 19px;border:1px solid #c6e2da;background:#eef7f4;border-radius:10px}
 .answer-conclusion{border-top:2px solid #347b70;padding-top:16px}
@@ -111,6 +112,19 @@
 .answer-ref:target{background:#f0f8f6;outline:6px solid #f0f8f6}
 .answer-ref summary{cursor:pointer;font-size:12px;color:#52696b}
 .answer-ref .paper-details{font-size:13px;color:#4a6068;margin:5px 0;overflow-wrap:anywhere}
+.survey-supplement{margin:20px 0;padding:14px 16px 6px;border:1px solid #cfdfdb;border-radius:10px;background:#f7fbfa;color:#203f3a;font-size:14px;line-height:1.7;overflow-wrap:anywhere}
+:is(.chat-message,.answer-report) .survey-supplement h2{margin:0;padding:0;border:0;font-size:17px;line-height:1.45;color:#114d43}
+.survey-supplement p{margin:4px 0;font-size:13px}
+.survey-supplement .supplement-counts,.survey-supplement summary,.survey-supplement .paper-title{color:#0b695b;font-weight:650}
+.survey-supplement ol{margin:10px 0 0;padding-left:22px}
+.survey-supplement li{border-top:1px solid #dae8e4;padding:12px 0}
+.survey-supplement .paper-actions{margin-left:8px;font-size:12px}
+.survey-supplement .paper-review{color:#0b695b}
+.survey-supplement :is(.supplement-affiliations,.supplement-empty){color:#50646b}
+.survey-supplement summary{cursor:pointer;font-size:13px}
+.survey-supplement .supplement-label{display:block;margin-top:10px;font-size:13px}
+.survey-supplement blockquote{white-space:pre-wrap;margin:4px 0 8px;padding-left:12px;border-left:3px solid #a2cfc4}
+@media print{.survey-supplement li{break-inside:avoid}}
 .answer-tools .undirected:has(circle) svg{max-width:350px}
 .map-branch[role=button]{cursor:pointer;outline:none}
 .map-branch[role=button]:is(:hover,:focus-visible) rect{stroke-width:3;fill:#f1f8f7}
@@ -170,3 +184,23 @@
 .answer-ref blockquote{margin:7px 0;padding-left:12px;border-left:3px solid #d3e6df;color:#50646b;white-space:pre-wrap}
 @media(max-width:540px){.answer-report{font-size:14px;padding:15px}.answer-report table{font-size:12px}.answer-report :is(th,td){padding:7px 5px}.answer-report .answer-figure{padding:8px}.landscape-flow{padding-left:10px}.landscape-outline-step,.landscape-representative{padding:9px}.landscape-flow-toc li{max-width:100%}.landscape-flow-toc a{overflow-wrap:anywhere}}
 @media print{.answer-preview-bar{display:none}.answer-report{padding:0;font-size:11pt}.answer-figure,.answer-ref,tr{break-inside:avoid}.answer-report svg{max-height:75vh}.answer-report thead{display:table-header-group}}
+
+/* Keep conditions and limitations beside the paper that reported them. */
+.answer-table.answer-methods{font-size:12px;line-height:1.6;word-break:keep-all}
+.answer-methods .answer-hint{margin:0 0 5px;color:#536a71}
+.answer-methods caption{font-size:14px}
+.answer-methods .method-paper{font-weight:450;color:#425f67;margin-top:5px;font-size:11px}
+.answer-methods .method-role{font-weight:650;color:#805321;margin-bottom:4px;font-size:11px}
+.answer-methods thead th:nth-child(3){background:#e8f4ef;color:#23514d}
+.answer-methods thead th:last-child{background:#f9f1e6;color:#825226}
+.method-extracts summary{font-size:12px;color:#23514d;cursor:pointer;padding:6px 0}
+@container conversation (max-width:680px){
+  .answer-methods table,.answer-methods tbody,.answer-methods tr,.answer-methods th,.answer-methods td{display:block}
+  .answer-methods caption{display:block}
+  .answer-methods thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+  .answer-methods tr{border-top:2px solid #b5d8ce}
+  .answer-methods th:first-child{width:auto;background:#edf7f4}
+  .answer-methods tbody tr td{display:grid;grid-template-columns:64px minmax(0,1fr);gap:6px;border-left:0}
+  .answer-methods td::before{content:attr(data-field);font-weight:650;color:#23514d}
+  .answer-methods td:last-child::before{color:#825226}
+}

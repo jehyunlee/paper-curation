@@ -323,11 +323,13 @@
       const h=tag('th','',name); h.scope='col';tr.append(h);
     }
     const body=t.createTBody();
-    for(const {cells,refs} of view.rows) {
+    for(const {cells,refs,paper,role} of view.rows) {
       const r=body.insertRow();
       cells.forEach((value,i)=>{
         const cell=tag(i?'td':'th');
         if(!i)cell.scope='row';
+        if(view.methods && !i && role)cell.append(tag('div','method-role',role));
+        if(view.methods && i)cell.dataset.field=view.columns[i];
         for (const line of String(value??'').split('\n')) {
           const span=tag('span');
           if(view.landscape){
@@ -336,9 +338,17 @@
           }else span.textContent=line;
           cell.append(span);
         }
+        if(view.methods && !i && paper)cell.append(tag('div','method-paper',paper));
         r.append(cell);
       });
-      if(!view.landscape && refs?.length)r.cells[0].append(tag('small','',refs.map(id=>'['+id+']').join(' ')));
+      if(!view.landscape && refs?.length){
+        const marks=tag('small');
+        for(const id of refs) {
+          if(marks.childNodes.length)marks.append(' ');
+          marks.append(citations?.some(c=>c.id===id) ? answerReferenceMark(id,view,citations,full) : '['+id+']');
+        }
+        r.cells[0].append(marks);
+      }
       if(view.landscape && refs?.length){
         const text=cells.join('\n'),present=new Set((text.match(/\[G\d+\]/g)||[]).map(id=>id.slice(1,-1)));
         const remaining=[...new Set(refs.filter(id=>/^G\d+$/.test(id)&&!present.has(id)))];
@@ -365,6 +375,24 @@
       }
     }
     return frame;
+  }
+  function methodComparison(m,full) {
+    const rows=[];
+    for(const entry of m.methodRows || []) {
+      const source=m.citations.find(c=>c.id===entry?.ref && c.kind==='paper');
+      if(!source)continue;
+      const plain=value=>typeof value==='string'?value.trim():'';
+      const method=plain(entry.method), title=plain(source.bibliography?.title)||source.label;
+      const findings=[entry.approach,entry.effect,entry.limit].map(plain);
+      if(!findings.some(Boolean))continue;
+      rows.push({cells:[method||title,...findings.map(t=>t||'리뷰에서 미확인')],
+        paper:method && method!==title ? title : '',role:plain(source.evidence_role),refs:[source.id]});
+    }
+    if(!rows.length)return null;
+    const comparison=table({methods:true,title:'접근법별 비교',columns:['접근법 · 근거 논문','작동 원리','보고된 효과','한계'],rows},full,m.citations);
+    comparison.classList.add('answer-methods');
+    comparison.prepend(tag('p','answer-hint','논문별 리뷰에서 발췌했습니다. 평가 조건이 다르면 수치를 직접 비교하기 어렵습니다.'));
+    return comparison;
   }
   function claimEvidence(view,citations,full) {
     if(!Array.isArray(view.claim_evidence))return null;
@@ -396,6 +424,8 @@
   }
   function figures(m,full) {
     const section=tag('div','answer-figures');
+    const methods=methodComparison(m,full);
+    if(methods)section.append(methods);
     // A figure made online leads. The evidence-linked SVG diagrams follow only under 오프라인 · SVG.
     if(m.extra){
       const f=tag('figure','answer-figure online'), img=tag('img');
@@ -449,7 +479,14 @@
       }
       section.append(f);
     }
-    if(m.view.rows.length)section.append(table(m.view,full,m.citations));
+    if(m.view.rows.length) {
+      const original=table(m.view,full,m.citations);
+      if(methods && m.direct && !full) {
+        const details=tag('details','method-extracts');
+        details.append(tag('summary','','검색 당시 리뷰 발췌 보기'),original);
+        section.append(details);
+      } else section.append(original);
+    }
     const evidence=claimEvidence(m.view,m.citations,full);
     if(evidence)section.append(evidence);
     return section;
@@ -458,8 +495,11 @@
     const a=tag('a');a.href=URL.createObjectURL(blob);a.download=filename;
     document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),60000);
   }
+  function reportTitle(m) {
+    return m.view.report_title || m.view.title || '연구 분석';
+  }
   function filename(m) {
-    return 'KG_'+m.question.replace(/[^\p{L}\p{N} _-]+/gu,'').trim().slice(0,50);
+    return 'KG_'+reportTitle(m).replace(/[^\p{L}\p{N} ·~+_-]+/gu,'').trim().slice(0,50);
   }
   function corpusCSV(m) {
     const reps=new Set(m.citations.filter(c=>c.representative).map(c=>c.id));
@@ -535,7 +575,7 @@
     section.append(tag('h2','',brief?'핵심 요약':'시사점'));
     for(const item of m.view.insights.items) {
       const row=tag('div','insight-row');
-      row.append(tag('strong','',item.label==='시사점' && !brief?'의미와 과제':item.label));
+      row.append(tag('strong','',item.label==='시사점'?(brief?'해석 · 시사점':'해석 · 의미와 과제'):item.label));
       const text=brief?item.summary:item.detail;
       if(render)row.append(render(text+' '+item.refs.map(id=>'['+id+']').join(' ')));
       else {
@@ -590,26 +630,80 @@
     });
     return text;
   }
-  function paperLinks(parent,paper) {
-    const title=paper.bibliography?.title || paper.label;
-    if(!paper.reviewURL){parent.append(tag('strong','',title));return;}
-    function link(kind,label,url) {
-      const a=tag('a',kind,label);
-      a.href=url;a.rel='noopener noreferrer';
-      if(kind!=='paper-pdf')a.target='_blank';
-      return a;
-    }
+  function safeReviewURL(raw) {
+    if (typeof raw !== 'string') return null;
+    try {
+      const url=new URL(raw,location.origin);
+      const path=decodeURIComponent(url.pathname);
+      if (url.origin===location.origin && !url.username && !url.password &&
+          /^\/papers\/(?![._])[^/\\\0]+\/index\.html$/.test(path) && !url.search && !url.hash) return url.href;
+    } catch (_) { /* A malformed source link is displayed as text only. */ }
+    return null;
+  }
+  function paperLink(kind,label,url) {
+    const a=tag('a',kind,label);
+    a.href=url;a.rel='noopener noreferrer';
+    if(kind!=='paper-pdf')a.target='_blank';
+    return a;
+  }
+  function paperActions(paper,reviewLabel='리뷰 ↗') {
     const tools=tag('span','paper-actions');
-    tools.append(link('paper-review','리뷰 ↗',paper.reviewURL));
+    if(!paper.reviewURL)return tools;
+    tools.append(paperLink('paper-review',reviewLabel,paper.reviewURL));
     if(/^[A-Z0-9]{8}$/.test(paper.pdf_key || '')) {
-      const pdf=link('paper-pdf','PDF · Zotero','zotero://open-pdf/library/items/'+paper.pdf_key);
+      const pdf=paperLink('paper-pdf','PDF · Zotero','zotero://open-pdf/library/items/'+paper.pdf_key);
       pdf.title='Zotero에서 원문 PDF 열기';
       tools.append(pdf);
     }
-    if(paper.has_text)tools.append(link('paper-text','원문 텍스트',new URL('text.md',paper.reviewURL).href));
+    if(paper.has_text===true)tools.append(paperLink('paper-text','원문 텍스트',new URL('text.md',paper.reviewURL).href));
     if(/^https:\/\//.test(paper.bibliography?.url || ''))
-      tools.append(link('paper-public','공개 출처 ↗',paper.bibliography.url));
-    parent.append(link('paper-title',title,paper.reviewURL),tools);
+      tools.append(paperLink('paper-public','공개 출처 ↗',paper.bibliography.url));
+    return tools;
+  }
+  function paperLinks(parent,paper) {
+    const title=paper.bibliography?.title || paper.label;
+    if(!paper.reviewURL){parent.append(tag('strong','',title));return;}
+    parent.append(paperLink('paper-title',title,paper.reviewURL),paperActions(paper));
+  }
+  // Render source excerpts literally, outside citation lookup, highlights and conversation text.
+  function surveySupplement(m,full=false) {
+    const papers=m.view?.survey_supplement;
+    if(!Array.isArray(papers) || !papers.length)return null;
+    const seen=new Set(m.citations.map(c=>c.id));
+    const nodes=new Set(m.citations.map(c=>c.node_id).filter(Boolean));
+    const list=tag('ol');
+    for(const p of papers) {
+      if(p?.kind!=='paper' || typeof p.label!=='string' || !p.label.trim() || !/^G\d+$/.test(p.id) ||
+          seen.has(p.id) || nodes.has(p.node_id) || !['validation','not_cited'].includes(p.reason))continue;
+      seen.add(p.id);
+      if(p.node_id)nodes.add(p.node_id);
+      const item=tag('li');
+      paperLinks(item,{...(full?p:{label:p.label}),reviewURL:safeReviewURL(p.url)});
+      if(full && p.bibliography?.text)item.append(tag('p','paper-details',p.bibliography.text));
+      item.append(tag('p','supplement-reason',p.reason==='validation'
+        ? '모델이 작성한 문단은 인용 검증을 통과하지 못해 제외했습니다.'
+        : '분석 대상으로 선별했으나 본문에서 인용하지 않았습니다.'));
+      if(Array.isArray(p.affiliations) && p.affiliations.length)
+        item.append(tag('p','supplement-affiliations','서지 소속 · '+p.affiliations.join(', ')));
+      const sections=Array.isArray(p.sections)?p.sections.filter(s=>typeof s?.text==='string' && s.text.trim()):[];
+      if(sections.length) {
+        const excerpts=tag('details');
+        excerpts.open=full;
+        excerpts.append(tag('summary','','Paper Curation 리뷰 발췌 '+sections.length+'건'));
+        for(const section of sections) {
+          const line=Number.isSafeInteger(section.line) && section.line>0 ? ' · 리뷰 '+section.line+'행' : '';
+          excerpts.append(tag('strong','supplement-label',(section.label || '리뷰')+line),tag('blockquote','',section.text));
+        }
+        item.append(excerpts);
+      } else item.append(tag('p','supplement-empty','리뷰 발췌가 없어 서지정보만 표시합니다.'));
+      list.append(item);
+    }
+    if(!list.childElementCount)return null;
+    const block=tag('section','survey-supplement');
+    const cited=m.citations.filter(c=>c.kind==='paper').length;
+    block.append(tag('h2','','보충 참고문헌과 리뷰 발췌'),
+      tag('p','supplement-counts','본문 인용 '+cited+'편 · 보충 자료 '+list.childElementCount+'편'),list);
+    return block;
   }
   function referenceMark(id) {
     const link=tag('a','landscape-ref','['+id+']');
@@ -811,10 +905,16 @@
 
     return {figureItems,figuresShown};
   }
+  // Keep the server's disclosure separate from the authored text and citations.
+  function verificationNotice(view) {
+    return typeof view?.verification_notice==='string' ? view.verification_notice.trim() : '';
+  }
   function report(m,media) {
     const article=tag('article','answer-report');
-    article.append(tag('small','eyebrow','PAPER CURATION   /   KG 연구 노트'),tag('h1','',m.question));
+    article.append(tag('small','eyebrow','PAPER CURATION   /   KG 연구 노트'),tag('h1','',reportTitle(m)));
     article.append(tag('p','answer-meta',[m.date,m.model,m.filterLabel].filter(Boolean).join('  ·  ')));
+    const notice=verificationNotice(m.view);
+    if(notice)article.append(tag('aside','answer-verification-notice',notice));
     const flowMedia=m.view.landscape?.scope ? landscapeReport(article,m,media) : null;
     if(!flowMedia) {
       if(m.view.insights?.items.length)article.append(insightsBlock(m,true));
@@ -842,9 +942,11 @@
       bibliography.append(ref);
     }
     article.append(bibliography);
+    const supplement=surveySupplement(m,true);
+    if(supplement)article.append(supplement);
     const papers=m.corpus?.length?m.corpus:m.additional;
     if (papers?.length && !flowMedia) {
-      const listTitle=(m.corpus?.length?'분석 대상 전체 ':'함께 검토한 논문 ')+papers.length+'편';
+      const listTitle=(m.corpus?.length?'분석 대상 전체 ':supplement?'검색 결과에만 포함된 논문 ':'함께 검토한 논문 ')+papers.length+'편';
       const appendix=flowMedia?tag('details','landscape-list'):article;
       appendix.append(tag(flowMedia?'summary':'h2','',listTitle));
       const list=tag('ol','landscape-list');
@@ -861,7 +963,7 @@
   async function html(m) {
     const items=localFigures(m);
     const media=await inlineFigures(items);
-    const doc=document.implementation.createHTMLDocument(m.question);
+    const doc=document.implementation.createHTMLDocument(reportTitle(m));
     doc.documentElement.lang='ko';
     const meta=doc.createElement('meta');meta.setAttribute('charset','utf-8');doc.head.prepend(meta);
     const policy=doc.createElement('meta');policy.httpEquiv='Content-Security-Policy';
@@ -1002,5 +1104,6 @@
     }
     return wrap;
   }
-  window.KGAnswers={mount,webSection,insightsBlock,mainText,representativePoints,focusEvidence};
+  window.KGAnswers={mount,webSection,insightsBlock,mainText,representativePoints,focusEvidence,paperActions,
+    safeReviewURL,verificationNotice,surveySupplement};
 })();

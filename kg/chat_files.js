@@ -277,6 +277,7 @@
       busy(){return state().preparing || state().entries.some(e=>e.status==='loading');},
       blocked(){return state().entries.some(e=>e.status==='error');},
       hasFiles(id=key){return state(id).entries.length>0;},
+      hasActivity(){return pasteTimer!==null || [...states.values()].some(s=>s.preparing || s.entries.length || s.controllers.size);},
       prepare,suggest,hide,
       clear(id=key){const s=state(id);++s.epoch;s.controllers.forEach(c=>c.abort());s.controllers.clear();s.entries=[];s.preparing=false;if(id===key){hide();clearTimeout(pasteTimer);pasteTimer=null;}notify(id);},
       keydown(event) {

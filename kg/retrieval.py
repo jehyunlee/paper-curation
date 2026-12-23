@@ -116,6 +116,38 @@ def _quantity_terms(question):
     return result
 
 
+def comparison_subject_terms(question, tokenize):
+    """Match full subject phrases in review digests too, without reusing the previous field."""
+    text = re.sub(r"^\s*(?:이번에는|이번엔|다음으로)[,\s]+", "", question)
+    phrases = []
+    if not re.search(r"제외|아닌|없이|말고|대신", text):
+        for label, variants in _TITLE_ALIASES.items():
+            pattern = r"\s*".join(map(re.escape, label.split()))
+            if re.search(pattern, text):
+                phrases.extend([label, label.replace(" ", ""), *variants])
+                phrases.extend(v.replace("self driving", "self-driving") for v in variants if "self driving" in v)
+                text = re.sub(pattern, " ", text)
+    terms = [term for term in tokenize(text) if term not in _REQUEST_WORDS | {"대조", "차이", "분야"}]
+    return list(dict.fromkeys(phrases + terms)) or tokenize(text)
+
+
+def _english_titles(phrases):
+    # Accept English plurals and lab/laboratory, never loose stems like "design".
+    return r"\b(?:" + "|".join(map(re.escape, phrases)) + r")(?:s|(?<=lab)orator(?:y|ies))?\b"
+
+
+SUBJECT_PATTERNS = {
+    label.replace(" ", ""): re.compile(r"\s*".join(label.split()) + "|" + _english_titles(variants))
+    for label, variants in _TITLE_ALIASES.items()
+}
+_SUBJECT_PHRASE = re.compile(r"(?<!\w)(?:" + "|".join(map(re.escape, _TITLE_ALIASES)) + r")(?!\w)")
+
+
+def join_subject_phrases(text):
+    """Treat 자율 실험실 as one condition, just like 자율실험실."""
+    return _SUBJECT_PHRASE.sub(lambda m: m[0].replace(" ", ""), text)
+
+
 def _title_matches(view, question):
     if re.search(r"제외|아닌|미사용|않|없이|\b(?:except|without|excluding)\b", question, re.I):
         return {}
@@ -124,9 +156,7 @@ def _title_matches(view, question):
                if label.replace(" ", "") in compact for phrase in variants]
     if not phrases:
         return {}
-    # Accept English plurals and lab/laboratory. Do not expand individual words
-    # such as "design" or "model" into unrelated results.
-    titles = re.compile(r"\b(?:" + "|".join(map(re.escape, phrases)) + r")(?:s|(?<=lab)orator(?:y|ies))?\b")
+    titles = re.compile(_english_titles(phrases))
     return {key: m.group() for key, node in view["nodes"].items() if node["kind"] == "paper"
             and (m := titles.search(" ".join(_tokens(node["label"]))))}
 

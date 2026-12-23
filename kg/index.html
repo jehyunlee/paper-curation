@@ -6,9 +6,9 @@
   <title>Paper Curation Knowledge Graph</title>
   <link rel="stylesheet" href="style.css?v=3">
   <link rel="stylesheet" href="reports.css?v=1">
-  <link rel="stylesheet" href="chat.css?v=8">
-  <link id="answerStyles" rel="stylesheet" href="answers.css?v=10">
-  <link rel="stylesheet" href="workspace.css?v=1">
+  <link rel="stylesheet" href="chat.css?v=10">
+  <link id="answerStyles" rel="stylesheet" href="answers.css?v=13">
+  <link rel="stylesheet" href="workspace.css?v=4">
 </head>
 <body>
   <header class="top">
@@ -28,8 +28,15 @@
       </div>
     </div>
     <button id="researchOpen" class="report-open" type="button">심층 리서치 · 보고서<span id="researchActivity" hidden></span></button>
+    <button id="peerStart" type="button" class="subtle" aria-describedby="peerStatus" disabled
+            title="두 컴퓨터의 논문 리뷰와 색인, AI4S 데이터와 보고서를 함께 동기화합니다.">맥미니–맥북 동기화</button>
     <button id="reload" class="subtle" type="button">새로 불러오기</button>
   </header>
+  <div id="peerStatus" role="status" aria-live="polite" hidden></div>
+  <div id="snapshotNotice" role="status" hidden>
+    새 그래프가 준비됐습니다. 이 화면은 ‘새로 불러오기’로 갱신할 수 있습니다.
+    <a href="./" target="_blank" rel="noopener">현재 대화를 유지하고 새 탭에서 열기 ↗</a>
+  </div>
     <aside id="filters" popover class="side" aria-label="그래프 선택과 필터">
       <section class="mode-section">
         <h2>검색과 대화의 기준 그래프<button popovertarget="filters" popovertargetaction="hide" aria-label="필터 닫기">×</button></h2>
@@ -106,12 +113,13 @@
         <form id="chatForm" class="chat-form">
           <div class="chat-query-options">
             <label for="chatQuestion" class="chat-input-label">KG에 질문하기</label>
-            <button id="chatTopicButton" type="button" aria-controls="chatTopics" aria-expanded="false" title="여러 토픽을 선택하면 합쳐서 검색합니다"># 토픽</button>
+            <button id="chatTopicButton" type="button" aria-controls="chatTopics" aria-expanded="false" title="여러 토픽은 기본적으로 합쳐서 검색합니다. 한 토픽이 다른 토픽에 포함되면 비교할 때 큰 토픽에서 겹치는 논문을 뺍니다."># 토픽</button>
             <button id="chatFileButton" type="button" title="파일 선택 또는 질문창에 파일 붙여넣기">파일 첨부</button>
             <input id="chatFileInput" type="file" multiple hidden accept=".txt,.md,.markdown,.csv,.tsv,.json,.jsonl,.yaml,.yml,.toml,.ini,.cfg,.log,.py,.js,.mjs,.cjs,.ts,.tsx,.jsx,.css,.html,.htm,.xml,.sql,.r,.sh,.bash,.zsh,.c,.h,.cpp,.hpp,.java,.go,.rs,.tex,.pdf,.docx,.hwpx">
             <label class="chat-web-toggle"><input id="chatWebSearch" type="checkbox" autocomplete="off" aria-describedby="chatWebNote"> 웹 검색</label>
           </div>
           <div id="chatWebNote" hidden>이번 질문 본문만 Exa로 전송합니다. 토픽 태그와 대화 기록은 제외하며 검색 비용이 발생할 수 있습니다.</div>
+          <div id="chatDeepNote" role="status" hidden></div>
           <div class="chat-input-wrap">
             <div id="chatTopics" role="listbox" aria-label="검색할 토픽" hidden></div>
             <div id="chatFiles" role="listbox" aria-label="첨부할 파일" hidden></div>
@@ -140,7 +148,9 @@
               <span class="chat-token-control"><input id="chatTokens" type="range" min="512" max="16384" step="256" value="512" disabled aria-describedby="chatTokensValue"><output id="chatTokensValue" for="chatTokens"></output></span>
             </div>
           </div>
-          <div class="chat-compose-row"><span>Enter 전송 · Shift+Enter 줄바꿈</span><button id="chatSend" type="submit" disabled>보내기 ↑</button></div><p id="chatAvailability" class="chat-availability" role="status"></p><button id="chatReconnect" class="chat-reconnect" type="button" hidden>모델 연결 다시 확인</button></form>
+          <div class="chat-compose-row"><span>Enter 전송 · Shift+Enter 줄바꿈</span>
+            <button id="chatEvidenceOnly" type="button" title="모델 호출 없이 이번 질문의 KG 근거만 조회합니다" hidden>근거만 보기</button>
+            <button id="chatSend" type="submit" disabled>보내기 ↑</button></div><p id="chatAvailability" class="chat-availability" role="status"></p><button id="chatReconnect" class="chat-reconnect" type="button" hidden>모델 연결 다시 확인</button></form>
       </section>
     </aside>
     <aside id="nodePanel" aria-label="노드 정보">
@@ -172,12 +182,14 @@
   <script src="vendor/graphology-library-0.8.0.min.js"></script>
   <script src="vendor/sigma-3.0.2.min.js"></script>
   <script src="sphere.js?v=3"></script>
-  <script src="graph-model.js?v=5"></script>
+  <script src="graph-model.js?v=6"></script>
   <script src="previews.js?v=2"></script>
-  <script src="app.js?v=5"></script>
+  <script src="app.js?v=8"></script>
+  <script src="peer.js?v=1"></script>
   <script src="reports.js?v=1"></script>
-  <script src="answers.js?v=14"></script>
-  <script src="chat_files.js?v=1"></script>
-  <script src="chat.js?v=25"></script>
+  <script src="answers.js?v=19"></script>
+  <script src="chat_files.js?v=2"></script>
+  <script src="feedback.js?v=1"></script>
+  <script src="chat.js?v=34"></script>
 </body>
 </html>

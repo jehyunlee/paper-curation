@@ -21,13 +21,17 @@ const path=require('node:path');
     await page.evaluate(()=>{
       window.scope={mode:'overview',ready:true,label:'Graph',snapshot_id:'fixture'};
       window.revealed=[];
-      window.PaperKG={getContext:()=>scope,displayReferences(){},reveal:async node=>{revealed.push(node.node_id);return true;}};
-      window.calls=[];
+      window.PaperKG={getContext:()=>scope,displayReferences(nodes){window.shown=nodes.map(n=>n.node_id);},
+        reveal:async node=>{revealed.push(node.node_id);return true;}};
+      window.calls=[];window.requests=[];
       window.fetch=async(url,options)=>{
+        requests.push(url);
         if(url==='/api/chat/config' && window.offline) return Response.json({available:false,providers:[]});
         if(url==='/api/chat/config') return Response.json({available:true,default_provider:'local',
           providers:[{id:'local',label:'Fixture',execution:'local',model:'demo',available:true,settings:{}},
             {id:'anthropic',label:'Cloud fixture',execution:'cloud-api',model:'test',available:true,settings:{}}]});
+        if(url==='/api/chat/files/upload') return Response.json({id:'file-list',name:JSON.parse(options.body).name,
+          chars:99996,truncated:true});
         if(url==='/api/chat/plan' && window.offline && options.headers.Prefer==='return=representation') {
           calls.push({body:JSON.parse(options.body),inline:true});
           return Response.json({...window.legacy,status:'completed'});
@@ -148,13 +152,22 @@ const path=require('node:path');
     assert.doesNotMatch(JSON.stringify(history),/잠정 발췌|첫 후보/);
     await send(candidates);
     await papers.waitFor();
-    await send(plan,true);
+    const scopeNote='#ai4s+scisci에서 #ai4s-neurips2026을 제외한 2025년까지의 논문 <img src=x>';
+    await send({type:'complete',result:{...plan.result,plan:{source:'model',route:'whole-kg-keyword-and-neighbours',
+      title:'일반 질문',scope_note:scopeNote,goal:'실험 설계 비교'}}},true);
     await page.waitForFunction(()=>calls.at(-1).url==='/api/chat');
+    const pendingScope=page.locator('.chat-plan .chat-applied-scope');
+    await pendingScope.waitFor();
+    assert.equal(await pendingScope.innerText(),'적용한 검색 범위 '+scopeNote);
+    assert.equal(await pendingScope.locator('img').count(),0);
     await send(evidence);
     await preview.getByText(/논문 자료 2건/).waitFor();
+    assert.ok(await pendingScope.isVisible());
     assert.equal(await papers.count(),0);
-    await send({type:'complete',result},true);
+    await send({type:'complete',result:{...result,context:{scope_note:scopeNote}}},true);
     await completed.nth(1).waitFor();
+    assert.equal(await page.locator('.chat-applied-scope').count(),1);
+    assert.equal(await completed.nth(1).locator('.chat-applied-scope').innerText(),'적용한 검색 범위 '+scopeNote);
     await page.click('#chatNew');
     const failed={type:'error',status:502,error:'인용을 확인할 수 없습니다.'};
     const searchOnly=page.locator('.chat-search-only');
@@ -234,6 +247,73 @@ const path=require('node:path');
     assert.equal(await page.evaluate(()=>calls.at(-1).url),'/api/chat/plan');
     assert.equal(await preview.count(),0);
     await page.click('#chatNew');
+    const comparison={
+      snapshot_id:'fixture',provider:'kg',status:'completed',model:'KG 직접 조회',answer_id:'fixture-comparison',
+      answer:'**핵심 답변**\n측정 분야의 비중은 2.0%p 높습니다. [G1]\n\n최근 사례 [G2]\n\n과거 사례 [G3]',
+      context:{filter_label:'#ai4s-neurips2026 · #ai4s',scope_note:'학회 발표와 겹치지 않는 2025년까지의 논문'},
+      citations:[{id:'G1',kind:'graph',label:'분야 집계',excerpt:'각 토픽의 논문 100편 기준'},
+        {id:'G2',kind:'paper',node_id:'n2',label:'New measurement',url:'/papers/new/index.html',excerpt:'신규 측정 자료'},
+        {id:'G3',kind:'paper',node_id:'n3',label:'Earlier measurement',url:'/papers/old/index.html',excerpt:'기존 측정 자료'}],
+      presentation:{title:'연구 분야별 비중',columns:['연구 분야','NeurIPS 2026','과거 자료','비중 차이'],
+        rows:[{cells:['측정','12편 (12.0%)','10편 (10.0%)','+2.0%p'],refs:['G1']}],figures:[]}
+    };
+    const prompt='#ai4s-neurips2026의 AI for Science 연구는 과거 #ai4s와 어떤 차이가 있어?';
+    await page.selectOption('#chatProvider','anthropic');
+    await page.selectOption('#chatFigure','banana');
+    await page.evaluate(()=>requests.length=0);
+    await ask(prompt);
+    await send({type:'complete',result:comparison},true);
+    const table=completed.locator('.answer-table table');
+    await table.waitFor();
+    assert.deepEqual(await table.locator('thead th').allTextContents(),comparison.presentation.columns);
+    assert.deepEqual(await table.locator('tbody tr span').allTextContents(),comparison.presentation.rows[0].cells);
+    assert.equal(await table.locator('tbody small').textContent(),'[G1]');
+    assert.match(await completed.locator('.chat-author').innerText(),/KG 직접 조회 · 모델 호출 없음/);
+    assert.equal(await completed.locator('.chat-applied-scope').innerText(),'적용한 검색 범위 '+comparison.context.scope_note);
+    const rendered=await completed.innerText();
+    assert.equal(rendered.match(/핵심 답변/g)?.length,1);
+    assert.ok(rendered.indexOf('핵심 답변')<rendered.indexOf('비중 차이'));
+    assert.doesNotMatch(rendered,/API 비용|Cloud fixture|추론 단계/);
+    assert.equal(await completed.locator('.answer-hwpx').count(),1);
+    assert.deepEqual(await page.evaluate(()=>requests),['/api/chat/plan']);
+    assert.deepEqual(await page.evaluate(()=>shown),['n2','n3']);
+    const toggle=completed.locator('.chat-ref-button');
+    await toggle.click();
+    assert.deepEqual(await page.evaluate(()=>shown),[]);
+    await toggle.click();
+    assert.deepEqual(await page.evaluate(()=>shown),['n2','n3']);
+    for(const ref of comparison.citations) {
+      await completed.locator('.chat-citation').filter({hasText:'['+ref.id+']'}).first().click();
+      const row=completed.locator('.chat-evidence li[data-ref="'+ref.id+'"]');
+      assert.ok(await row.evaluate(node=>document.activeElement===node));
+      assert.equal(await row.locator('blockquote').textContent(),ref.excerpt);
+      if(ref.url)assert.equal(await row.locator('a').getAttribute('href'),'http://localhost'+ref.url);
+    }
+    await page.click('#chatNew');
+    await page.fill('#chatQuestion','논문 A와 논문 B의 차이점은?');
+    await page.evaluate(()=>requests.length=0);
+    await page.click('#chatEvidenceOnly');
+    await page.waitForFunction(()=>calls.at(-1).body.provider==='kg');
+    await send({type:'complete',result:comparison},true);
+    await table.waitFor();
+    assert.equal(await page.locator('#chatProvider').inputValue(),'anthropic');
+    assert.deepEqual(await page.evaluate(()=>requests),['/api/chat/plan']);
+    await table.locator('small .chat-citation').click();
+    assert.ok(await completed.locator('li[data-ref="G1"]').evaluate(item=>document.activeElement===item));
+    assert.equal(await completed.locator('.chat-deepen').count(),1);
+    await page.click('#chatNew');
+    const list={name:'AI4S_list.html',chars:99996,partial:true,listed_count:564};
+    await page.setInputFiles('#chatFileInput',{name:list.name,mimeType:'text/html',buffer:Buffer.from('<p>목록</p>')});
+    await page.locator('.chat-file-chip.ready').waitFor();
+    await ask(prompt+' 첨부파일의 Natural/Applied Science 논문만 비교해 줘.');
+    assert.deepEqual(await page.evaluate(()=>calls.at(-1).body.attachments),['file-list']);
+    await send({type:'complete',result:{...comparison,context:{...comparison.context,
+      retrieval:'topic-contrast',attachments:[list]}}},true);
+    await table.waitFor();
+    assert.equal(await completed.locator('.chat-message-settings').innerText(),
+      'AI4S_list.html · Natural/Applied Science 논문 링크 564편 확인');
+    assert.equal(await completed.locator('.chat-deepen').count(),0);
+    await page.click('#chatNew');
     await page.evaluate(value=>{window.legacy=value;window.planStream=false;},result);
     await page.evaluate(()=>{
       window.offline=true;
@@ -254,6 +334,12 @@ const path=require('node:path');
     assert.ok(await completed.nth(1).locator('li[data-ref="G1"]').evaluate(item=>document.activeElement===item));
     await completed.first().locator('.chat-citation').click();
     assert.ok(await completed.first().locator('li[data-ref="G1"]').evaluate(item=>document.activeElement===item));
+    await page.click('#chatNew');
+    await page.evaluate(value=>{window.legacy=value;requests.length=0;},comparison);
+    await ask(prompt);
+    await table.waitFor();
+    assert.equal(await page.evaluate(()=>calls.at(-1).body.provider),'kg');
+    assert.deepEqual(await page.evaluate(()=>requests),['/api/chat/plan']);
     assert.deepEqual(errors,[]);
     console.log('Plan candidates, inline results, streaming, citations, UTF-8 chunks, cancellation, interruption, stale replies and JSON fallback passed.');
   } finally {await browser.close();}

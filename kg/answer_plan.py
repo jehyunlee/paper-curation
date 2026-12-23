@@ -53,7 +53,10 @@ def prompt(request):
     system = (
         "당신은 지식그래프 질의응답의 답변 계획자입니다. 질문에 답하지 말고, 답하기 전에 세울 계획만 JSON으로 작성하세요. "
         "계획하기 전에 질문, 대화 이력, 검색 범위, 근거 목록, 웹 검색 결과를 모두 검토하세요. "
-        "근거 목록은 질문의 핵심어로 지식그래프 전체에서 찾은 후보를 관련도 순으로 보여 줍니다. "
+        "먼저 질문의 대상·기간·포함·제외 조건을 확인하고 서버가 확정한 검색 범위를 지키세요. "
+        "비교 집단이 지정되면 양쪽의 근거를 골고루 남기고, 차이를 판단할 동일한 기준을 계획하세요. "
+        "해석이 여럿이면 확인할 조건과 근거의 한계를 밝히고 근거 없이 모집단을 바꾸지 마세요. "
+        "근거 목록은 확정된 검색 범위에서 질문의 핵심어로 찾은 후보입니다. "
         "G1은 그래프 집계이고, 나머지는 노드·논문마다 요약과 리뷰 일부를 짧게 담았습니다. "
         "사용자가 첨부한 파일이 있으면 그 발췌도 ‘첨부파일:’ 제목으로 들어 있습니다. "
         "답변의 근거는 G1 집계, 첨부파일, keep에 남긴 근거(같은 내용에 리뷰 발췌를 더해), queries로 더 찾은 자료이며 "
@@ -221,6 +224,11 @@ def card(plan, *, limit, kept=(), evidence=0, files=(), web=0, history=0, topics
                  outline=[(item["heading"], item["focus"]) for item in plan["outline"]])
 
 
+def single_fact():
+    return _card("procedure", GENERAL, "리뷰 문장 확인",
+                 method="후보 논문 한 편에서 질문에 해당하는 문장을 선택하고 인용을 대조합니다.")
+
+
 def unplanned(*, evidence=0, files=(), web=0, history=0, topics="", selected=False, failure=""):
     """The box when the planning call failed: why, and that the answer uses what the question's keywords found."""
     route, title = _kind(files)
@@ -233,7 +241,23 @@ def procedure(sources, context, *, method="", detailed=False):
     """A dedicated route's box: its fixed procedure, the population it settled on and the answer layout."""
     route = context["retrieval"]
     scope = (sources[0]["text"] if sources else "") or context.get("plan_error") or context.get("comparison_error") or ""
-    if route in {"registry-count", "doi-lookup"}:
+    if context.get("emerging"):
+        return _card("procedure", route, context["answer_plan"], scope=scope,
+                     method=context["emerging"]["method"],
+                     outline=[("세부 분류 대조", "과거 자료에 같은 분류가 있는지 확인합니다."),
+                              ("연구 사례", "대표 논문의 리뷰에서 검증한 문장을 인용합니다.")])
+    if context.get("field_pairs"):
+        return _card("procedure", route, context["answer_plan"], scope=scope,
+                     method="앞서 비교한 두 집단에서 같은 분야와 세부 주제를 다룬 논문을 한 편씩 선정합니다.",
+                     groups=list(dict.fromkeys(pair["field"] for pair in context["field_pairs"].values())),
+                     outline=[("연구 내용 비교", "각 분야의 대표 사례에서 연구 질문과 접근 방법이 어떻게 다른지 설명합니다."),
+                              ("근거", "각 사례의 리뷰 문장과 출처를 나란히 표시합니다.")])
+    if context.get("deeper_evidence"):
+        return _card("procedure", route, "근거 논문 심층 조사",
+                     method="원래 질문의 검색 조건을 유지하고 선별한 논문에서 후속 질문의 근거를 대조합니다.",
+                     groups=[item["title"] for item in sources],
+                     outline=[("핵심 답변", "인용 가능한 결론"), ("검증", "사례와 적용 조건, 확인할 수 없는 점")])
+    if context.get("direct_answer") or route in {"registry-count", "doi-lookup", "topic-contrast"}:
         return _card("procedure", route, context["answer_plan"], method=method, scope=scope,
                      outline=[("결과", "생성 모델을 거치지 않고 현재 그래프의 근거를 그대로 표시")])
     if route == "research-landscape":
@@ -252,7 +276,9 @@ def procedure(sources, context, *, method="", detailed=False):
                     ("확인 범위와 과제", "현재 확인된 범위와 가장 중요한 미해결 문제")] if detailed else
                    [("핵심 연구", "발표일과 서지 소속으로 연결한 핵심 연구"),
                     ("한계", "근거가 적을 때의 한계와 자료 공백")])
-        return _card("procedure", route, "기관 연구 현황", goal=f"{context['institution']}의 연구 현황과 성과 흐름",
+        goal = (f"{context['institution']} 소속 저자가 참여한 연구 내용" if "author_linked_count" in context
+                else f"{context['institution']}의 연구 현황과 성과 흐름")
+        return _card("procedure", route, "기관 연구 현황", goal=goal,
                      scope=scope, outline=outline + [("검색 범위", "서지 소속 검색 범위와 제외 기준")])
     if route == "paper-comparison":
         names = context.get("comparison_names") or []

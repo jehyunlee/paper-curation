@@ -27,6 +27,16 @@ def example():
                 citations=refs, presentation=view)
 
 
+def partial_example():
+    context = {"retrieval": "general", "matched_count": 93}
+    text = "합성 경로를 결정 구조에 따라 분류했다."
+    refs = [citation("G7", excerpt=text)]
+    view = views.build("소재 연구", context, [dict(source_id="G7", text=text, quote=text)], refs)
+    view["verification_notice"] = ("인용 근거를 확인한 1개 문단으로 작성했습니다. 검증을 통과하지 못한 18개 문단을 "
+                                   "제외했습니다(단위 10건, 측정 조건 3건, 증감·부정 2건, 기타 3건).")
+    return dict(status="completed", answer=text + " [G7]", citations=refs, presentation=view, context=context)
+
+
 class SentenceTests(unittest.TestCase):
     def test_endings_and_qualifiers(self):
         for text, expected in [
@@ -127,6 +137,40 @@ class SentenceTests(unittest.TestCase):
             summary = json.loads((Path(work)/"draft.json").read_text())["summary"]
         self.assertEqual(summary[0]["text"], "두 연구의 검증 범위가 다름")
         self.assertEqual(summary[1]["text"], "둘 간 계승 관계는 확인되지 않았음")
+
+    def test_verification_notice_keeps_the_findings_and_is_not_evidence(self):
+        result = partial_example()
+        with tempfile.TemporaryDirectory() as work:
+            export.prepare(Path(work), "소재 연구", result, [])
+            draft = json.loads((Path(work)/"draft.json").read_text())
+            findings = json.loads((Path(work)/"findings.json").read_text())
+            sources = json.loads((Path(work)/"sources.json").read_text())
+        self.assertEqual(list(sources), ["S1"])
+        self.assertEqual(sources["S1"]["title"], "논문 G7")
+        self.assertNotIn("18개 문단", str(findings))
+        self.assertNotIn("93편", str(draft))
+        self.assertEqual(draft["summary"][0]["text"], "합성 경로를 결정 구조에 따라 분류")
+        self.assertIn("본문에 인용한 연구 논문 1편", str(draft["summary"]))
+        [scope] = [s["text"] for s in draft["summary"] if s["label"] == "검증 범위"]
+        self.assertIn("1개 문단", scope)
+        self.assertIn("18개 문단을 제외", scope)
+        self.assertIn("단위 10건, 측정 조건 3건, 증감·부정 2건, 기타 3건", scope)
+        self.assertNotIn("[S", scope)
+        self.assertIsNone(export._DA_ENDING.search(scope))
+
+    def test_verification_scope_preserves_verified_cross_paper_summaries(self):
+        for count in (1, 3, 5):
+            result = example()
+            result["presentation"]["verification_notice"] = "인용이 확인되지 않은 2개 문단을 제외했습니다."
+            items = [dict(label=f"분석{i}", summary=f"개별 연구의 결과 {i}", detail="검토 자료에 한정", refs=["G1"])
+                     for i in range(count)]
+            result["presentation"]["insights"] = dict(items=items)
+            with self.subTest(count=count), tempfile.TemporaryDirectory() as work:
+                export.prepare(Path(work), "두 연구의 관계", result, [])
+                draft = json.loads((Path(work)/"draft.json").read_text())
+                self.assertEqual([s["text"] for s in draft["summary"][:count]], [i["summary"] for i in items])
+                self.assertLessEqual(len(draft["summary"]), 5)
+                self.assertEqual(str(draft).count("2개 문단을 제외"), 1)
 
 
 class DiagramTests(unittest.TestCase):
@@ -563,6 +607,122 @@ class OnlineTests(unittest.TestCase):
             self.assertEqual(api.request(path,dict(req, allow_online=True)).status,200)
             generate.assert_called_once()
         self.assertEqual(api.request("/api/answers/hwpx",dict(answer_id=saved["answer_id"],path="/tmp/no")).status,400)
+
+    @unittest.skipUnless(export.BUILD.is_file() and export.PYTHON.is_file(),"local AI4S policy report installation")
+    def test_institution_supplement_is_separate_from_numbered_sources_and_search_only_titles(self):
+        result = partial_example()
+        result["citations"][0]["node_id"] = "paper:cited"
+        result["context"].update(retrieval="institution-survey", additional_papers=[
+            dict(node_id="paper:extra", label="검색으로만 확인한 논문", url="/papers/private/index.html",
+                 affiliations=["검색 전용 소속"], sections=[dict(text="검색 결과의 비공개 내용")]),
+            dict(node_id="paper:review", label="선별 논문 중복"),
+            dict(node_id="paper:cited", label="본문 논문 중복"),
+        ])
+        result["presentation"]["survey_supplement"] = [
+            dict(id="G3", kind="paper", node_id="paper:review", label="첫 선별 논문 <A & B>",
+                 url="/papers/local/index.html", reason="validation", affiliations=["사례 연구소"],
+                 sections=[dict(label="개요", line=23, text="비교 대상은 A < B & C였다."),
+                           dict(label="한계", line=41, text="**반복 검증**은  없었다."),
+                           dict(label="성과", line=64, text="제외 문장 [S8] [G3]")]),
+            dict(id="G6", kind="paper", node_id="paper:bib", label="서지만 있는 논문",
+                 url="/papers/bib/index.html", reason="not_cited", sections=[],
+                 bibliography=dict(text="J. Seo, 서지만 있는 논문. https://doi.org/10.1234/abc.",
+                                   url="https://doi.org/10.1234/abc")),
+        ]
+        with tempfile.TemporaryDirectory() as empty:
+            data, review_count = export.render("기관 연구", result, [], papers_root=empty)
+        self.assertEqual(review_count, 0)
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            self.assertIsNone(z.testzip())
+            root = ElementTree.fromstring(z.read("Contents/section0.xml"))
+            header = ElementTree.fromstring(z.read("Contents/header.xml"))
+            preview = z.read("Preview/PrvText.txt").decode()
+        text = "\n".join("".join(p.itertext()) for p in root)
+        cited, appendix = text.split("보충 참고문헌", 1)
+        self.assertIn("[1] 논문 G7", cited)
+        self.assertIn("본문에 인용한 연구 논문 1편", cited)
+        self.assertNotIn("선별 논문", cited)
+        self.assertNotIn("[2]", text)
+        review, extra = appendix.split("검색된 추가 논문")
+        for value in ("Paper Curation 리뷰 발췌", "첫 선별 논문 <A & B>", "사례 연구소", "모델 문단", "인용 검증", "개요",
+                      "23행", "비교 대상은 A < B & C였다.", "한계", "41행", "**반복 검증**은  없었다.",
+                      "J. Seo, 서지만 있는 논문", "본문 미인용", "서지정보만", "https://doi.org/10.1234/abc"):
+            self.assertIn(value, review)
+        self.assertEqual(review.count("https://doi.org/10.1234/abc"), 1)
+        self.assertIn("검색으로만 확인한 논문", extra)
+        self.assertNotIn("검색으로만 확인한 논문", review)
+        for forbidden in ("/papers/", "중복", "검색 전용 소속", "비공개 내용", "[S8]", "[G3]", "paper:", "제외 문장"):
+            self.assertNotIn(forbidden, text + preview)
+        self.assertNotRegex(appendix, r"\[\d+\]")
+        added = list(root)[next(i for i,p in enumerate(root) if "보충 참고문헌" in "".join(p.itertext())):]
+        self.assertEqual(added[0].get("pageBreak"), "1")
+        self.assertEqual(len(added), len({p.get("id") for p in added}))
+        for name in ("paraPr", "charPr"):
+            styles = {e.get("id") for e in header.findall(".//{*}" + name)}
+            self.assertTrue(all(e.get(name + "IDRef") in styles for p in added for e in p.iter()
+                                if e.get(name + "IDRef")))
+
+    @unittest.skipUnless(export.BUILD.is_file() and export.PYTHON.is_file(),"local AI4S policy report installation")
+    def test_institution_only_graph_scope_when_no_model_paragraph_passes(self):
+        question = "사례 기관 연구 내용"
+        context = dict(retrieval="institution-survey", institution="사례 기관", survey_supplement_only=True)
+        scope = "소속 미확인 1건을 제외한 2건을 검색했습니다. 대표 자료 2건을 선별했습니다."
+        refs = [citation(kind="graph", node_id=None, label="사례 기관 서지 검색 범위", excerpt=scope)]
+        view = views.build(question, context, [], refs)
+        self.assertEqual(view["rows"], [])
+        view["verification_notice"] = ("관련 논문은 찾았지만 생성한 2개 문단 모두 근거를 확인할 수 없어 제외했습니다. "
+                                        "보충 참고문헌에서 1편의 리뷰 발췌를 확인할 수 있습니다.")
+        unsafe = ["https://example.org", "/Users/private", "file:///tmp/test", "[G4.2]", "[1]",
+                  "<a>링크</a>", "\x00", "zotero://select/abc", "[로컬](relative.txt)", "localhost:8888"]
+        view["survey_supplement"] = [
+            dict(id="G2", kind="paper", node_id="paper:test", label="보존 사례", reason="validation",
+                 sections=[dict(label="개요", text="**결과**가 달라졌다.", line=42)]),
+            dict(id="G3", kind="paper", node_id="paper:bib", label="주소 포함 사례", reason="validation",
+                 bibliography=dict(url="https://example.org/unsafe"),
+                 sections=[dict(label="결과", text="출력 금지 " + value, line=60) for value in unsafe]),
+        ]
+        result = dict(status="completed", answer="**검색 범위**\n" + scope + " [G1]",
+                      context=context, presentation=view, citations=refs)
+        with tempfile.TemporaryDirectory() as empty:
+            api = AnswerService(papers_root=empty)
+            saved = api.register(question, result)
+            response = api.request("/api/answers/hwpx", dict(answer_id=saved["answer_id"]))
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.headers["X-Review-Count"], "0")
+        with zipfile.ZipFile(io.BytesIO(response.body)) as z:
+            text = "".join(ElementTree.fromstring(z.read("Contents/section0.xml")).itertext())
+            preview = z.read("Preview/PrvText.txt").decode()
+        for expected in ("검색 범위", "대표 자료 2건", "생성한 2개 문단 모두", "보존 사례",
+                         "보충 참고문헌 · 2편", "42행", "**결과**가 달라졌다.", "주소 포함 사례", "서지정보만"):
+            self.assertIn(expected, text)
+        for unexpected in ("연구 결과 종합", "연구별 주요 결과", "출력 금지", "example.org", "60행",
+                           "[G1]", "[1]", "[S1]", "붙임  참고문헌"):
+            self.assertNotIn(unexpected, text + preview)
+
+    @unittest.skipUnless(export.BUILD.is_file() and export.PYTHON.is_file(),"local AI4S policy report installation")
+    def test_institution_search_only_titles_need_no_supplement(self):
+        result = partial_example()
+        result["context"].update(retrieval="institution-survey", additional_papers=[
+            dict(node_id=f"paper:other-{i}", label=f"추가 후보 {i:02d}") for i in range(40)])
+        with tempfile.TemporaryDirectory() as empty:
+            data, _ = export.render("기관 연구", result, [], papers_root=empty)
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            text = "".join(ElementTree.fromstring(z.read("Contents/section0.xml")).itertext())
+        self.assertNotIn("보충 참고문헌", text)
+        self.assertEqual(text.split("검색된 추가 논문")[1].count("추가 후보"), 40)
+
+    @unittest.skipUnless(export.BUILD.is_file() and export.PYTHON.is_file(),"local AI4S policy report installation")
+    def test_single_verified_paragraph_exports_with_scope_before_the_first_citation(self):
+        data, review_count = export.render("소재 연구", partial_example(), [])
+        self.assertEqual(review_count, 0)
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            text = "".join(ElementTree.fromstring(z.read("Contents/section0.xml")).itertext())
+            preview = z.read("Preview/PrvText.txt").decode()
+        self.assertLess(text.index("검증 범위"), text.index("[1]"))
+        self.assertIn("18개 문단을 제외", text)
+        self.assertIn("단위 10건", preview)
+        self.assertIn("논문 G7", text)
+        self.assertNotIn("[2]", text)
 
     @unittest.skipUnless(export.BUILD.is_file() and export.PYTHON.is_file(),"local AI4S policy report installation")
     def test_skill_builds_an_editable_table_with_figure_and_numbered_sources(self):

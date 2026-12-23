@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from kg import chat_models
+from kg import chat_models, comparison
 from kg.build_knowledge_graph import browser_views
 from kg.chat import ChatError, ChatService, MAX_SOURCE_CHARS
 from kg.test_chat import FakeRuntime, shared_runtime
@@ -66,7 +66,101 @@ class ComparisonTests(unittest.TestCase):
         self.service = ChatService(self.kg, self.papers, runtime=self.runtime)
 
     def retrieve(self, question=QUESTION, scope=None):
-        return self.service.corpus.retrieve(question, [], scope or {})
+        return self.service.corpus.retrieve(question, [], scope or {}, allow_embeddings=False)
+
+    def mapping_systems(self):
+        self.nodes[0].update(label="Towards a Solar Co-Mapper")
+        self.nodes[1].update(label="The Solar Mapper: Mapping roofs")
+        self.nodes[2].update(label="Evaluating Solar Mapper: Findings from field trials")
+        self.nodes[5].update(label="Orchid", ror_id="012345678", country="Japan")
+        self.nodes[6].update(label="Alpine AI", ror_id="022345678", country="Canada")
+        self.nodes[10].update(label="The Solar Mapper-v2: Mapping roofs at scale", doi="10.1/version")
+        self.edges = [edge("first", "lab", "affiliated_with", "scopus+pdf")]
+        self.edges.extend(edge(k, "noise", "affiliated_with", "scopus+pdf") for k in ("second", "third", "blog"))
+        self.configure()
+
+    def test_institution_shorthand_identifies_originals_and_their_own_reviews(self):
+        self.mapping_systems()
+        for q in ("Orchid의 Solar Co-Mapper와 Alpine의 Solar Mapper는 무엇이 다르지?",
+                  'Orchid의 "Solar Co-Mapper"와 Alpine AI의 "Solar Mapper"는 뭐가 달라?',
+                  "Orchid의 Solar Co Mapper와 Alpine의 Solar Mapper를 비교해줘"):
+            with self.subTest(question=q):
+                sources, citations, ctx = self.retrieve(q)
+                self.assertTrue(ctx["qualified_comparison"])
+                self.assertEqual(ctx["retrieval"], "paper-comparison")
+                self.assertEqual(ctx["paper_ids"], ["n0", "n1"])
+                self.assertEqual([c["id"] for c in citations], ["G1", "G2", "G3"])
+                self.assertEqual([c["url"] for c in citations[1:]],
+                                 ["/papers/first/index.html", "/papers/second/index.html"])
+                self.assertIn("Orchid", sources[0]["text"])
+                self.assertIn("Alpine AI", sources[0]["text"])
+                self.assertIn("Review body first.", sources[1]["text"])
+                self.assertIn("Review body second.", sources[2]["text"])
+        _, _, ctx = self.retrieve("Alpine의 Solar Mapper v2와 Orchid의 Solar Co-Mapper의 차이는?")
+        self.assertEqual(ctx["paper_ids"], ["n10", "n0"])
+
+    def test_weak_mismatched_and_ambiguous_owners_cannot_be_skipped(self):
+        self.mapping_systems()
+        self.edges[1] = edge("second", "noise", "affiliated_with", "pdf")
+        self.nodes[1]["essence"] = "Alpine AI의 Solar Mapper를 소개했다."
+        self.configure()
+        for prefix in ("Alpine", "Orchid", "Unknown"):
+            with self.subTest(prefix=prefix):
+                sources, citations, ctx = self.retrieve(f"Orchid의 Solar Co-Mapper와 {prefix}의 Solar Mapper 비교")
+                self.assertTrue(ctx["qualified_comparison"])
+                self.assertIn("comparison_error", ctx)
+                self.assertFalse(sources or citations)
+        self.edges[1] = edge("second", "noise", "affiliated_with", "scopus+pdf")
+        self.nodes.append(dict(self.nodes[6], id="other-lab", ror_id="032345678", country="Japan"))
+        self.configure()
+        q = "Orchid의 Solar Co-Mapper와 Alpine AI의 Solar Mapper 차이는?"
+        self.assertIn("comparison_error", self.retrieve(q)[2])
+        self.assertEqual(self.retrieve(q.replace("Alpine AI", "Alpine AI (Canada)"))[2]["paper_ids"], ["n0", "n1"])
+        self.assertFalse(self.runtime.requests)
+
+    def test_no_substitution_when_only_a_followup_or_critique_is_available(self):
+        self.mapping_systems()
+        self.nodes[1]["label"] = "A follow-up study on solar power"
+        self.configure()
+        q = "Orchid의 Solar Co-Mapper와 Alpine의 Solar Mapper는 어떻게 달라?"
+        self.assertIn("comparison_error", self.retrieve(q)[2])
+        self.assertEqual(self.retrieve(q.replace("Solar Mapper는", "Solar Mapper-v2는"))[2]["paper_ids"], ["n0", "n10"])
+        self.nodes[2]["label"] = "The Solar Mapper: An independent evaluation"
+        self.configure()
+        self.assertIn("comparison_error", self.retrieve(q)[2])
+
+    def test_quoted_titles_with_possessives_keep_their_original_meaning(self):
+        self.nodes[0]["label"] = "저층 지붕의 구조"
+        self.nodes[1]["label"] = "고층 지붕의 형태"
+        self.configure()
+        _, _, ctx = self.retrieve('"저층 지붕의 구조"와 "고층 지붕의 형태"는 무엇이 다르지?')
+        self.assertEqual(ctx["paper_ids"], ["n0", "n1"])
+        self.assertNotIn("qualified_comparison", ctx)
+
+    def test_only_explicit_abbreviations_resolve_and_ambiguous_matches_stop(self):
+        self.mapping_systems()
+        self.nodes[1]["label"] = "Solar Roof Mapper (SRM): Coverage and depth"
+        self.configure()
+        q = "Orchid의 Solar Co-Mapper와 Alpine의 SRM을 비교해 줘"
+        self.assertEqual(self.retrieve(q)[2]["paper_ids"], ["n0", "n1"])
+        self.nodes[1]["label"] = "Solar Roof Mapper: Coverage and depth"
+        self.configure()
+        self.assertIn("comparison_error", self.retrieve(q)[2])
+        self.nodes[1]["label"] = "SRM: Coverage and depth"
+        self.nodes[10]["label"] = "SRM: A different approach"
+        self.configure()
+        self.assertIn("여러 편", self.retrieve(q)[2]["comparison_error"])
+
+    def test_incidental_title_terms_and_date_filters_stay_out_of_the_paper_pair_route(self):
+        self.mapping_systems()
+        self.nodes[2]["label"] = "Rainfall observations in spring"
+        self.nodes[3]["label"] = "Snowfall measurements"
+        self.configure()
+        for q in ("Rainfall과 Snowfall의 비교", "Solar Co-Mapper와 Solar Mapper의 2024년 차이",
+                  "Solar Co-Mapper와 Solar Mapper는 최근 2년간 어떻게 달라졌지?"):
+            with self.subTest(question=q):
+                self.assertIsNone(comparison.retrieve(self.service.corpus, self.service.corpus._view({}),
+                                                     q, None, {}, MAX_SOURCE_CHARS))
 
     def test_graph_intersection_uses_ids_both_edge_directions_and_all_views(self):
         sources, cites, ctx = self.retrieve(scope={"mode": "topic", "topic": "other", "selected_id": "n9"})

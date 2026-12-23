@@ -1,6 +1,7 @@
 """KG-grounded chat regression tests; no live inference or credentials required."""
 from __future__ import annotations
 
+import base64
 import http.client
 import json
 import re
@@ -146,6 +147,32 @@ class ChatTests(unittest.TestCase):
         which is why one selected node means the same node in every view and on the server."""
         return "n" + str(next(number for number, node in enumerate(self.nodes) if node["id"] == archival_id))
 
+    def test_followup_retrieves_the_previous_actual_citation_even_after_replanning(self):
+        self.runtime.response = dict(status="completed", data={"claims": [
+            dict(source_id="G2", quote="Agent chemistry", text="이 논문을 참고하세요.")]})
+        initial = self.service.answer(dict(question="chemistry"))
+        self.assertEqual(initial["citations"][0]["node_id"], self.node_id("a"))
+        body = dict(question="[G2] 논문에서 연구의 한계는?", continuation_id=initial["continuation_id"],
+                    history=[dict(role="assistant", content="[G2] Robotics outside topic")])
+        plan = self.service.plan(body)
+        self.assertIn("인용 논문 1편", plan["plan"]["scope_note"])
+        result = self.service.answer(dict(body, plan_id=plan["plan_id"]))
+        self.assertEqual(result["context"]["paper_count"], 1)
+        self.assertEqual(result["citations"][0]["node_id"], self.node_id("a"))
+        for request in (self.runtime.plan_requests[-1], self.runtime.requests[-1]):
+            self.assertEqual([s["title"] for s in request["sources"][1:]], ["Agent chemistry"])
+        with self.assertRaisesRegex(ChatError, "출처"):
+            self.service.plan(dict(body, question="[G9] 논문 자세히 알려 줘"))
+        for follow in ("그럼 결과는?", "연구 방법은?", "그중 한계는?"):
+            request = dict(body, question=follow, continuation_id=result["continuation_id"])
+            result = self.service.answer(request)
+            self.assertEqual(result["context"]["paper_count"], 1)
+            self.assertEqual(result["citations"][0]["node_id"], self.node_id("a"))
+            self.assertIn("인용 논문 1편", result["context"]["scope_note"])
+        plan = self.service.plan(dict(body, question="새 질문, robotics", continuation_id=result["continuation_id"]))
+        self.assertNotIn("인용 논문", plan["plan"].get("scope_note", ""))
+        self.assertEqual(self.runtime.plan_requests[-1]["answer_plan"]["history"], [])
+
     def test_each_distinct_verified_quote_survives_for_the_same_paper(self):
         plan = self.runtime.generate
         def respond(request):
@@ -159,6 +186,36 @@ class ChatTests(unittest.TestCase):
         result = self.service.answer({"question": "Agent chemistry"})
         self.assertEqual(len(result["citations"]), 1)
         self.assertEqual(result["citations"][0]["excerpt"], "Agent chemistry\n\nAgents improve chemistry.")
+
+    def test_reordered_keywords_share_only_the_current_snapshot_ranking(self):
+        view = self.corpus._view({})
+        view["digests"] = {}
+        ranked, _ = self.corpus._scores(view, ["chemistry", "agent"])
+        self.assertTrue(ranked)
+        ranked.clear()
+        with patch.object(self.corpus, "_score_nodes", side_effect=AssertionError):
+            self.assertTrue(self.corpus._scores(view, ["agent", "chemistry"])[0])
+        self.assertEqual(len(self.corpus.rankings), 1)
+        self.corpus._scores(dict(view, searchable=view["searchable"].copy()), ["new"])
+        self.assertEqual(len(self.corpus.rankings), 1)
+
+    def test_original_passages_are_local_scoped_and_literal(self):
+        quote = "The accuracy was 81.2% on held-out data."
+        path = self.papers / "paper-a" / "text.md"
+        path.write_text("# Study\nAccuracy was 49%, while precision was 81.2%.\n" + quote + "\n## References\nAccuracy was 99%.")
+        self.runtime.generate = lambda _: self.fail("original passed to model")
+        question = "‘Agent chemistry’ 원문에서 정확도 81.2% 근거 문장"
+        result = self.service.answer({"question": question})
+        self.assertEqual(result["provider"], "kg")
+        self.assertTrue(result["context"]["local_only"])
+        self.assertEqual(set(result["context"]["timings_ms"]), {"retrieval"})
+        self.assertEqual([(c["original_line"], c["excerpt"]) for c in result["citations"]], [(3, quote)])
+        for q in (question.replace("81.2", "99"), "#robotics " + question,
+                  "원문에서 ABCDEX의 한계는?", "원문에서 정확도 ‘81.2%’로 보았던 ABCDEX의 한계는?"):
+            self.assertEqual(self.service.answer({"question": q})["citations"], [])
+        path.unlink()
+        path.symlink_to(path.parent / "review.md")
+        self.assertEqual(self.service.answer({"question": question})["context"]["original_count"], 0)
 
     def test_local_fact_quotes_only_the_selected_review_lines(self):
         quote = "한 실험실에서만 평가해 다른 환경에서의 재현성은 검증하지 못했다."
@@ -183,6 +240,8 @@ class ChatTests(unittest.TestCase):
         result = self.service.answer(body)
         citation, = result["citations"]
         self.assertIn(quote, citation["excerpt"])
+        self.assertEqual(result["context"]["plan_status"], "single-fact")
+        self.assertEqual(set(result["context"]["timings_ms"]), {"retrieval", "generation"})
         self.assertEqual(result["answer"], f"**리뷰 발췌**\n{citation['excerpt']} [{citation['id']}]")
         tamper = True
         with self.assertRaisesRegex(ChatError, "선택한 리뷰 문장"):
@@ -235,6 +294,66 @@ class ChatTests(unittest.TestCase):
         self.assertIn("명령", self.runtime.requests[0]["question"])
         self.assertFalse(any(k in self.runtime.requests[0] for k in ("inquiry", "landscape", "paper_comparison")))
 
+    def test_refinement_preserves_attached_history_and_2026_topic(self):
+        topic = "ai4s-neurips2026"
+        self.set_graph([
+            dict(id="a", kind="paper", slug="paper-a", label="AI for Science at NeurIPS",
+                 topics=[topic], date="2026-12-01"),
+            dict(id="b", kind="paper", slug="paper-b", label="AI for Science outside the topic",
+                 topics=["other"], date="2024-01-01"),
+            dict(id="t", kind="topic", label=topic, topic=topic),
+            dict(id="u", kind="topic", label="other", topic="other"),
+        ], [])
+        body = "AI for Science in 2024. ".ljust(99_996, "x")
+        file = self.service.files.upload("AI4S_list.html", base64.b64encode(f"<p>{body}</p>".encode()).decode())
+        self.assertEqual(file["chars"], 99_996)
+        self.runtime.config = lambda: {"providers": [
+            {"id": "google", "available": True, "model": "test-model",
+             "settings": {"effort": {"options": [{"id": "medium"}]}}}]}
+        request = dict(question="첨부파일에 의하면, #ai4s-neurips2026 에서 발표된 AI for Science 연구 내용들과, "
+                                "2025년 이전 논문들과의 차이점은?",
+                       provider="google", effort="medium", web_search=False, attachments=[file["id"]])
+        planned = self.service.plan(request)
+        result = self.service.answer({**request, "plan_id": planned["plan_id"]})
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["context"]["filter_topics"], [topic])
+        self.assertEqual(result["context"]["paper_count"], 1)
+        self.assertEqual(result["context"]["attachments"][0]["name"], file["name"])
+        self.assertIn("refinement", result["context"]["timings_ms"])
+        [planning], [answer] = self.runtime.plan_requests, self.runtime.requests
+        for call in (planning, answer):
+            sources = {s["title"]: s["text"] for s in call["sources"]}
+            self.assertIn("AI for Science at NeurIPS", sources)
+            self.assertNotIn("AI for Science outside the topic", sources)
+            self.assertIn("AI for Science in 2024.", sources["첨부파일: AI4S_list.html"])
+
+    def test_empty_refinement_reports_plan_error_without_answer_generation(self):
+        file = self.service.files.upload("note.txt", base64.b64encode(b"Chemistry findings").decode())
+        request = dict(question="#science chemistry", attachments=[file["id"]])
+        planned = self.service.plan(request)
+        message = "해당 기간의 소장 자료가 없습니다."
+        context = dict(retrieval="whole-kg-keyword-and-neighbours", plan_error=message,
+                       filter_topics=["science"], query="chemistry")
+        with (
+            patch.object(self.service.corpus, "retrieve", return_value=([], [], context)) as retrieve,
+            patch("kg.chat._attach_sources", side_effect=AssertionError("unexpected evidence after plan failure")),
+        ):
+            result = self.service.answer({**request, "plan_id": planned["plan_id"]})
+        retrieve.assert_called_once()
+        self.assertEqual(result["status"], "insufficient-data")
+        self.assertEqual(result["answer"], message)
+        self.assertEqual(result["citations"], [])
+        self.assertEqual(self.runtime.requests, [])
+
+    def test_file_citations_can_start_without_graph_sources(self):
+        from kg.chat import _attach_sources
+        document = dict(name="note.txt", text="Chemistry findings")
+        sources, citations = _attach_sources([], [], {}, [document], "chemistry")
+        [source], [citation] = sources, citations
+        self.assertEqual(source["text"], document["text"])
+        self.assertEqual(source["id"], citation["id"])
+        self.assertEqual(citation["kind"], "file")
+
     def test_a_quote_of_json_escaped_facts_is_verified_as_the_text_it_shows(self):
         """Node facts are JSON, so quotation marks in an essence reach the model escaped; the model copies
         the passage unescaped and that is still the exact passage."""
@@ -265,6 +384,39 @@ class ChatTests(unittest.TestCase):
             with self.subTest(ids=ids), self.assertRaises(ChatError):
                 self.service.answer(dict(question="첨부파일 요약", attachments=ids))
         self.assertEqual(self.runtime.requests, [])
+
+    def test_recovery_in_file_question_only_displays_server_paper_review_sentences(self):
+        text = "The local review reports chemistry gains."
+        document = self.root / "memo.txt"
+        document.write_text("첨부파일 고유 문장입니다.")
+        doc = self.service.files.attach_path(str(document))
+        value = dict(question="Agent chemistry", provider="local", attachments=[doc["id"]])
+        original = self.runtime.generate
+        target = "paper"
+
+        def respond(request):
+            if request.get("answer_plan"):
+                return original(request)
+            paper = next(s for s in request["sources"] if s["title"] == "Agent chemistry")
+            file = next(s for s in request["sources"] if s["title"].startswith("첨부파일:"))
+            self.assertIn(paper["id"], request["excerpt_papers"])
+            self.assertNotIn(file["id"], request["excerpt_papers"])
+            source = paper if target != "file" else file
+            quote = {"paper": text, "file": document.read_text(), "metadata": "Agent chemistry"}[target]
+            return dict(status="completed", unverified_claims=11, data=dict(claims=[
+                dict(source_id=source["id"], quote=quote, text=quote, excerpt_only=True),
+                dict(source_id=paper["id"], quote=text, text="제외해야 하는 결론")]))
+
+        self.runtime.generate = respond
+        result = self.service.answer(value)
+        self.assertTrue(result["context"]["excerpts_only"])
+        self.assertIn("원문 발췌 1개", result["presentation"]["verification_notice"])
+        self.assertIn(text, result["answer"])
+        self.assertNotIn("제외해야 하는 결론", str(result))
+        self.assertEqual([c["kind"] for c in result["citations"]], ["paper"])
+        for target in ("file", "metadata"):
+            with self.assertRaisesRegex(ChatError, "검증한 문장"):
+                self.service.answer(value)
 
     def test_attached_excerpt_budget_and_unverified_claim_are_rejected(self):
         from kg.chat import _attach_sources, MAX_SOURCE_CHARS
@@ -540,9 +692,56 @@ class ChatTests(unittest.TestCase):
         claim = {"text": "이 범위의 그래프 집계입니다.", "source_id": "G1", "quote": '"논문 수": '}
         self.runtime.response = {"status": "completed", "model": "test-model", "data": {"claims": [claim]},
                                  "unverified_claims": 2}
-        self.assertEqual(self.service.answer({"question": "논문 수를 근거로 분야를 설명해 줘"})["settings"]["unverified_claims"], 2)
+        result = self.service.answer({"question": "논문 수를 근거로 분야를 설명해 줘"})
+        self.assertEqual(result["settings"]["unverified_claims"], 2)
+        self.assertIn("2개 문단을 제외", result["presentation"]["verification_notice"])
         self.runtime.response = {**self.runtime.response, "unverified_claims": 0}
-        self.assertNotIn("unverified_claims", self.service.answer({"question": "논문 수를 근거로 분야를 설명해 줘"})["settings"])
+        result = self.service.answer({"question": "논문 수를 근거로 분야를 설명해 줘"})
+        self.assertNotIn("unverified_claims", result["settings"])
+        self.assertNotIn("verification_notice", result["presentation"])
+
+    def test_partial_report_has_only_retained_sources_rows_and_evidence(self):
+        from kg import answer_export
+        sentence = "합성 경로를 결정 구조에 따라 분류했다."
+        (self.papers / "paper-a" / "review.md").write_text("# Agent chemistry\n\n" + sentence)
+        memo = self.root / "memo.txt"
+        memo.write_text("정확도 90%.")
+        doc = self.service.files.attach_path(str(memo))
+        original = self.runtime.generate
+
+        def respond(request):
+            if request.get("answer_plan"):
+                return original(request)
+            paper = next(s for s in request["sources"] if s["title"] == "Agent chemistry")
+            file = next(s for s in request["sources"] if s["title"].startswith("첨부파일:"))
+            invalid = dict(source_id=file["id"], text="정확도 90%p.", quote="정확도 90%.")
+            kept = dict(source_id=paper["id"], text=sentence, quote=sentence)
+            reply = dict(status="completed", claims=[invalid] * 18 + [kept])
+            with patch.object(chat_models, "_local", return_value=reply) as generate:
+                result = chat_models.execute(dict(provider="local", model="test-model", settings={},
+                    params=dict(question=request["question"], sources=request["sources"])))
+                self.assertEqual(generate.call_count, 2)
+                self.assertNotIn(sentence, generate.call_args.args[-2])
+            return result
+
+        self.runtime.generate = respond
+        result = self.service.answer(dict(question="Agent chemistry", provider="local", attachments=[doc["id"]]))
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual([c["kind"] for c in result["citations"]], ["paper"])
+        self.assertEqual(result["context"]["evidence_quality"]["excluded_claims"], 18)
+        view = result["presentation"]
+        self.assertEqual(len(view["rows"]), 1)
+        self.assertIn("1개 문단으로 작성", view["verification_notice"])
+        self.assertIn("18개 문단을 제외했습니다(단위 18건)", view["verification_notice"])
+        self.assertNotIn("90%", str((view, result["answer"], result["citations"])))
+        self.assertNotIn("18개", result["answer"])
+        with tempfile.TemporaryDirectory() as tmp:
+            answer_export.prepare(Path(tmp), "Agent chemistry", result, [])
+            files = {name: json.loads((Path(tmp) / (name + ".json")).read_text())
+                     for name in ("draft", "findings", "sources")}
+        self.assertIn("단위 18건", str(files["draft"]))
+        self.assertIn("결정 구조", str(files["findings"]))
+        self.assertNotIn("90%", str(files))
 
     def test_the_service_and_the_worker_apply_the_same_citation_rule(self):
         import unicodedata
@@ -671,7 +870,9 @@ class ChatTests(unittest.TestCase):
                            "params": {"sources": sources, "question": "q"},
                            "settings": {"max_output_tokens": 4096, "effort": "low"}}
                 # The adapter itself is replaced, so no credential, CLI process or billable call happens here.
-                with patch.object(chat_models, adapter, return_value=reply) as called:
+                with patch.object(chat_models.subscription_cli, "generate",
+                                  side_effect=chat_models.subscription_cli.QuotaExhausted("quota")), \
+                        patch.object(chat_models, adapter, return_value=reply) as called:
                     result = chat_models.execute(request)
                 self.assertEqual((result["status"], result["provider"], result["model"]),
                                  ("completed", provider, "mock-model"))

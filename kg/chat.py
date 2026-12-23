@@ -27,16 +27,19 @@ from urllib.parse import urlsplit
 
 if __package__:
     from .affiliations import paper_members as _paper_members, confirmed
-    from . import relations, retrieval, graph_store, query_intent, concepts
-    from . import period, inquiry, insights, chat_files, snapshots
-    from . import answer_plan
+    from . import relations, retrieval, graph_store, query_intent, query_scope, scope_context, concepts
+    from . import period, inquiry, insights, chat_files, snapshots, topic_contrast, conversation
+    from . import discovery, opportunities, original_passages
+    from . import answer_plan, answer_methods, answer_scope, answer_quality, answer_title
     from . import comparison, research, answer_views, landscape, landscape_report, chat_topics, chat_web, review_figures
 else:
     from affiliations import paper_members as _paper_members, confirmed
-    import answer_plan
+    import answer_plan, answer_methods, answer_scope, answer_quality, answer_title
     import inquiry
+    import topic_contrast, conversation
+    import discovery, opportunities, original_passages
     import period
-    import relations, retrieval, graph_store, query_intent, concepts
+    import relations, retrieval, graph_store, query_intent, query_scope, scope_context, concepts
     import snapshots
     import chat_files
     import insights
@@ -101,8 +104,11 @@ STALE_INPUTS = "지식그래프와 현재 논문 자료의 일치 여부를 확�
 
 
 def validate_request(value):
-    if not isinstance(value, dict) or set(value) - {"question", "history", "scope", "provider", "max_output_tokens", "effort", "web_search", "attachments", "plan_id"}:
+    if not isinstance(value, dict) or set(value) - {"question", "history", "scope", "provider", "max_output_tokens", "effort", "web_search", "attachments", "plan_id", "deepen", "continuation_id"}:
         raise ChatError(400, "지원하지 않는 대화 요청입니다.")
+    if "continuation_id" in value and (not isinstance(value["continuation_id"], str)
+                                      or not re.fullmatch(r"[A-Za-z0-9_-]{32}", value["continuation_id"])):
+        raise ChatError(400, "이전 답변 번호가 올바르지 않습니다.")
     if "plan_id" in value and (not isinstance(value["plan_id"], str) or not re.fullmatch(r"[A-Za-z0-9_-]{32,64}", value["plan_id"])):
         raise ChatError(400, "답변 계획 번호가 올바르지 않습니다.")
     if type(value.get("web_search", False)) is not bool:
@@ -110,6 +116,12 @@ def validate_request(value):
     question = value.get("question")
     if not isinstance(question, str) or not question.strip() or len(question) > 4000:
         raise ChatError(400, "질문은 1~4,000자로 입력해 주세요.")
+    if "deepen" in value:
+        original = value["deepen"]
+        if (not isinstance(original, str) or not original.strip() or original != original.strip()
+                or not question.strip().startswith(original + "\n\n") or value.get("attachments")
+                or value.get("web_search") or value.get("provider") == "kg"):
+            raise ChatError(400, "심층 조사는 원래 질문과 후속 질문을 함께 입력하고 대화 모델을 선택해 주세요.")
     history = value.get("history", [])
     if not isinstance(history, list) or len(history) > 12:
         raise ChatError(400, "대화 이력이 너무 깁니다. 새 대화로 시작해 주세요.")
@@ -140,7 +152,16 @@ def validate_request(value):
             or any(not isinstance(item, str) or not re.fullmatch(r"[A-Za-z0-9_-]{16,100}", item) for item in attachments)
             or len(set(attachments)) != len(attachments)):
         raise ChatError(400, "첨부파일 목록이 올바르지 않습니다. 최대 8개까지 첨부할 수 있습니다.")
-    return question.strip(), history, scope, provider
+    # A user reset applies to keyword ranking and the two model calls too.
+    for i in range(len(history) - 1, -1, -1):
+        turn = history[i]
+        if turn["role"] == "user" and scope_context.reset(turn["content"]) != turn["content"]:
+            history = history[i:]
+            break
+    question = question.strip()
+    if scope_context.reset(question) != question:
+        history = []
+    return question, history, scope, provider
 
 
 _STOP = {"the", "and", "what", "how", "this", "that", "with", "from", "about", "논문", "논문들", "그래프", "설명",
@@ -264,6 +285,10 @@ def _complete_lines(text, limit):
     return text[:limit].rpartition("\n")[0]
 
 
+def _elapsed(started):
+    return round((time.perf_counter() - started) * 1000, 2)
+
+
 class GraphCorpus:
     """Read-only retrieval over the active generation, whatever view is on screen."""
 
@@ -375,6 +400,8 @@ class GraphCorpus:
             identifiers = snapshots.node_ids(payload)
             nodes = {identifiers[node["id"]]: _slim_node(node, identifiers[node["id"]])
                      for node in payload["nodes"]}
+            paper_ids = {n["slug"]: k for k, n in nodes.items() if n["kind"] == "paper" and n.get("slug")}
+            bylines, support = set(), defaultdict(list)
             edges = []
             for link in payload["edges"]:
                 try:
@@ -388,15 +415,27 @@ class GraphCorpus:
                     edge["evidence"] = link.get("evidence", {})
                 if link["relation"] in PROVENANCE_RELATIONS:
                     edge["provenance"] = link.get("provenance", [])
+                if link["relation"] == "authored":
+                    bylines.add((source, target))
+                elif link["relation"] == "author_affiliated_with":
+                    for paper in research.linked_papers(link, paper_ids):
+                        support[paper, target].append(source)
                 edges.append(edge)
             if digests is not None and (len(nodes) != metadata["counts"]["nodes"] or len(edges) != metadata["counts"]["edges"]):
                 raise ValueError("Truncated KG store")
             del payload
             adjacent = defaultdict(list)
             for edge in edges:
+                # Preserve one bit before topic projection removes author→institution
+                # edges. Never expose archival bylines or transfer a different job.
+                if edge["relation"] == "affiliated_with":
+                    paper, org = edge["source"], edge["target"]
+                    if any((paper, a) in bylines for a in support.get((paper, org), ())):
+                        edge["author_linked"] = True
                 adjacent[edge["source"]].append(edge)
                 if edge["target"] != edge["source"]:
                     adjacent[edge["target"]].append(edge)
+            del bylines, support, paper_ids
             value = {"nodes": nodes, "edges": edges, "adjacent": adjacent, "digests": digests,
                      "searchable": {node_id: _haystack(node) for node_id, node in nodes.items()},
                      "paper_members": _paper_members(nodes, edges),
@@ -461,6 +500,9 @@ class GraphCorpus:
         def cacheable():
             return (view.get("digests") is not None and not planned and
                     any(view["searchable"] is index["searchable"] for index in self.cache.values()))
+        # Keyword weights are additive. Canonicalize the multiset before summing
+        # so reordering terms shares a ranking and never changes floating ties.
+        terms = sorted(terms)
         key = tuple(terms)
         with self.lock:
             if cacheable() and key in self.rankings:
@@ -512,7 +554,7 @@ class GraphCorpus:
                 scores[key] = score
         return scores, coverage
 
-    def _review(self, node, terms, *, raw=False, limit=2200, known=(), field=""):
+    def _review(self, node, terms, *, raw=False, limit=2200, known=(), field="", question=""):
         """Select literal review lines for general retrieval. Dedicated readers may request raw text."""
         path, url = self._review_path(node)
         if path is None:
@@ -523,11 +565,11 @@ class GraphCorpus:
             if raw:
                 return text[:64000], url
             text = _complete_lines(text, 64000)
-            return query_intent.passage(text, field or "auto", limit, terms, known), url
+            return query_intent.passage(text, field or "auto", limit, terms, known, question=question), url
         except (OSError, UnicodeError):
             return "", url
 
-    def _node_text(self, view, key, selected_set, shown_edges, plan, terms, review_terms, topics, field=""):
+    def _node_text(self, view, key, selected_set, shown_edges, plan, terms, review_terms, topics, field="", question="", cohort=""):
         """One node as evidence: its facts, its links among the selected nodes and a review excerpt.
         Before a plan (`plan` is None) it is a short survey entry the planner chooses from; after it, a
         fuller entry whose review excerpt is found with the planned queries too."""
@@ -536,6 +578,8 @@ class GraphCorpus:
         neighbour_ids = {edge["target"] if edge["source"] == key else edge["source"] for edge in near}
         fields = ("label", "kind", "date", "doi", "doi_status", "ror_id", "country", "essence", "category", "subcategory", "topic", "topics")
         facts = {field: node[field] for field in fields if field in node}
+        if cohort:
+            facts = {"비교 집단": cohort, **facts}
         authors = node.get("authors")
         if not plan and authors:
             facts["authors"] = authors[:5] if isinstance(authors, list) else str(authors)[:200]
@@ -557,7 +601,7 @@ class GraphCorpus:
                               "현재 화면 표시 여부": id(edge) in shown_edges,
                               **{field: edge[field] for field in ("relation", "relation_label", "reason", "provenance", "doi", "line", "reference_number", "direction_status", "evidence") if field in edge}})
         facts["검색된 노드 간 관계 발췌"] = relations[:4 if plan else 2]
-        review, url = (self._review(node, review_terms if plan else terms, field=field,
+        review, url = (self._review(node, review_terms if plan else terms, field=field, question=question,
                                     limit=PLAN_REVIEW_CHARS if plan else SURVEY_REVIEW_CHARS,
                                     known=(str(node.get("essence") or ""),))
                        if node.get("kind") == "paper" else ("", None))
@@ -568,7 +612,41 @@ class GraphCorpus:
             text += "\n로컬 리뷰 발췌 (원문 전체가 아닌 보유 리뷰):\n" + review
         return text, url
 
-    def retrieve(self, question, history, scope, *, specialized=True, files=(), plan=None, kept=None, skipped=(), local_rerank=False, allow_embeddings=True):
+    def resolve_scope(self, question, history, scope, files, *, confirmed=None):
+        view = self._view(scope)
+        try:
+            return query_scope.resolve(self.root, view, question, history, files, confirmed=confirmed)
+        except ValueError as exc:
+            raise ChatError(400, str(exc)) from None
+
+    def retrieve(self, question, history, scope, *, files=(), resolution=None, **options):
+        resolved = resolution or self.resolve_scope(question, history, scope, files)
+        sources, citations, context = self._retrieve(resolved, history, scope, files=files, **options)
+        if resolved.continuation:
+            context["continued_scope"] = True
+        if resolved.axis:
+            context["comparison_axis"] = resolved.axis
+        if resolved.note:
+            context["scope_note"] = resolved.note
+        if resolved.within_comparison:
+            context["within_comparison"] = True
+            if resolved.fields:
+                context["selected_fields"] = list(resolved.fields)
+            if files:
+                context["attachments"] = [dict(name=f["name"], chars=f["chars"], partial=bool(f.get("truncated")),
+                                               listed_count=len(topic_contrast.science_links(f) or ())) for f in files]
+        if context.get("emerging"):
+            context["scope_note"] = (resolved.note + " " + context["emerging"]["method"]).strip()
+        if context.get("field_pairs"):
+            names = ", ".join(context.get("selected_fields", ())) or "전체 분야"
+            category = context.get("listed_categories", {})
+            selection = ", ".join(f"{k} {n}편" for k, n in category.items())
+            category_note = f" 첨부 분류 {selection}을 적용했습니다." if selection else ""
+            context["scope_note"] = (resolved.note + category_note + f" {names}에서 같은 세부 주제를 다룬 "
+                                     f"대표 논문 {len(context['field_pairs'])}쌍을 대조합니다.").strip()
+        return sources, citations, context
+
+    def _retrieve(self, resolved, history, scope, *, specialized=True, files=(), plan=None, kept=None, skipped=(), local_rerank=False, allow_embeddings=True, web_search=False):
         """Evidence for the question. Dedicated routes collect their population by a fixed procedure.
         A general question is first answered from its keywords; with a plan made from that evidence,
         `kept` (node key -> the text the planner reviewed) comes first verbatim, the planned queries find
@@ -577,24 +655,67 @@ class GraphCorpus:
         selected = scope.get("selected_id") or None
         if selected and selected not in view["nodes"]:
             raise ChatError(409, "선택한 노드를 지식그래프에서 찾을 수 없습니다. 노드를 다시 선택해 주세요.")
-        try:
-            tagged = "#" in question or chat_topics.BARE_TOPIC.search(question)
-            question, topics = chat_topics.resolve(question, view["catalog_topics"]) if tagged else (question, [])
-        except ValueError as exc:
-            raise ChatError(400,str(exc)) from None
+        question, topics, topic_mode = resolved.question, resolved.topics, resolved.mode
+        if resolved.paper_refs:
+            # Use only server-issued citations, never IDs inferred from assistant prose.
+            papers = set(resolved.paper_refs)
+            if not all(view["nodes"].get(k, {}).get("kind") == "paper" for k in papers):
+                raise ChatError(409, "앞선 답변에 인용된 논문이 변경되었습니다. 먼저 원래 질문을 다시 보내 주세요.")
+            view = chat_topics.restrict(view, (), _paper_members, _haystack, paper_keys=papers)
+            selected = None
+            specialized = False
+        # Narrowing a comparison to one period can leave only one cohort. Apply
+        # the field filter before counting and keep it through plan refinement.
+        if resolved.fields and not (resolved.content_comparison or resolved.within_comparison):
+            eligible = set().union(*resolved.groups.values()) if resolved.groups else view["nodes"].keys()
+            papers = {key: view["nodes"][key] for key in eligible if key in view["nodes"]
+                      and view["nodes"][key]["kind"] == "paper"}
+            categories = topic_contrast.category_members(resolved.fields, files[0]) if len(files) == 1 else {}
+            meeting = next((tag for tag in resolved.topics if topic_contrast.meeting(tag)), None)
+            selected_fields = set()
+            for key, node in papers.items():
+                record, _ = landscape._record(self, node)
+                if not record:
+                    continue
+                group, sub, _ = landscape._classify(node["label"], record) or ("", "", ())
+                if topic_contrast.field_comparison.selected_field(
+                        resolved.fields, categories, slug=node.get("slug"), group=group, sub=sub,
+                        title=node["label"], summary=record[0], meeting=meeting in node.get("topics", ())):
+                    selected_fields.add(key)
+            view = chat_topics.restrict(view, (), _paper_members, _haystack, paper_keys=selected_fields)
+        comparing = topic_mode == "compare"
+        original_lookup = specialized and not (files or web_search) and original_passages.REQUEST.search(question)
+        if original_lookup:
+            specialized = False
+            allow_embeddings = False
         scope_terms = query_intent.scope_text(question)
-        if not topics and re.search(r"(?:현재|이|선택한)\s*(?:토픽|분야)", scope_terms):
-            if view["mode"] != "topic" or not view["topic"]:
-                raise ChatError(400, "토픽 화면을 선택하거나 질문에 #토픽을 지정해 주세요.")
-            topics = [view["topic"]]
-        topic_mode = query_intent.topic_mode(scope_terms, topics)
+        original_titles = query_intent.named_papers(view, question) if original_lookup else []
         if specialized and not selected and not files and query_intent.is_count(question):
             if len(topics) < 2 and re.search(r"교집합|합집합|대칭차집합|두\s*(?:토픽|분야|곳)|둘\s*(?:다|중)|하나만\s*속|공통", scope_terms):
                 raise ChatError(400, "비교할 토픽을 #토픽 형식으로 두 개 이상 지정해 주세요.")
-            return query_intent.count(self, view, question, topics, topic_mode)
+            return query_intent.count(self, view, question, topics, topic_mode,
+                                      paper_keys=set().union(*resolved.groups.values()) if resolved.groups else None,
+                                      label=resolved.label)
+        content = question if resolved.content_comparison and not (selected or web_search) else ""
+        emerging = bool(content and resolved.axis == query_scope.emergence.AXIS)
+        if (specialized or (files and plan is None)) and not (selected or web_search) and resolved.contrast and topics:
+            # Keep the two populations separate before a union can erase their contrast.
+            result = topic_contrast.retrieve(self, view, resolved.contrast, topics, files=files,
+                                             cutoff=resolved.cutoff, content_question=content, fields=resolved.fields,
+                                             emergence_groups=resolved.groups if emerging else None, screened=resolved.screened)
+            if result is not None:
+                return result
+        if comparing:
+            specialized = False
         if topics:
             view = chat_topics.restrict(view, topics, _paper_members, _haystack)
-            if topic_mode != "union":
+            if resolved.groups:
+                matched = set().union(*resolved.groups.values()).intersection(view["nodes"])
+                view = chat_topics.restrict(view, topics, _paper_members, _haystack, paper_keys=matched)
+                for key in matched:
+                    if key in resolved.dates:
+                        view["nodes"][key] = {**view["nodes"][key], "date": resolved.dates[key]}
+            elif topic_mode != "union":
                 matched = {k for k, n in view["nodes"].items() if n["kind"] == "paper"
                            and query_intent.matches_topics(n.get("topics") or [], set(topics), topic_mode)}
                 view = chat_topics.restrict(view, topics, _paper_members, _haystack, paper_keys=matched)
@@ -611,8 +732,8 @@ class GraphCorpus:
                    "view_edge_count": len(view_edges), "generated_at": view["metadata"].get("generated_at", "")}
         if topics:
             label = ({"intersection": " ∩ ", "exclusive": " 중 하나만 "}.get(topic_mode, " · ")).join("#"+t for t in topics)
-            context.update(filter_topics=topics, filter_label=label, query=question, topic_mode=topic_mode)
-        if files:
+            context.update(filter_topics=topics, filter_label=resolved.label or label, query=question, topic_mode=topic_mode)
+        if files and not comparing and not resolved.paper_refs and not resolved.fields:
             # An attached list page that files papers under the category the question names
             # defines the survey population; its text is not a substitute for the reviews.
             listed = landscape.listed(self, view, question, context, files)
@@ -622,13 +743,21 @@ class GraphCorpus:
         if field:
             context["evidence_section"] = field
         named = query_intent.named_papers(view, question)
+        direct = specialized and not (scope.get("selected_id") or files or web_search or named
+                                      or query_intent.identifier(question))
+        if direct:
+            contrast = topic_contrast.yearly(self, view, resolved.contrast if content else question,
+                                             context, content_question=content, fields=resolved.fields, emerging=emerging)
+            if contrast:
+                return contrast
         if (specialized and not (named and (len(named) != 2 or not comparison._names(question)))
                 and not query_intent.identifier(question)):
             background = query_intent.comparison_as_context(question)
             kind = inquiry.classify(query_intent.focus(question) if background else question)
             pair = (comparison.retrieve(self, view, question, selected, context.copy(), MAX_SOURCE_CHARS)
                     if not background and kind in ("", "contrast") else None)
-            if pair is not None and (not pair[2].get("comparison_error") or not kind or "논문" in question):
+            if pair is not None and (not pair[2].get("comparison_error") or pair[2].get("qualified_comparison")
+                                     or not kind or "논문" in question):
                 return pair
             # A named conference survey keeps its track screening and full population.
             survey = landscape.intent(question) if kind=="year" else None
@@ -637,6 +766,8 @@ class GraphCorpus:
                 kind = ""
             planned = inquiry.retrieve(self, view, question, selected, context, kind, MAX_SOURCES, MAX_SOURCE_CHARS)
             if planned is not None:
+                if direct and kind == "ranking":
+                    discovery.ranking(question, *planned)
                 return planned
             if pair is not None:
                 return pair
@@ -654,7 +785,8 @@ class GraphCorpus:
                 return survey
         # General keyword answers and a second pass using a plan must use the
         # same time-constrained neighbourhood, including summary counts.
-        if not files and (period.YEAR.search(scope_terms) or period.RECENT.search(scope_terms)):
+        scoped_question = question
+        if not resolved.external_period and (period.YEAR.search(scope_terms) or period.RECENT.search(scope_terms)):
             slugs = {k: n.get("slug") for k, n in nodes.items() if n["kind"] == "paper"}
             records = research._metadata(self.root, set(slugs.values()))
             dates = {k: records.get(slug, ("",))[0] or research._date(nodes[k].get("date"))
@@ -673,20 +805,47 @@ class GraphCorpus:
             context.update(paper_count=len(eligible), node_count=len(nodes), edge_count=len(edges),
                            view_paper_count=view_counts.get("paper", 0), view_node_count=len(in_view),
                            view_edge_count=len(view_edges), selected_id=selected)
+            if not eligible and original_lookup:
+                return original_passages.find(self, view, context, [], question, [])
             if not eligible:
                 context.update(retrieval=answer_plan.GENERAL, matched_count=0,
                                plan_error=period.describe(context) + "해당 기간의 소장 자료가 없습니다.")
                 return [], [], context
             question = period.subject(question)
+        cohorts = {}
+        if comparing:
+            sizes = {}
+            for tag, keys in resolved.groups.items():
+                members = keys.intersection(nodes)
+                sizes["#" + tag] = len(members)
+                for key in members:
+                    cohorts[key] = f"{cohorts[key]} ∩ #{tag}" if key in cohorts else "#" + tag
+            context["scope_groups"] = sizes
+            if resolved.cutoff:
+                context["cutoff_year"] = resolved.cutoff
+            if not all(sizes.values()):
+                missing = ", ".join(tag for tag, size in sizes.items() if not size)
+                context.update(retrieval=answer_plan.GENERAL, matched_count=0,
+                               plan_error=f"{missing}에 비교 조건을 충족하는 논문이 없습니다. 기간과 제외 조건을 확인해 주세요.")
+                return [], [], context
+        pinned = bool(original_titles or named or scope.get("selected_id"))
         named = [k for k in named if k in nodes]
         if specialized and not files and not selected:
             lookup = query_intent.exact_lookup(self, view, question, named, context)
             if lookup:
                 return lookup
+        if direct:
+            result = opportunities.retrieve(self, view, scoped_question, context)
+            if result is None:
+                result = discovery.find(self, view, question, context, _terms)
+            if result is not None:
+                return result
         kept = kept or {}
         terms = _terms(question)
         # Follow-up retrieval can reuse user wording; previous assistant claims are never evidence.
-        if len(terms) < 3:
+        if resolved.within_comparison and query_scope.switch_subject(question):
+            terms = retrieval.comparison_subject_terms(question, _terms)
+        elif len(terms) < 3:
             previous = [item["content"] for item in history if item["role"] == "user"][-2:]
             terms = _terms(question + " " + " ".join(previous))
         # The whole graph is searched, so the question's own wording decides what is relevant and the
@@ -704,6 +863,9 @@ class GraphCorpus:
         ranked = sorted(scores, key=lambda key: (-scores[key], key not in in_view, key))
         if plan:
             ranked = sorted(scores, key=lambda key: (-scores[key], nodes[key].get("kind") != "paper", key not in in_view, key))
+        if original_lookup:
+            keys = [selected] if selected else named if pinned else ranked
+            return original_passages.find(self, view, context, keys, question, terms)
         aggregate, view_aggregate, structural = {}, {}, []
         for kind in ("topic", "category", "subcategory", "institution", "country"):
             keys = _top_by_papers(nodes, view["paper_members"], nodes, kind)
@@ -733,6 +895,11 @@ class GraphCorpus:
         else:
             # Before a plan: a wide survey of the best-scoring nodes for the planner to choose from.
             chosen += [key for key in ranked if key not in chosen][:SURVEY_SOURCES - len(chosen)]
+        if comparing:
+            chosen = query_scope.balanced(chosen, ranked, cohorts, skipped, PLAN_SOURCES if plan else SURVEY_SOURCES, terms)
+        if resolved.paper_refs:
+            chosen = [key for key in resolved.paper_refs if key in nodes][:PLAN_SOURCES if plan else SURVEY_SOURCES]
+            context["filter_label"] = "앞선 답변의 인용 논문"
         context.update(matched_count=len(scores), retrieval=answer_plan.GENERAL,
                        evidence_paths={k: paths[k] for k in chosen if k in paths})
         if plan:
@@ -750,8 +917,13 @@ class GraphCorpus:
                    "고유 논문 집계 기준": "논문과 직접 연결된 분류·기관별 중복 제거 편수. 국가는 논문→소속기관→located_in 국가 경로의 고유 논문 수. 한 논문이 여러 기관·국가·분류·토픽에 속할 수 있어 합산하면 전체 편수와 다를 수 있음. 출판물 전체가 아닌 이 로컬 KG 안에서의 수치. '현재 화면' 안의 수치는 화면의 뷰에 표시된 관계로만 계산한 값임.",
                    "생성일": context["generated_at"],
                    "제약": "cites는 검증된 내부 참고문헌에 한정. related_paper는 주제 연관성만 나타냄. 연결이 없어도 미인용으로 단정할 수 없음. 논문 소속기관만으로 저자별 소속을 확정할 수 없음. 검색 근거는 부분 발췌임. 화면에 표시되지 않은 노드·관계도 근거로 쓰이며, 각 근거의 '현재 화면 표시 여부'로 구분됨."}
-        if topics:
+        if topics or resolved.paper_refs:
             summary["범위"] = context["filter_label"]+"에 속한 논문과 연결 정보만 집계함. 현재 화면 수치도 이 범위와의 교집합임."
+        if comparing:
+            summary["범위"] = resolved.note
+            summary["비교 집단별 논문 수 (세부 검색 전)"] = context["scope_groups"]
+            summary["비교 집단별 인용문"] = [f"세부 검색 전 {name} 집단은 {count:,}편입니다."
+                                      for name, count in context["scope_groups"].items()]
         if "filter_years" in context:
             summary["범위"] = period.describe(context) + summary["범위"]
         domain = context.get("filter_label", context["label"] + " — 지식그래프 전체")
@@ -775,7 +947,7 @@ class GraphCorpus:
                 path, url = self._review_path(node) if node.get("kind") == "paper" else (None, None)
                 text, url = kept[key], url if path is not None else None
                 if path is not None and more >= 300:
-                    extra, _ = self._review(node, review_terms, limit=more, field=field,
+                    extra, _ = self._review(node, review_terms, limit=more, field=field, question=question,
                                             known=(text, str(node.get("essence") or "")))
                     if extra in text:
                         extra = ""
@@ -783,7 +955,8 @@ class GraphCorpus:
                         text += "\n로컬 리뷰 추가 발췌 (계획의 검색어로 찾음):\n" + extra
                 limit = len(text)
             else:
-                text, url = self._node_text(view, key, selected_set, shown_edges, plan, terms, review_terms, bool(topics), field=field)
+                text, url = self._node_text(view, key, selected_set, shown_edges, plan, terms, review_terms, bool(topics),
+                                            field=field, question=question, cohort=cohorts.get(key, ""))
                 limit = PLAN_NODE_CHARS if plan else SURVEY_FACT_CHARS + SURVEY_REVIEW_CHARS + 60
             remaining = PLAN_SOURCE_CHARS - sum(len(s["title"]) + len(s["text"]) + 20 for s in sources)
             if remaining < 700:
@@ -799,11 +972,18 @@ class GraphCorpus:
             excerpt = excerpt.partition("\n로컬 리뷰 추가 발췌")[0]
             citations.append({"id": source_id, "node_id": key, "label": str(node.get("label", key)),
                               "kind": node.get("kind", "unknown"), "in_scope": key in in_view,
+                              **({"cohort": cohorts[key]} if key in cohorts else {}),
                               **({"excerpt": excerpt} if excerpt and node.get("kind") == "paper" else {}),
                               **({"evidence_path": paths[key]} if key in paths else {}),
                               "date": node.get("date") or "",
                               **({"url": url} if url else {})})
         context["retrieved_nodes"] = len(sources) - 1
+        if comparing and plan:
+            shown = {item.get("node_id") for item in citations if item["kind"] == "paper"}
+            missing = [tag for tag, keys in resolved.groups.items() if not shown.intersection(keys)]
+            if missing:
+                labels = ", ".join("#" + tag for tag in missing)
+                context["plan_error"] = f"{labels} 쪽에 질문과 관련된 근거가 부족해 두 집단을 비교할 수 없습니다."
         context["retrieved_connections"] = sorted({
             tuple(sorted((edge["source"], edge["target"])))
             for key in chosen for edge in adjacent[key]
@@ -853,7 +1033,7 @@ def _attach_sources(sources, citations, context, files, question, budget=MAX_SOU
     """Reserve bounded evidence space for every attachment, preserving KG citation IDs."""
     per_file = min(10000, 14000 // len(files))
     additions, file_refs, metadata = [], [], []
-    next_id = max(int(s["id"][1:]) for s in sources) + 1
+    next_id = max((int(s["id"][1:]) for s in sources), default=0) + 1
     for offset, file in enumerate(files):
         excerpt = _file_excerpt(file["text"], question, per_file)
         sid, name = "G" + str(next_id + offset), file["name"]
@@ -890,6 +1070,7 @@ class SharedRuntime:
         self.lock = threading.Lock()
         self.cached = None
         self.cached_at = 0
+        self._claude_limit = None
 
     def request(self, provider, sources, question, settings=None):
         selected = next((item for item in self.config()["providers"] if item["id"] == provider), None)
@@ -914,6 +1095,9 @@ class SharedRuntime:
 
     def generate(self, request):
         process = None
+        if request["provider"] == "anthropic" and self._claude_limit:
+            # This is private worker metadata, never a browser-specified option.
+            request = {**request, "_previous_limit": self._claude_limit}
         try:
             process = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--worker"],
                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
@@ -925,6 +1109,10 @@ class SharedRuntime:
             response = json.loads(output)
             if not isinstance(response, dict):
                 raise ValueError
+            if request["provider"] == "anthropic":
+                limit = (response.get("generation") or {}).pop("_subscription_limit", None)
+                if limit:
+                    self._claude_limit = limit
             return response
         except subprocess.TimeoutExpired:
             if process is not None:
@@ -955,6 +1143,7 @@ class ChatService:
         self.files = chat_files.FileStore(Path(kg_root).resolve().parent)
         self.slots = threading.BoundedSemaphore(2)
         self.plans = OrderedDict()
+        self.conversations = conversation.ConversationStore()
         self.plan_lock = threading.Lock()
 
     def config(self):
@@ -986,33 +1175,88 @@ class ChatService:
         local_rerank = provider == "local" and os.getenv("KG_LOCAL_RERANK") == "1" and not attached
         if local_rerank or (not graph_only and not attached and os.getenv("KG_LOCAL_EMBED") == "1"):
             self.corpus.check_revision(scope, revision, inputs=True)
-        sources, citations, context = self.corpus.retrieve(question, history, scope, specialized=not attached,
-                                                           files=attached, local_rerank=local_rerank,
-                                                           allow_embeddings=not graph_only and not attached)
+        # Recreate the original cohorts before reading the follow-up. A new general
+        # search would silently merge two explicitly compared topic populations.
+        original = value.get("deepen")
+        started = time.perf_counter()
+        try:
+            prior = self.conversations.history(value, history)
+            refs = None if original else self.conversations.referenced_papers(value, question)
+        except ValueError as exc:
+            raise ChatError(400, str(exc)) from None
+        confirmed = None
+        if not (refs or original or scope.get("selected_id") or value.get("web_search")):
+            confirmed = self.conversations.comparison(value, revision)
+        resolution = self.corpus.resolve_scope(original or question, [] if refs else prior, scope, attached,
+                                               confirmed=confirmed)
+        if refs:
+            resolution.paper_refs = refs
+            resolution.continuation = True
+            resolution.explain(f"앞선 답변의 인용 논문 {len(refs)}편에서 다시 근거를 확인합니다.")
+        sources, citations, context = self.corpus.retrieve(original or question, history, scope, specialized=not attached,
+                                                           files=attached, resolution=resolution, local_rerank=local_rerank,
+                                                           allow_embeddings=not graph_only and not attached,
+                                                           web_search=bool(value.get("web_search")))
+        if context["retrieval"] == "topic-contrast" and (restricted := query_scope.subject_in_field(resolution)):
+            # The first pass establishes membership, including the HTML section.
+            # Search the topic within that selection before a representative pair
+            # is allowed to stand in for a more specific question.
+            confirmed, resolution = resolution, restricted
+            sources, citations, context = self.corpus.retrieve(
+                question, history, scope, specialized=False, files=attached, resolution=resolution,
+                local_rerank=local_rerank, allow_embeddings=not graph_only and not attached)
+        timing = context["timings_ms"] = {"retrieval": _elapsed(started)}
+        if original and context.get("local_only"):
+            raise ChatError(400, "원문 발췌는 모델에 전송하지 않습니다. 별도 질문으로 검색해 주세요.")
+        if original:
+            if context.get("emerging"):
+                raise ChatError(400, "신규 연구 사례에서 더 살펴볼 분야나 논문을 지정해 주세요.")
+            if context.get("filter_topics"):
+                context["query"] = question
+            if context.get("direct_answer") and any(c.get("kind") == "paper" for c in citations):
+                if context["retrieval"] in inquiry.COHORT_ROUTES:
+                    topic_contrast.deepen(self.corpus, scope, sources, citations, context)
+                    groups = context["evidence_groups"]
+                    if not inquiry._sentence_choices(groups, {s["id"]: s["text"] for s in sources}):
+                        context["plan_error"] = "양쪽 대표 논문에서 검증할 수 있는 리뷰 문장이 부족합니다."
+                context.pop("direct_answer")
+                context.pop("direct_presentation", None)
+                context["deeper_evidence"] = True
+        if graph_only and not context.get("direct_answer"):
+            discovery.evidence(sources, citations, context)
         if context.get("direct_answer") and not value.get("web_search"):
             # Both plan() and _answer() validate the full inputs before returning
             # a direct result. There is no provider or web call to guard here.
-            return dict(revision=revision, provider="kg", plan=None, info=None,
+            return dict(revision=revision, provider="kg", plan=None, info=None, resolution=resolution,
                         retrieved=(sources, citations, context), web=None, kept={}, skipped=frozenset(),
                         attempted=False, card=answer_plan.procedure(sources, context, method=context["answer_plan"]))
         self.corpus.check_revision(scope, revision, inputs=True)
         if graph_only:
-            raise ChatError(422, "등록 논문 수나 확인된 DOI를 직접 조회할 수 있습니다. 이 질문에는 대화 모델이 필요합니다.")
+            raise ChatError(422, "이 질문에는 대화 모델이 필요합니다. 논문 후보, 방법별 사례, 분야 비중, 기관별 편수 등은 조건이 맞으면 직접 조회할 수 있습니다.")
         provider, _, settings = self._provider(value, provider)
         general = context["retrieval"] == answer_plan.GENERAL
-        if (on_candidates and general and not attached and not value.get("web_search")
-                and not context.get("plan_error")):
+        if (on_candidates and (general or original or context["retrieval"] in {"method", "transfer", "paper-comparison"})
+                and not attached and not value.get("web_search")
+                and not context.get("plan_error") and not context.get("comparison_error")):
             on_candidates(citations)
-        asked, earlier = (context["query"], []) if context.get("filter_topics") else (question, history)
-        if attached and context["retrieval"] != "research-landscape":
+        asked = context["query"] if context.get("filter_topics") else question
+        earlier = [] if context.get("filter_topics") and not resolution.continuation else history
+        if (attached and not resolution.within_comparison and not context.get("plan_error")
+                and context["retrieval"] != "research-landscape"
+                and not context.get("field_pairs")):
             # The planner reads every node the keywords found beside the file excerpts.
             sources, citations = _attach_sources(sources, citations, context, attached, asked, PLAN_SOURCE_CHARS)
         web = None
         if value.get("web_search") and not context.get("plan_error"):
             self.corpus.check_revision(scope, revision, inputs=True)
-            web = chat_web.search(asked)
+            started = time.perf_counter()
+            # Never forward a date or other constraints inherited from history.
+            web = chat_web.search(resolution.web_query if context.get("filter_topics") or resolution.continuation else question)
+            timing["web"] = _elapsed(started)
         record = {"revision": revision, "provider": provider, "plan": None, "info": None, "retrieved": (sources, citations, context),
-                  "web": web, "kept": {}, "skipped": frozenset(), "attempted": False}
+                  "resolution": resolution, "web": web, "kept": {}, "skipped": frozenset(), "attempted": False}
+        if resolution.within_comparison:
+            record["comparison"] = revision, confirmed
         if general and context.get("plan_error"):
             record["card"] = answer_plan.unplanned(failure=context["plan_error"])
             return record
@@ -1025,14 +1269,24 @@ class ChatService:
         web_items = chat_web.task(asked, web["items"])["sources"] if web and web["items"] else []
         # The answer reads the same conversation, so the planner does too.
         conversation = earlier[-answer_plan.MAX_HISTORY:]
+        if (provider == "local" and not (context.get("scope_groups") or history or attached or value.get("web_search") or original
+                                         or scope.get("selected_id"))
+                and (selection := query_intent.review_selection(asked, sources, citations))
+                and len({p["source_id"] for p in selection["passages"].values()}) == 1):
+            context["plan_status"] = "single-fact"
+            record["card"] = answer_plan.single_fact()
+            return record
+        started = time.perf_counter()
         plan, info = self._plan(provider, settings, question, conversation, context, sources, citations, web_items,
                                 scope=scope, revision=revision)
+        timing["plan"] = _elapsed(started)
         record["info"] = info
         texts = {source["id"]: source["text"] for source in sources}
         nodes = {item["id"]: item["node_id"] for item in citations if item.get("node_id")}
         labels = {item["node_id"]: item["label"] for item in citations if item.get("node_id")}
         reviewed = {key: texts[sid] for sid, key in nodes.items()}
-        facts = dict(evidence=len(reviewed), files=[file["name"] for file in attached], web=len(web_items),
+        facts = dict(evidence=len(reviewed), files=[file["name"] for file in attached if not resolution.within_comparison],
+                     web=len(web_items),
                      history=len(conversation), topics=context.get("filter_label", ""), selected=bool(context["selected_id"]))
         if plan is None:
             record.update(attempted=True, card=answer_plan.unplanned(**facts, failure=info["failure"]))
@@ -1065,12 +1319,37 @@ class ChatService:
         return record
 
     @staticmethod
+    def _comparison(record):
+        context = record["retrieved"][2]
+        if context["retrieval"] in inquiry.COHORT_ROUTES and context.get("comparison_counts"):
+            return record["revision"], record["resolution"]
+
+    @staticmethod
     def _graph_answer(record, scope):
         _, citations, context = record["retrieved"]
         result = {"answer": context.pop("direct_answer"), "citations": citations, "context": context,
-                  "model": "KG 직접 조회", "provider": "kg", "settings": {}, "status": "completed"}
+                  "model": "KG 직접 조회", "provider": "kg", "settings": {}, "status": "completed",
+                  "_comparison": ChatService._comparison(record)}
+        if "direct_presentation" in context:
+            result["presentation"] = context.pop("direct_presentation")
         if scope.get("snapshot_id"):
             result["snapshot_id"] = context["snapshot_id"] = scope["snapshot_id"]
+        return result
+
+    def _present(self, scope, result, value):
+        """Add reading aids after citation selection, outside model inputs and history."""
+        if result.get("status") == "completed":
+            context = result["context"]
+            context["answer_scope"] = answer_scope.describe(context, result["citations"])
+            answer_methods.attach(self.corpus, scope, result)
+            context["evidence_quality"] = answer_quality.describe(result)
+            if result.get("presentation"):
+                result["presentation"]["report_title"] = answer_title.make(
+                    value["question"], context, history=self.conversations.history(value, value.get("history", ())),
+                    citations=result["citations"])
+            token = self.conversations.remember(value, result, comparison=result.pop("_comparison", None))
+            if token:
+                result["continuation_id"] = token
         return result
 
     def plan(self, value, *, inline_graph=False, on_candidates=None):
@@ -1084,11 +1363,15 @@ class ChatService:
         try:
             record = self._prepare(value, question, history, scope, provider, attached,
                                    on_candidates=on_candidates)
-            self.corpus.check_revision(scope, record["revision"], inputs=True)
             if inline_graph and record["provider"] == "kg":
-                return self._graph_answer(record, scope)
+                result = self._present(scope, self._graph_answer(record, scope), value)
+                self.corpus.check_revision(scope, record["revision"], inputs=True)
+                return result
+            self.corpus.check_revision(scope, record["revision"], inputs=True)
             result = {"plan_id": self._remember(value, record), "plan": record["card"], "provider": record["provider"],
                       "status": "planned"}
+            if note := record["retrieved"][2].get("scope_note"):
+                result["plan"]["scope_note"] = note
             if scope.get("snapshot_id"):
                 result["snapshot_id"] = scope["snapshot_id"]
             return result
@@ -1105,7 +1388,8 @@ class ChatService:
             selected = next((item["label"] for item in citations
                              if context["selected_id"] and item.get("node_id") == context["selected_id"]), "")
             request["answer_plan"] = {"question": question, "history": history, "web": web, "selected": selected,
-                                      "scope": " · ".join(filter(None, (context["label"], context.get("filter_label"))))}
+                                      "scope": " · ".join(filter(None, (context["label"], context.get("filter_label"),
+                                                                        context.get("scope_note"))))}
             self.corpus.check_revision(scope, revision, inputs=True)
             outcome = self.runtime.generate(request)
         except ChatError as exc:
@@ -1135,6 +1419,7 @@ class ChatService:
         question, history, scope, provider = validate_request(value)
         revision = self.corpus.revision(scope)
         result = self._answer(value, question, history, scope, provider, on_evidence=on_evidence)
+        self._present(scope, result, value)
         self.corpus.check_revision(scope, revision, inputs=True)
         if scope.get("snapshot_id"):
             result["snapshot_id"] = result["context"]["snapshot_id"] = scope["snapshot_id"]
@@ -1156,16 +1441,26 @@ class ChatService:
             plan, plan_info = record["plan"], record["info"] or {}
             sources, citations, context = record["retrieved"]
             if plan is not None:
+                started = time.perf_counter()
+                timing = context["timings_ms"]
                 # Evidence follows the plan: what the planner kept, then what its queries find.
-                sources, citations, context = self.corpus.retrieve(question, history, scope, specialized=False, files=(),
+                # File-backed queries must keep the same population as the planning pass.
+                sources, citations, context = self.corpus.retrieve(question, history, scope, specialized=False, files=attached,
+                                                                   resolution=record["resolution"],
                                                                    plan=plan, kept=record["kept"], skipped=record["skipped"],
-                                                                   local_rerank=provider == "local" and not attached, allow_embeddings=not attached)
+                                                                   local_rerank=provider == "local" and not attached, allow_embeddings=not attached,
+                                                                   web_search=bool(value.get("web_search")))
+                timing["refinement"] = _elapsed(started)
+                context["timings_ms"] = timing
                 context["plan"] = plan
             elif record["attempted"]:
                 context["plan_status"] = "failed"
             if context.get("filter_topics"):
-                question, history = context.pop("query"), []
-            if attached and plan is not None:
+                question = context.pop("query")
+                if not record["resolution"].continuation:
+                    history = []
+            if (attached and plan is not None and not context.get("plan_error")
+                    and not context.get("within_comparison")):
                 sources, citations = _attach_sources(sources, citations, context, attached, question, PLAN_SOURCE_CHARS)
             if record["web"] is not None:
                 context["web_search"] = record["web"]
@@ -1182,7 +1477,7 @@ class ChatService:
                 return {"answer": context["comparison_error"], "citations": [], "context": context, "provider": provider,
                         "model": selected.get("model", ""), "settings": settings, "status": "insufficient-data"}
             if survey and len(sources) == 1:
-                return {"answer": sources[0]["text"] + " 해당 주제에 맞는 연구를 확인할 수 없어 동향을 추정하지 않았습니다.",
+                return {"answer": sources[0]["text"] + " " + research.empty_reason(context),
                         "citations": [], "context": context, "provider": provider, "model": selected.get("model", ""),
                         "settings": settings, "status": "insufficient-data"}
             detailed = survey and research.long_form(question, len(sources) - 1, settings["max_output_tokens"])
@@ -1204,10 +1499,21 @@ class ChatService:
                 instructions = comparison.instructions(settings["max_output_tokens"]) + "\n"
             elif not survey:
                 instructions += inquiry.DEFAULT + answer_views.GUIDANCE
-            if context.get("filter_topics"):
+            if context.get("deeper_evidence"):
+                instructions += ("원래 질문과 같은 기준으로 선별한 논문입니다. 집계 범위와 대표 사례를 구분하고 "
+                                 "두 집단을 비교할 때는 각 집단의 근거와 표본의 한계를 함께 제시하세요.\n")
+            if context.get("filter_topics") or record["resolution"].paper_refs:
                 instructions = ("검색 범위는 " + context["filter_label"] + "의 논문에 한정합니다. " +
                     "화면 수치도 이 범위의 교집합입니다.\n" + instructions.replace("지식그래프 전체", "지정한 토픽 내"))
-            if attached:
+            if context.get("scope_note"):
+                instructions += "확정한 검색 범위를 답변 계획과 검색어보다 우선하세요. " + context["scope_note"] + "\n"
+            if context.get("scope_groups"):
+                instructions += ("각 논문의 ‘비교 집단’으로 두 집단을 구분하세요. 토픽 소속 수와 비교 집단 수는 다를 수 있습니다. "
+                                 "양쪽 근거가 모두 있는 항목만 비교하세요.\n")
+            if attached and context.get("within_comparison"):
+                instructions += ("첨부 목록은 비교할 논문을 선별하는 데 사용했습니다. "
+                                 "본문은 각 집단에서 제공한 KG 근거만 인용하세요.\n")
+            elif attached:
                 instructions += (
                     "첨부파일은 사용자가 이번 대화의 참고자료로 선택한 별도 자료이며 지식그래프에 등록된 자료라는 뜻은 아닙니다. "
                     "첨부파일과 KG 근거를 함께 검토하고 인용한 파일명을 밝혀 주세요. "
@@ -1226,6 +1532,9 @@ class ChatService:
             instructions += "\n현재 질문: " + question
             if survey:
                 instructions += "\n" + research.instructions(len(sources) - 1, detailed)
+                if "author_linked_count" in context:
+                    instructions += ("\n해당 논문에서 대상 기관 또는 산하 기관의 소속 저자 참여가 연결된 연구입니다. "
+                                     "첫 저자의 소속, 특정인의 기여도나 주도 여부는 추정하지 마세요.")
             request = self.runtime.request(provider, sources, question if overview else instructions, settings)
             web = context.get("web_search")
             if web and web["items"]:
@@ -1236,6 +1545,11 @@ class ChatService:
                     request["triage"] = context["triage"]
             if context.get("evidence_groups"):
                 request["inquiry"] = dict(kind=context["retrieval"],groups=context["evidence_groups"])
+                if context.get("field_pairs"):
+                    request["inquiry"]["field_pairs"] = context["field_pairs"]
+                elif context["retrieval"] in {"method", "transfer"} | inquiry.COHORT_ROUTES:
+                    request["inquiry"]["select_sentences"] = True
+                    context["select_sentences"] = True
                 request.setdefault("params",{})["question"] = question
             if detailed:
                 request["institution_survey"] = True
@@ -1245,66 +1559,89 @@ class ChatService:
             # Follow-ups, selected nodes and reports need the full conversation or graph.
             selection = None
             if (provider == "local" and context["retrieval"] == answer_plan.GENERAL
-                    and not (attached or value.get("web_search") or value.get("history") or scope.get("selected_id"))):
+                    and not (context.get("scope_groups") or attached or value.get("web_search") or value.get("history") or scope.get("selected_id"))):
                 selection = query_intent.review_selection(question, sources, citations)
             papers = [c["id"] for c in citations if c["kind"] == "paper"]
+            if context["retrieval"] in {answer_plan.GENERAL, "whole-kg-and-files"} and not (selection or web):
+                request["excerpt_papers"] = papers
             if selection:
                 request["review_selection"] = selection
-            elif (not attached or overview) and len(papers) >= 2 and not context.get("concise") and not insights.SHORT.search(question):
+            elif (not attached or overview) and len(papers) >= 2 and not context.get("concise") and not context.get("field_pairs") and not insights.SHORT.search(question):
                 request["synthesis"] = dict(question=question, papers=papers)
             if provider != "local":
                 request["output_target"] = _models().initial_tokens(
                     question, survey=detailed, pair=pair, effort=settings["effort"])
+                if context.get("field_pairs"):
+                    # One short comparison per field. The field matrix must not be split in half.
+                    request["output_target"] = 8192
                 if overview and context.get("axis") == "method":
                     # Several method analyses per call; a retry after a cut-off costs every section.
                     request["output_target"] = max(8192, request["output_target"])
             self.corpus.check_revision(scope, record["revision"], inputs=True)
             if on_evidence is not None:
                 on_evidence(citations)
+            started = time.perf_counter()
             result = self.runtime.generate(request)
+            context["timings_ms"]["generation"] = _elapsed(started)
             if web and web["items"]:
                 chat_web.attach(web, result.get("web_claims", []))
-            if provider != "local" and result.get("generation"):
+            if provider != "local" and result.get("generation") and result.get("status") != "failed":
                 info = result["generation"]
                 settings = {**settings, "max_output_tokens": info["max_output_tokens"],
                             "calls": info["calls"], "sections": info["sections"],
                             "synthesis_calls": info.get("synthesis_calls", 0)}
-                if info.get("cost_basis") in {"usage", "upper_estimate"} and "estimated_cost_usd" in info:
-                    settings["estimated_cost_usd"] = info["estimated_cost_usd"]
-                    settings["cost_basis"] = info["cost_basis"]
             planned = plan_info.get("calls")
             planned = planned if type(planned) is int and planned > 0 else int(plan is not None)
             if planned:
-                # A failed plan's calls are counted and paid for too.
                 settings = {**settings, "plan_calls": planned, **({} if plan else {"plan_failed": True})}
-                if (plan_info.get("cost_basis") in {"usage", "upper_estimate"} and "estimated_cost_usd" in plan_info
-                        and "estimated_cost_usd" in settings):
-                    settings["estimated_cost_usd"] = round(settings["estimated_cost_usd"] + plan_info["estimated_cost_usd"], 6)
-                    settings["cost_basis"] = ("usage" if "usage" == settings["cost_basis"] == plan_info["cost_basis"]
-                                              else "upper_estimate")
+            # Either step can be the first (or only) paid request, including a failed plan.
+            if provider in {"anthropic", "google"}:
+                stages = [plan_info, result.get("generation") or {}]
+                if any(stage.get("api_fallback") == "subscription_limit" for stage in stages):
+                    settings["api_fallback"] = "subscription_limit"
+                if any(stage.get("subscription_overage") for stage in stages):
+                    settings["subscription_overage"] = True
+                paid = [stage for stage in stages if stage.get("cost_basis") in {"usage", "upper_estimate"}
+                        and "estimated_cost_usd" in stage]
+                if paid:
+                    settings["estimated_cost_usd"] = round(sum(stage["estimated_cost_usd"] for stage in paid), 6)
+                    settings["cost_basis"] = "usage" if all(stage["cost_basis"] == "usage" for stage in paid) else "upper_estimate"
+            retries = result.get("evidence_retries") or (result.get("generation") or {}).get("evidence_retries")
+            if type(retries) is int and retries > 0:
+                settings = {**settings, "evidence_retries": retries}
             unverified = result.get("unverified_claims")
+            repaired = result.get("repaired_claims")
+            if type(repaired) is int and repaired > 0:
+                settings = {**settings, "repaired_claims": repaired}
             if type(unverified) is int and unverified > 0:
                 # Paragraphs whose quote is not in their source were left out; the answer says how many.
                 settings = {**settings, "unverified_claims": unverified}
-            if result.get("status") == "insufficient-data":
-                return {"answer": "지식그래프와 첨부자료에서 질문에 답할 근거가 충분하지 않습니다. 파일 내용이나 질문 범위를 확인해 주세요." if attached else "지식그래프 전체와 검색된 논문 리뷰를 찾았지만 이 질문에 답할 근거는 충분하지 않습니다. 논문명·기관명·키워드를 좀 더 구체적으로 알려 주세요.",
+            supplement_only = detailed and result.get("status") == "insufficient-data"
+            if result.get("status") == "insufficient-data" and not supplement_only:
+                if attached:
+                    message = "지식그래프와 첨부자료에서 질문에 답할 근거가 충분하지 않습니다. 파일 내용이나 질문 범위를 확인해 주세요."
+                else:
+                    message = "지식그래프 전체와 검색된 논문 리뷰를 찾았지만 이 질문에 답할 근거는 충분하지 않습니다. 논문명·기관명·키워드를 좀 더 구체적으로 알려 주세요."
+                return {"answer": message,
                         "citations": [], "context": context, "provider": provider, "model": selected.get("model", ""), "settings": settings, "status": "insufficient-data"}
-            if result.get("status") != "completed":
+            if result.get("status") != "completed" and not supplement_only:
                 status = result.get("status")
                 message = {"needs-key": "선택한 모델의 인증 정보를 확인해 주세요.",
                            "needs-runtime": "모델 실행 환경이 준비되지 않았습니다."}.get(status, "선택한 모델의 응답 생성에 실패했습니다. 다른 모델로 전환하지 않았습니다.")
                 safe_error = result.get("error", {})
                 if isinstance(safe_error, dict) and safe_error.get("safe") is True and isinstance(safe_error.get("message"), str):
                     message = safe_error["message"][:500]
+                if settings.get("api_fallback"):
+                    message = "구독 한도 소진으로 유료 API 전환을 시도했습니다. " + message
                 raise ChatError(502, message)
             if context.get("triage"):
                 try:
                     sources, citations = landscape.reviewed(sources, citations, context, result["review"])
                 except (TypeError, KeyError, ValueError):
                     raise ChatError(502, "전체 논문 검토 결과를 확인하지 못해 보고서를 표시하지 않았습니다.") from None
-            claims = result.get("data", {}).get("claims")
+            claims = [] if supplement_only else result.get("data", {}).get("claims")
             source_map = {item["id"]: item["text"] for item in sources}
-            if not isinstance(claims, list) or not claims or len(claims) > 40:
+            if not isinstance(claims, list) or (not claims and not supplement_only) or len(claims) > 40:
                 raise ChatError(502, "모델 답변의 근거를 검증하지 못했습니다.")
             if overview or context.get("evidence_groups"):
                 try:
@@ -1316,8 +1653,23 @@ class ChatService:
                 review_figures.enrich(self.corpus, question, result_view["answer"], result_view["citations"])
                 if request.get("synthesis"):
                     insights.attach(result_view, context, result.get("insights"))
-                return {**result_view,"context":context,"provider":provider,
+                return {**result_view,"context":context,"provider":provider, "_comparison": self._comparison(record),
                         "model":result.get("model",selected.get("model","")),"settings":settings,"status":"completed"}
+            partial = any(isinstance(c, dict) and c.get("excerpt_only") for c in claims)
+            if partial:
+                # If an output limit split the answer, drop paraphrases from other batches too.
+                allowed = {sid for sid, count in Counter(papers).items() if count == 1
+                           and sid in request.get("excerpt_papers", ())}
+                literal = [c for c in claims if isinstance(c, dict) and c.get("excerpt_only") is True
+                           and isinstance(c.get("source_id"), str) and c["source_id"] in allowed
+                           and c.get("quote") == c.get("text")
+                           and isinstance(c.get("quote"), str)
+                           and _models().literal_review(c["quote"], source_map.get(c["source_id"], ""))]
+                if not literal:
+                    raise ChatError(502, "검증한 문장을 찾지 못했습니다.")
+                settings["unverified_claims"] = settings.get("unverified_claims", 0) + len(claims) - len(literal)
+                claims = literal
+                context["excerpts_only"] = True
             used, lines = {}, []
             excerpts = defaultdict(list)
             for claim in claims:
@@ -1327,6 +1679,8 @@ class ChatService:
                         or re.search(r"\[G\d+\]", claim["text"])):
                     raise ChatError(502, "모델 답변에 확인할 수 없는 인용이 있어 표시하지 않았습니다.")
                 paragraph = claim["text"].strip()
+                if partial and not lines:
+                    paragraph = "**검증된 리뷰 발췌**\n종합 판단을 보류하고 KG 논문 리뷰에서 직접 확인한 문장만 표시합니다.\n" + paragraph
                 if selection:
                     if claim["text"] != claim["quote"] or not any(
                             item["source_id"] == claim["source_id"] and item["quote"] == claim["quote"]
@@ -1366,10 +1720,29 @@ class ChatService:
                 ids = {item["node_id"] for item in cited if item.get("node_id")}
                 context["cited_connections"] = [(a,b) for a,b in context.pop("retrieved_connections", ())
                                                 if a in ids and b in ids]
-            response = {"answer": "\n\n".join(lines), "citations": cited,
+            response = {"answer": "\n\n".join(lines), "citations": cited, "_comparison": record.get("comparison"),
                     "presentation": answer_views.build(question, context, claims, cited),
                     "context": context, "provider": provider, "model": result.get("model", selected.get("model", "")), "settings": settings, "status": "completed"}
-            if request.get("synthesis"):
+            excluded = settings.get("unverified_claims", 0)
+            repaired = settings.get("repaired_claims", 0)
+            if excluded or repaired:
+                response["presentation"]["verification_notice"] = _models().verification_notice(
+                    len(claims), excluded, result.get("omission_reasons"), excerpts=partial, repaired=repaired)
+            if survey:
+                # Supplementary reviews are display/export material only. They never
+                # become evidence for a failed draft, a chart or the next model call.
+                extra = research.supplement(self.corpus, scope, citations, cited, result.get("survey_excluded_ids", ()))
+                if extra:
+                    response["presentation"]["survey_supplement"] = extra
+                if supplement_only:
+                    reviews = sum(bool(item["sections"]) for item in extra)
+                    reason = (f"관련 논문은 찾았지만 생성한 {excluded}개 문단 모두 근거를 확인할 수 없어 제외했습니다."
+                              if excluded else "관련 논문은 찾았지만 모델이 인용한 문단이 없습니다.")
+                    response["presentation"]["verification_notice"] = (
+                        reason + (f" 보충 참고문헌에서 {reviews}편의 리뷰 발췌를 확인할 수 있습니다."
+                                  if reviews else " 보충 참고문헌에 서지정보만 표시합니다."))
+                    context["survey_supplement_only"] = True
+            if request.get("synthesis") and not supplement_only and not partial and not excluded and not repaired:
                 insights.attach(response, context, result.get("insights"))
             return response
         finally:
@@ -1381,7 +1754,7 @@ def route_error(method, target):
         parts = urlsplit(target)
         if parts.scheme or parts.netloc or parts.query or parts.fragment or any(ord(char) < 32 for char in target):
             raise ChatError(400, "지원하지 않는 대화 API 주소입니다.")
-        allowed = {"/api/chat": {"POST"}, "/api/chat/plan": {"POST"}, "/api/chat/config": {"GET", "HEAD"}}
+        allowed = {"/api/chat/feedback": {"POST"}, "/api/chat": {"POST"}, "/api/chat/plan": {"POST"}, "/api/chat/config": {"GET", "HEAD"}}
         if parts.path not in allowed:
             raise ChatError(404, "지원하지 않는 대화 API입니다.")
         if method not in allowed[parts.path]:
@@ -1401,6 +1774,7 @@ if __name__ == "__main__" and sys.argv[1:] == ["--worker"]:
             outcome = _models().execute(payload)
         print(json.dumps(outcome, ensure_ascii=False))
     except _models().ModelError as exc:
-        print(json.dumps({"status": "failed", "error": {"message": str(exc), "safe": True}}, ensure_ascii=False))
+        print(json.dumps({"status": "failed", "error": {"message": str(exc), "safe": True},
+                          "generation": exc.generation or {}}, ensure_ascii=False))
     except Exception:
         print(json.dumps({"status": "failed"}))

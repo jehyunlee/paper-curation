@@ -14,11 +14,13 @@ from datetime import date
 from pathlib import Path
 
 if __package__:
-    from . import answer_text, paper_refs, review_figures
+    from . import answer_text, answer_title, paper_refs, review_figures, review_passages
 else:
     import answer_text
+    import answer_title
     import paper_refs
     import review_figures
+    import review_passages
 
 ROOT = Path(__file__).resolve().parents[1]
 AI4S = Path(os.environ.get("AI4S_ROOT", ROOT.parent / "ai4s")).expanduser()
@@ -28,10 +30,7 @@ SKILL = Path(
 ).expanduser()
 BUILD = SKILL / "scripts/build_report.py"
 CITE = re.compile(r"\[(G\d+)\]")
-LINK = re.compile(r"""(?ix)(?:(?:[a-z][\w+.-]*://|(?:file|zotero|obsidian|javascript|data|mailto):|www\.)
-                 |(?:localhost|127\.\d+\.\d+\.\d+|\[::1\])\b
-                 |(?:/|\\)(?:papers|Users|home|private|Volumes|tmp|docs|kg|\.cache|AppData)(?:/|\\)
-                 |(?:\.\.?/|~/|[a-z]:\\)) [^\s<>"']*""")
+LINK = review_passages.ADDRESS
 
 
 class OutputError(Exception):
@@ -483,6 +482,13 @@ def _illustrate_sections(work, sections, landscape, citations, sid, papers_root)
 
 def prepare(work, question, result, images, *, papers_root=None):
     view, citations = result["presentation"], result["citations"]
+    # The server's verification counts describe editing decisions, not research findings.
+    # Keep them outside the cited content and the numerical evidence passed to the builder.
+    raw_notice = view.get("verification_notice")
+    if isinstance(raw_notice, str):
+        raw_notice = re.sub(r"(작성|검증|제외)했습니다(?=[.(]|$)", r"\1", raw_notice)
+    notice = " · ".join(_sentences(raw_notice))
+    scope_note = dict(label="검증 범위", text=notice) if notice else None
     today = date.today().isoformat()
     sid = {c["id"]: "S" + str(i) for i, c in enumerate(citations, 1)}
     sources, facts = {}, []
@@ -578,12 +584,8 @@ def prepare(work, question, result, images, *, papers_root=None):
             text=(f"본문에 인용한 연구 논문 {papers}편 · 첨부파일 {files}개" if files else
                   f"본문에 인용한 연구 논문 {papers}편" if papers else "분석 대상 자료 자체 집계"),
         ),
-        dict(label="검토", text="선정한 연구 범위 내 결과로 해석 필요"),
+        scope_note or dict(label="검토", text="선정한 연구 범위 내 결과로 해석 필요"),
     ]
-    question = re.sub(r"(?<!\S)[@#][\w.+-]+\s*", "", clean(question))
-    subject = re.sub(
-        r"(관계|공통점|차이|현황|동향|전망|특징|결과|의미)[은는]$", r"\1", question.rstrip(" ?？.")
-    )
     if landscape:
         overview_refs = ["G1" if "G1" in sid else next(iter(sid), None)]
         overview_refs = [ref for ref in overview_refs if ref]
@@ -592,7 +594,8 @@ def prepare(work, question, result, images, *, papers_root=None):
     method = result.get("context", {}).get("axis") == "method"
     blocks = [] if landscape else [dict(
         type="bullet", label="검토 범위",
-        text="선정한 연구의 방법과 결과에 근거한 분석" + mark(overview_refs), items=[],
+        text=("인용 근거를 확인한 내용에 한정" if notice else "선정한 연구의 방법과 결과에 근거한 분석")
+        + mark(overview_refs), items=[],
     )]
     if not landscape:
         stride = 5
@@ -634,10 +637,11 @@ def prepare(work, question, result, images, *, papers_root=None):
     if landscape:
         groups = landscape.get("sections", [])
         sections = _landscape_chapters(view, landscape, drawings, mark, sid, citations, method)
+        classified = papers if notice else result.get("context", {}).get("matched_count", papers)
         classification = dict(
             label="주요 결과",
             text=("주된 방법론" if method else "과학 과제")
-            + f"에 따라 논문 {result.get('context', {}).get('matched_count', papers)}편을 "
+            + f"에 따라 논문 {classified}편을 "
             + f"{len(groups)}개 흐름으로 분류",
         )
         if len(highlights) > 1 and len(summary) > 1:
@@ -662,6 +666,10 @@ def prepare(work, question, result, images, *, papers_root=None):
             label, text = global_highlights[0]
             label = label if 2 <= len(label) <= 6 else "시사점"
             summary.append(dict(label=label, text=nominal(text)))
+    elif result.get("context", {}).get("survey_supplement_only"):
+        # The sole verified source is the KG search scope. Do not present it as findings.
+        summary[0] = dict(label="제공 내용", text="기관 논문 검색 범위와 보충 참고문헌")
+        sections = [dict(title="논문 검색 및 선별 기준", blocks=entries, subsections=[])]
     else:
         sections = _general_chapters(view, entries, blocks, drawings, comparison)
     if analysis.get("items") and not landscape:
@@ -670,8 +678,14 @@ def prepare(work, question, result, images, *, papers_root=None):
         if len(summary) < 3:
             summary += [
                 dict(label="인용 자료", text=f"본문에 인용한 연구 논문 {papers}편"),
-                dict(label="해석 범위", text="선정 자료의 검증 조건에 한정"),
+                scope_note or dict(label="해석 범위", text="선정 자료의 검증 조건에 한정"),
             ]
+        elif scope_note:
+            # The summary box takes at most five items. Never displace a verified finding.
+            if len(summary) < 5:
+                summary.append(scope_note)
+            else:
+                sections[0]["blocks"].insert(0, dict(type="box", label="한계", text=notice))
         final = []
         for item in analysis["items"]:
             label = "의미와 과제" if item["label"] == "시사점" else item["label"]
@@ -701,12 +715,8 @@ def prepare(work, question, result, images, *, papers_root=None):
             last["subsections"].append(dict(title="시사점", blocks=final))
     _illustrate_sections(work, sections, landscape, citations, sid,
                          Path(papers_root or ROOT/"docs"/"papers").resolve())
-    if landscape and result.get("context",{}).get("map_root")=="AI Scientist":
-        subject = "AI Scientist 연구 동향"
-    elif landscape and re.search(r"AI\s*(?:for|4)\s*S(?:cience)?", question, re.I):
-        subject = view["title"].replace("연구 흐름", "AI for Science 연구 동향")
     draft = dict(
-        title=clean(subject) if 0 < len(subject) <= 48 else view["title"] + " 분석",
+        title=clean(answer_title.for_result(question, result)),
         date=today,
         summary=summary,
         sections=sections,
@@ -791,8 +801,83 @@ def _keep_study_figures(doc, header):
     styles.set("itemCnt", str(len(styles)))
 
 
-def _numbered_package(target, refs, citations, *, landscape=False):
-    """Keep the skill's editable layout and validation. Format only its citation runs."""
+def _survey_appendix(doc, citations, supplement, additional):
+    """Append server-selected review text, never model prose or numbered evidence."""
+    from lxml import etree
+
+    def plain(value):
+        return CITE.sub("", clean(value)).strip() if isinstance(value, str) else ""
+
+    cited = {c["id"] for c in citations}
+    seen = {c["node_id"] for c in citations if c.get("node_id")}
+
+    def papers(items):
+        for item in items:
+            key = item.get("node_id")
+            if key and key not in seen and item.get("id") not in cited and plain(item.get("label")):
+                seen.add(key)
+                yield item
+
+    selected = list(papers(p for p in supplement if p.get("kind") == "paper"))
+    extra = list(papers(additional))
+    if not selected and not extra:
+        return []
+
+    hp = "{http://www.hancom.co.kr/hwpml/2011/paragraph}"
+    ids = {e.get("id") for e in doc.iter()}
+    preview = []
+    next_id = 1000000001
+
+    def add(text, para=30, char=18):
+        # Use the policy template's subheading, reference, note and spacer styles.
+        nonlocal next_id
+        while str(next_id) in ids:
+            next_id += 1
+        p = etree.SubElement(doc, hp + "p", id=str(next_id), paraPrIDRef=str(para),
+                             styleIDRef="0", pageBreak="0" if preview else "1", columnBreak="0", merged="0")
+        next_id += 1
+        run = etree.SubElement(p, hp + "run", charPrIDRef=str(char))
+        etree.SubElement(run, hp + "t").text = text or None
+        preview.append(text)
+
+    if selected:
+        add(f"보충 참고문헌 · {len(selected)}편", 35, 14)
+        note = "※ 본문에 인용하지 않은 선별 논문입니다."
+        if any(p.get("sections") for p in selected):
+            note += " Paper Curation 리뷰 발췌 옆의 행 번호는 해당 리뷰의 원문 위치를 나타냅니다."
+        add(note, 24, 34)
+        for paper in selected:
+            add("", 18, 19)
+            bib = paper.get("bibliography") or {}
+            add("• " + (plain(bib.get("text")) or plain(paper["label"])), 35, 9)
+            reason = ("모델 문단이 인용 검증을 통과하지 못해 본문에서 제외"
+                      if paper.get("reason") == "validation" else "본문 미인용")
+            affiliations = ", ".join(filter(None, map(plain, paper.get("affiliations") or [])))
+            url = paper_refs.public_url(bib.get("url")) or paper_refs.public_url(paper.get("url"))
+            excerpts = []
+            for section in paper.get("sections") or []:
+                text, line = section.get("text"), section.get("line")
+                # Never rewrite a quotation to remove a link, a marker or a control.
+                if not review_passages.safe_excerpt(text):
+                    continue
+                where = f" · {line}행" if type(line) is int and line > 0 else ""
+                excerpts.append(f"({plain(section.get('label')) or '리뷰 발췌'}{where}) {text}")
+            metadata = (reason, "" if excerpts else "서지정보만 수록", "서지 소속 " + affiliations if affiliations else "", url)
+            add(" · ".join(filter(None, metadata)), 24, 34)
+            for excerpt in excerpts:
+                add(excerpt)
+    if extra:
+        if selected:
+            add("", 18, 19)
+        add(f"검색된 추가 논문 · {len(extra)}편", 35, 14)
+        add("※ 검색 결과 중 본문 인용 및 리뷰 발췌 대상에서 제외된 논문입니다.", 24, 34)
+        for paper in extra:
+            add("• " + plain(paper["label"]))
+    return preview
+
+
+def _numbered_package(target, refs, citations, *, landscape=False, supplement=(), additional=()):
+    """Retain the validated body and its numbering before any uncited appendix."""
     from lxml import etree
 
     mapping = {}
@@ -887,6 +972,8 @@ def _numbered_package(target, refs, citations, *, landscape=False):
             preview += "\r\n붙임  참고문헌\r\n" + "\r\n".join(
                 f"[{mapping[r['n']]}] {r['text']} {r['url']}" for r in refs if r["n"] in mapping
             )
+        if supplement or additional:
+            preview = "\r\n".join([preview, *_survey_appendix(doc, citations, supplement, additional)])
         for entry in original.infolist():
             data = original.read(entry)
             if entry.filename == "Contents/section0.xml":
@@ -962,4 +1049,6 @@ def render(question, result, images, *, papers_root=None):
             refs,
             result["citations"],
             landscape=bool(result["presentation"].get("landscape")),
+            supplement=result["presentation"].get("survey_supplement") or (),
+            additional=result.get("context", {}).get("additional_papers") or (),
         ), len(review["items"])

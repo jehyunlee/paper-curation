@@ -9,6 +9,8 @@ import os
 import re
 import socket
 import sys
+import uuid
+from datetime import datetime, timezone
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import URLError
@@ -16,7 +18,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from urllib.request import urlopen
 
 try:  # Module tests and the double-click script both use this entrypoint.
-    from . import answer_service, chat_files, paper_refs, snapshots
+    from . import answer_service, chat_files, paper_refs, snapshots, feedback, peer_bridge
     from .report_bridge import (
         DEFAULT_UPSTREAM, MAX_REQUEST_BYTES, BridgeResponse, ReportBridge, json_error,
         request_origin_error, route_error, trusted_host,
@@ -25,8 +27,10 @@ try:  # Module tests and the double-click script both use this entrypoint.
     from . import graph_store
 except ImportError:
     import answer_service
+    import feedback
     import chat_files
     import paper_refs
+    import peer_bridge
     import snapshots
     from report_bridge import (
         DEFAULT_UPSTREAM, MAX_REQUEST_BYTES, BridgeResponse, ReportBridge, json_error,
@@ -40,6 +44,31 @@ PAPERS_ROOT = KG_ROOT.parent / "docs" / "papers"
 APP = "paper-curation-kg"
 GRAPH_ASSETS = {"catalog.json", "metadata.json", "graph.json"}
 CHAT_STREAM = "application/x-ndjson"
+
+
+def _chat_failure(error, phase):
+    """Keep only the innermost KG code location. Never format the exception or its traceback."""
+    run_id = uuid.uuid4().hex
+    try:
+        if __package__:
+            from . import chat_models
+        else:
+            import chat_models
+        event = {"time": datetime.now(timezone.utc).isoformat(), "run_id": run_id, "phase": phase,
+                 "category": chat_models._safe_exception_class(error) or "unexpected"}
+        trace = error.__traceback__
+        while trace is not None:
+            path = Path(trace.tb_frame.f_code.co_filename)
+            if (path.parent == KG_ROOT and trace.tb_frame.f_globals.get("__file__") == str(path)
+                    and re.fullmatch(r"(?!test_)[a-z_][a-z0-9_]*\.py", path.name)):
+                event["location"] = f"{path.name}:{trace.tb_lineno}"
+            trace = trace.tb_next
+        log = chat_models.GENERATION_ERROR_LOG.with_name("kg-chat-errors.jsonl")
+        saved = chat_models._append_restricted_jsonl(log, event)
+    except Exception:
+        saved = False
+    reference = "오류 기록" if saved else "요청 참조"
+    return f"대화 요청을 처리하는 중 내부 오류가 발생했습니다. {reference} {run_id}."
 
 
 def _chat_sections(answer):
@@ -115,7 +144,14 @@ class KnowledgeGraphHandler(SimpleHTTPRequestHandler):
     def _chat_response(self, method, target, body=None, *, inline_graph=False):
         try:
             chat_route_error(method, target)
-            if method == "POST" and target == "/api/chat/plan":
+            if target == "/api/chat/feedback":
+                try:
+                    payload = feedback.save(self.kg_root, json.loads(body))
+                except ValueError:
+                    return json_error(400, "평가 형식이나 저장할 질문을 확인해 주세요.")
+                except OSError:
+                    return json_error(503, "로컬 평가 기록을 저장할 수 없습니다.")
+            elif method == "POST" and target == "/api/chat/plan":
                 request = json.loads(body)
                 if inline_graph:
                     payload = self.chat_service.plan(request, inline_graph=True)
@@ -136,8 +172,10 @@ class KnowledgeGraphHandler(SimpleHTTPRequestHandler):
             })
         except ChatError as exc:
             return json_error(exc.status, str(exc))
-        except Exception:
-            return json_error(500, "대화 요청을 처리하지 못했습니다. 그래프와 모델 상태를 확인해 주세요.")
+        except Exception as exc:
+            if target not in {"/api/chat", "/api/chat/plan"}:
+                return json_error(500, "대화 요청을 처리하지 못했습니다.")
+            return json_error(500, _chat_failure(exc, "plan" if target == "/api/chat/plan" else "answer"))
 
     def _stream_answer(self, request, *, planning=False):
         """Send preliminary review matches during planning and verified claims during answering."""
@@ -166,19 +204,20 @@ class KnowledgeGraphHandler(SimpleHTTPRequestHandler):
             # This hook runs after scope and plan validation, before the answer model.
             # Do not forward raw sources, attached documents, prompts or credentials.
             papers = [item for item in citations if item.get("kind") == "paper"]
-            first = next(({"id": p["id"], "label": p["label"]} for p in papers if p.get("label")), None)
-            emit("evidence", paper_count=len(papers), first=first)
+            labels = [{"id": p["id"], "label": p["label"][:300]} for p in papers if p.get("label")][:5]
+            emit("evidence", paper_count=len(papers), first=labels[0] if labels else None, papers=labels)
 
         def candidates(citations):
             # Only public review excerpts selected by GraphCorpus, never
             # prompt text, attached files, source JSON or model output.
             papers = []
             for item in citations:
-                if item.get("kind") != "paper" or not item.get("label") or not item.get("excerpt"):
+                if item.get("kind") != "paper" or not item.get("label"):
                     continue
-                text = item["excerpt"]
-                paper = {"label": item["label"][:300],
-                         "excerpt": text if len(text) <= 320 else text[:319] + "…"}
+                paper = {"label": item["label"][:300]}
+                text = item.get("excerpt")
+                if text:
+                    paper["excerpt"] = text if len(text) <= 320 else text[:319] + "…"
                 if re.fullmatch(r"/papers/[^/?#]+/index\.html", item.get("url") or ""):
                     paper["url"] = item["url"]
                 papers.append(paper)
@@ -211,8 +250,8 @@ class KnowledgeGraphHandler(SimpleHTTPRequestHandler):
             return  # Never retry a provider call after a disconnect.
         except ChatError as exc:
             status, message = exc.status, str(exc)
-        except Exception:
-            status, message = 500, "대화 요청을 처리하지 못했습니다. 그래프와 모델 상태를 확인해 주세요."
+        except Exception as exc:
+            status, message = 500, _chat_failure(exc, "plan" if planning else "answer")
         try:
             if started:
                 emit("error", status=status, error=message)
@@ -234,6 +273,7 @@ class KnowledgeGraphHandler(SimpleHTTPRequestHandler):
             return json_error(500, "파일을 읽지 못했습니다. 파일 형식과 접근 권한을 확인해 주세요.")
 
     def do_POST(self):
+        is_peer = self.path == peer_bridge.ROUTE
         is_files = self.path.startswith("/api/chat/files")
         is_chat = self.path.startswith("/api/chat")
         is_output = self.path in answer_service.ROUTES
@@ -241,8 +281,16 @@ class KnowledgeGraphHandler(SimpleHTTPRequestHandler):
         if self.path == "/api/chat/files/upload":
             limit = chat_files.MAX_UPLOAD_BODY
         error = self._origin_error()
+        if self.path == "/api/chat/feedback":
+            limit = min(limit, 32768)
+            if not self.headers.get("Origin") and self.headers.get("Sec-Fetch-Site") != "same-origin":
+                error = json_error(403, "KG 대화창에서만 평가할 수 있습니다.")
         if not error and not is_output:
-            if is_files:
+            if is_peer:
+                limit = 64
+                if not self.headers.get("Origin"):
+                    error = json_error(403, "이 컴퓨터의 KG 화면에서 동기화를 시작해 주세요.")
+            elif is_files:
                 if self.path not in chat_files.ROUTES:
                     error = json_error(404, "지원하지 않는 파일 API입니다.")
                 elif not self.headers.get("Origin") and self.headers.get("Sec-Fetch-Site") != "same-origin":
@@ -278,6 +326,9 @@ class KnowledgeGraphHandler(SimpleHTTPRequestHandler):
         self.close_connection = True
         if error:
             response = error
+        elif is_peer:
+            response = (json_error(400, "동기화 요청에는 별도 설정을 보낼 수 없습니다.") if json.loads(body)
+                        else self._peer_response(start=True))
         elif is_output:
             response = self.server.outputs.request(self.path, json.loads(body))
         elif is_files:
@@ -326,6 +377,11 @@ class KnowledgeGraphHandler(SimpleHTTPRequestHandler):
         return BridgeResponse(200, json.dumps(payload, ensure_ascii=False).encode(),
                               {"Content-Type": "application/json; charset=utf-8"})
 
+    def _peer_response(self, *, start=False):
+        status, payload = self.server.peer.request(start=start)
+        return BridgeResponse(status, json.dumps(payload, ensure_ascii=False).encode(),
+                              {"Content-Type": "application/json; charset=utf-8"})
+
     def _edge_response(self):
         try:
             args = parse_qs(urlsplit(self.path).query, strict_parsing=True,
@@ -365,6 +421,8 @@ class KnowledgeGraphHandler(SimpleHTTPRequestHandler):
         if route.startswith("/api/") or route == "/reports":
             if error := self._origin_error():
                 return self._bridge_response(error)
+            if self.path == peer_bridge.ROUTE:
+                return self._bridge_response(self._peer_response())
             if route == "/api/kg/edges":
                 return self._bridge_response(self._edge_response())
             if route.startswith("/api/kg/"):
@@ -431,6 +489,12 @@ class KnowledgeGraphHandler(SimpleHTTPRequestHandler):
         return stream
 
 
+class KnowledgeGraphServer(ThreadingHTTPServer):
+    # Chromium can open more than the Python 3.12 default of five connections
+    # at once on a reload. Keep the graph and chat scripts in the same queue.
+    request_queue_size = 64
+
+
 def create_server(port: int = 8888, *, kg_root=KG_ROOT, papers_root=PAPERS_ROOT,
                   report_upstream=DEFAULT_UPSTREAM, report_timeout=25, chat_service=None):
     from functools import partial
@@ -439,7 +503,8 @@ def create_server(port: int = 8888, *, kg_root=KG_ROOT, papers_root=PAPERS_ROOT,
     chat_service = chat_service or ChatService(kg_root, papers_root)
     handler = partial(KnowledgeGraphHandler, kg_root=Path(kg_root), papers_root=Path(papers_root),
                       report_bridge=bridge, chat_service=chat_service)
-    server = ThreadingHTTPServer(("127.0.0.1", port), handler)
+    server = KnowledgeGraphServer(("127.0.0.1", port), handler)
+    server.peer = peer_bridge.PeerBridge()
     server.chat_service = chat_service
     server.outputs = answer_service.AnswerService(papers_root=Path(papers_root).resolve())
     return server
@@ -507,6 +572,13 @@ def main():
             print("검색 색인을 미리 읽지 못해 첫 질문에서 다시 확인합니다.", file=sys.stderr)
 
     Thread(target=warm_search, name="kg-search", daemon=True).start()
+    # Resume only an explicitly enabled intake.
+    if (KG_ROOT.parent / ".cache/auto-review/state.json").is_file():
+        import subprocess
+        try:
+            subprocess.Popen([sys.executable, "-B", str(KG_ROOT.parent / "scripts/auto_review_service.py"), "ensure"])
+        except OSError:
+            print("자동 리뷰 감시를 시작하지 못했습니다.", file=sys.stderr)
     print(f"Paper Curation Knowledge Graph: http://127.0.0.1:{args.port}", flush=True)
     print("종료하려면 Ctrl-C를 누르세요.", flush=True)
     try:

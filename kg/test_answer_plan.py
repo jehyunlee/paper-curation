@@ -695,10 +695,16 @@ class PlanEndpointTests(PlannedFixture, unittest.TestCase):
 class WorkerPlanTests(unittest.TestCase):
     def setUp(self):
         models._pipeline()
+        self.enterContext(patch("lib.credentials.resolve_credential",
+                                side_effect=AssertionError("Unexpected credential lookup")))
         logs = tempfile.TemporaryDirectory()
         self.addCleanup(logs.cleanup)
         self.enterContext(patch.object(models, "GENERATION_ERROR_LOG", Path(logs.name) / "logs/generation.jsonl"))
         self.enterContext(patch.object(models, "TRIAGE_ERROR_LOG", Path(logs.name) / "logs/triage.jsonl"))
+
+    def exhaust_subscription(self):
+        self.enterContext(patch.object(models.subscription_cli, "generate",
+                                       side_effect=models.subscription_cli.QuotaExhausted("quota")))
 
     SOURCES = [{"id": "G1", "title": "KG 집계", "text": '{"논문 수": 3}'},
                {"id": "G2", "title": "Sensor study", "text": "Bolometer readout noise was 3%."}]
@@ -709,7 +715,22 @@ class WorkerPlanTests(unittest.TestCase):
                 "settings": {"effort": effort, "max_output_tokens": tokens},
                 "answer_plan": {"question": "센서란?", "history": [], "scope": "KG", "selected": "", "web": []}}
 
+    def test_subscription_plan_reads_evidence_without_calling_an_api(self):
+        with patch.object(models.subscription_cli, "generate", return_value=plan_of(keep=["G2"])) as generate, \
+                patch.object(models, "_google") as api:
+            outcome = models.execute(self.request("google", tokens=None))
+        generate.assert_called_once()
+        api.assert_not_called()
+        provider, sent, system, user, schema = generate.call_args.args
+        self.assertEqual(provider, "google")
+        self.assertEqual(sent["timeout"], models.PLAN_TIMEOUT)
+        self.assertIs(schema, answer_plan.SCHEMA)
+        self.assertIn("[G2] Sensor study\nBolometer readout noise was 3%.", user)
+        self.assertEqual(outcome["plan"]["keep"], ["G2"])
+        self.assertEqual(outcome["generation"], {"calls": 1})
+
     def test_remote_plan_is_one_bounded_call_over_the_evidence_with_cost(self):
+        self.exhaust_subscription()
         with patch.object(models, "_google", return_value=plan_of(goal=" **센서** 정의 ", keep=["G2", "G5"])) as call:
             outcome = models.execute(self.request("google"))
         self.assertEqual(call.call_count, 1)
@@ -724,6 +745,7 @@ class WorkerPlanTests(unittest.TestCase):
         self.assertEqual((outcome["status"], outcome["provider"], outcome["model"]), ("completed", "google", models.MODELS["google"]))
         self.assertEqual(outcome["plan"]["goal"], "센서 정의")
         self.assertEqual(outcome["generation"]["calls"], 1)
+        self.assertEqual(outcome["generation"]["api_fallback"], "subscription_limit")
         self.assertEqual(outcome["generation"]["cost_basis"], "upper_estimate")
         self.assertGreater(outcome["generation"]["estimated_cost_usd"], 0)
         self.assertNotIn("data", outcome)
@@ -738,7 +760,24 @@ class WorkerPlanTests(unittest.TestCase):
         log = models.GENERATION_ERROR_LOG
         return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 
+    def test_subscription_plan_failure_reports_one_call_and_the_login_issue(self):
+        error = models.subscription_cli.CLIError("CLI 로그인 필요")
+        with patch.object(models.subscription_cli, "generate", side_effect=error) as generate, \
+                patch.object(models, "_anthropic") as api:
+            outcome = models.execute(self.request("anthropic", tokens=None))
+        generate.assert_called_once()
+        api.assert_not_called()
+        self.assertEqual(generate.call_args.args[0], "anthropic")
+        self.assertEqual(outcome["status"], "failed")
+        self.assertEqual(outcome["generation"], {"calls": 1})
+        self.assertTrue(outcome["error"]["safe"])
+        self.assertIn("CLI 로그인 필요", outcome["error"]["message"])
+        [event] = self.events()
+        self.assertEqual((event["stage"], event["phase"], event["provider"]), ("plan", "generation", "anthropic"))
+        self.assertIn(event["run_id"], outcome["error"]["message"])
+
     def test_malformed_plan_fails_with_a_safe_logged_cause(self):
+        self.exhaust_subscription()
         for number, data in enumerate(({"goal": "x"}, {**plan_of(), "extra": 1}, {**plan_of(), "queries": []}), 1):
             with self.subTest(data=str(data)[:40]), patch.object(models, "_anthropic", return_value=data):
                 outcome = models.execute(self.request("anthropic"))
@@ -753,6 +792,7 @@ class WorkerPlanTests(unittest.TestCase):
             self.assertIn(event["run_id"], outcome["error"]["message"])
 
     def test_a_length_stop_is_asked_once_more_with_twice_the_cap(self):
+        self.exhaust_subscription()
         for provider in ("anthropic", "google"):
             caps, outcomes = [], [models.OutputLimit("cut"), plan_of()]
 
@@ -770,6 +810,7 @@ class WorkerPlanTests(unittest.TestCase):
         self.assertEqual(self.events(), [], "A plan that came back is not a failure")
 
     def test_a_second_length_stop_fails_with_its_cause_logged(self):
+        self.exhaust_subscription()
         with patch.object(models, "_anthropic", side_effect=models.OutputLimit("cut")) as call:
             outcome = models.execute(self.request("anthropic", effort="max"))
         self.assertEqual(call.call_count, 2)

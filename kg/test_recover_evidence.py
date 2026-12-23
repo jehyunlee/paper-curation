@@ -167,6 +167,53 @@ class RecoveryTests(unittest.TestCase):
         source = recover_evidence.local_source(self.root, "one", paper)
         self.assertEqual(recover_evidence.posting(source, dict(doi=matching))["date"], "2024-02-03")
 
+    def test_disputed_doi_stays_held_even_with_matching_repository_and_header(self):
+        catalog, version = "10.5281/zenodo.100", "10.5281/zenodo.101"
+        paper = dict(self.paper(prefix=f"DOI: {version}", DOI=version), doi=catalog, doi_status="conflict")
+        index = self.root / "index.json"
+        index.write_text(json.dumps([paper]))
+        graph = dict(metadata={"warnings": []}, edges=[],
+                     nodes=[dict(kind="paper", slug="one", doi="", doi_status="conflict")])
+
+        def review():
+            result = recover_evidence.triage(graph, [], 0, index=index)
+            self.assertFalse(result["confirmed"])
+            self.assertEqual(result["summary"]["remaining"], {"doi_conflict": 1})
+            self.assertNotIn("zenodo", json.dumps(result["summary"]))
+            self.assertFalse(graph["nodes"][0]["doi"])
+            return result["pending"][0]
+
+        item = review()
+        self.assertEqual(item["action"], "check_repository_version")
+        self.assertEqual((item["catalog_doi"], item["sidecar_doi"], item["header_dois"]),
+                         (catalog, version, [version]))
+        self.assertIsNone(recover_evidence.local_source(self.root, "one", paper))
+        sidecar = self.root / "one/bibliography.json"
+        raw = json.loads(sidecar.read_bytes())
+        raw["zotero"]["DOI"] = catalog
+        sidecar.write_text(json.dumps(raw))
+        self.assertEqual(review()["action"], "check_multiple_identifiers")
+        (self.root / "one/text.md").write_text("stale")
+        self.assertEqual(review(), dict(issue="doi_conflict", slug="one", action="recheck_paper_identity"))
+
+    def test_queue_groups_opposite_claims_and_distinguishes_held_from_kept_affiliations(self):
+        graph = dict(metadata={"warnings": []}, nodes=[],
+                     edges=[dict(source="paper:one", target="author:db:11", relation="authored", author_order=1)])
+        findings = [dict(issue="direction_held", slug=a, target=b, reason="conflicting_directions")
+                    for a, b in (("one", "two"), ("two", "one"))]
+        findings += [dict(issue=issue, slug="one", position=1, author_id=12)
+                     for issue in ("affiliation_held", "affiliation_order_mismatch")]
+        result = recover_evidence.triage(graph, findings, 0)
+        self.assertEqual(result, recover_evidence.triage(graph, findings[::-1], 0))
+        self.assertEqual(result["summary"]["review_cases"], 3)
+        self.assertEqual(result["summary"]["remaining"]["direction_held"], 2)
+        self.assertEqual(sorted(i for case in result["review_queue"] for i in case["pending_indexes"]),
+                         list(range(len(findings))))
+        items = {entry["issue"]: entry for entry in result["pending"]}
+        self.assertEqual(items["affiliation_held"]["author_at_position"], "author:db:11")
+        self.assertEqual(items["affiliation_held"]["affiliation_status"], "held")
+        self.assertEqual(items["affiliation_order_mismatch"]["affiliation_status"], "kept_by_id")
+
     def test_triage_report_is_reproducible_private_and_non_destructive(self):
         fixture = fixtures.KnowledgeGraphTests()
         fixture.setUp()
@@ -190,6 +237,8 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(before, {p: p.read_bytes() for p in fixture.root.iterdir()})
         self.assertEqual(summary["actions"], {"check_original_byline": 2, "verify_publication_dates": 1})
+        self.assertEqual(summary["cases_by_action"], {"check_original_byline": 1, "verify_publication_dates": 1})
+        self.assertEqual(run("--strict"), (1, summary))
         self.assertNotIn("one", json.dumps(summary))
         self.assertEqual(summary["integrity_errors"], 0)
         first, second = self.root / "first.json", self.root / "second.json"

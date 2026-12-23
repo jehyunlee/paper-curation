@@ -192,7 +192,11 @@
   }
   function notifyContext() { window.dispatchEvent(new CustomEvent('kg:context', {detail:chatContext()})); }
   // Expose context and explicit navigation, never the mutable graph state.
-  window.PaperKG = Object.freeze({getContext:chatContext, displayReferences, showNodePanel, async reveal({mode, topic, node_id, snapshot_id}) {
+  function relatedPapers(query) {
+    if (state.loading || !state.idx || !query?.snapshot_id || query.snapshot_id !== state.catalog?.snapshot_id) return [];
+    return KGModel.relatedPapers(state.idx, query, state);
+  }
+  window.PaperKG = Object.freeze({getContext:chatContext, displayReferences, showNodePanel, relatedPapers, async reveal({mode, topic, node_id, snapshot_id}) {
     if (!state.catalog || snapshot_id !== state.catalog.snapshot_id || !['overview','geography','topic'].includes(mode)) return false;
     if (mode === 'topic' && !state.catalog.topics.some(t => t.id === topic)) return false;
     if (state.mode !== mode || (mode === 'topic' && state.topic !== topic)) {
@@ -740,8 +744,12 @@
     state.selected=null;
     buildFilters();changedFilters();
   }
-  async function initialize() {
+  function defaultTopic(catalog) {
+    return catalog.topics.find(t=>t.id==='ai4s')?.id || catalog.topics[0]?.id || '';
+  }
+  async function initialize(prepared=null) {
     const initialization = ++state.initialization;
+    $('#snapshotNotice').hidden=true;
     ++state.request;
     ++state.render;
     state.cache.clear();
@@ -756,8 +764,9 @@
     busy('그래프 목록을 불러오는 중…');
     try {
       if (typeof graphology === 'undefined' || typeof KGModel === 'undefined') throw new Error('그래프 표시 파일을 불러오지 못했습니다. 실행 파일을 다시 열어주세요.');
-      const catalog = await fetchJSON('catalog.json', state.catalogController.signal);
+      const catalog = prepared?.catalog || await fetchJSON('catalog.json', state.catalogController.signal);
       if (initialization !== state.initialization) return;
+      if (prepared) state.cache.set(prepared.file,Promise.resolve(prepared.idx));
       state.catalog = catalog;
       const c = state.catalog;
       const warnings = c.warnings || c.metadata?.warnings || [];
@@ -774,7 +783,7 @@
       const params = new URLSearchParams(location.hash.slice(1));
       state.mode=['overview','geography','topic'].includes(params.get('graph'))?params.get('graph'):'overview';
       state.view=params.get('view')==='2d'?'2d':'3d';
-      state.topic=c.topics.some(t=>t.id===params.get('topic'))?params.get('topic'):(c.topics.find(t=>t.id==='ai4s')?.id || c.topics[0]?.id || '');
+      state.topic=c.topics.some(t=>t.id===params.get('topic'))?params.get('topic'):defaultTopic(c);
       $('#previewTopic').innerHTML=$('#topic').innerHTML;
       $('#topic').disabled=$('#previewTopic').disabled=!c.topics.length;
       for(const b of $$('[data-expand]')) b.disabled=!descriptor(b.dataset.expand);
@@ -806,7 +815,45 @@
   $('#focusOff').onclick=()=>{state.focus=null;renderGraph();};
   $$('[data-depth]').forEach(b=>b.onclick=()=>{state.depth=Number(b.dataset.depth);renderGraph();});
   $('#reset').onclick=reset;$('#emptyReset').onclick=reset;
-  $('#reload').onclick=$('#retry').onclick=$('#reloadData').onclick=initialize;
+  $('#reload').onclick=$('#retry').onclick=$('#reloadData').onclick=()=>initialize();
+  function idle() {
+    return window.KGChatIdle?.() && state.mode==='overview' && state.topic===defaultTopic(state.catalog)
+      && !state.expanded && !state.inspect && !state.selected && !state.focus && !state.references.size
+      && !Object.keys(state.filters).length && state.limit===800 && !$('#q').value
+      && !$('#graphFrom').value && !$('#graphTo').value && !$('#graphTrust').checked
+      && !$('[data-kind]:not(:checked), [data-relation]:not(:checked), dialog[open], :popover-open, textarea:focus, input:focus');
+  }
+  let checkingSnapshot=false;
+  async function checkSnapshot() {
+    const previous=state.catalog;
+    const active=()=>!document.hidden && !state.loading && state.idx && previous===state.catalog;
+    if (checkingSnapshot || !previous || !active()) return;
+    checkingSnapshot=true;
+    const notice=$('#snapshotNotice');
+    let changed=false;
+    try {
+      // The small catalog follows the atomic graph pointer. Polling the full
+      // snapshot status would rescan every paper on each focus event.
+      const catalog=await fetchJSON('catalog.json',AbortSignal.timeout(10000));
+      if (!active() || typeof catalog?.snapshot_id!=='string' ||
+          !/^[a-zA-Z0-9_-]{1,100}$/.test(catalog.snapshot_id)) return;
+      changed=catalog.snapshot_id!==previous.snapshot_id;
+      if (!changed || !idle()) {notice.hidden=!changed;return;}
+      // Keep the current graph usable until its replacement is ready. A draft
+      // or selection can arrive during the download, so recheck before switching.
+      const file=catalog.views.find(v=>v.id==='overview').file;
+      const view=await fetchJSON(file,AbortSignal.timeout(30000));
+      if (!active()) return;
+      if (!idle() || view.metadata?.snapshot_id!==catalog.snapshot_id) {notice.hidden=false;return;}
+      await initialize({catalog,file,idx:KGModel.index(view)});
+    } catch {
+      if (changed && active()) notice.hidden=false;
+    } finally {checkingSnapshot=false;}
+  }
+  window.addEventListener('focus',checkSnapshot);
+  window.addEventListener('kg:peer-synced',checkSnapshot);
+  document.addEventListener('visibilitychange',checkSnapshot);
+  setInterval(checkSnapshot,30000);
   for(const b of $$('[data-expand]')) b.disabled=true;
   initialize();
 })();

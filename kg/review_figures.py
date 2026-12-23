@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from functools import lru_cache
 import hashlib
 import io
 from pathlib import Path
 import re
+import stat
 from urllib.parse import quote, unquote
 
 
@@ -55,15 +57,36 @@ def _paper_captions(path):
     return {m[2].lower():m[1] for m in re.finditer(pattern,text)}
 
 
+@lru_cache(maxsize=4)
+def _canonical_root(root, identity):
+    """Resolve shared ancestors only once per unchanged papers directory."""
+    return root.resolve() == root
+
+
+def _direct_review(root, directory, path):
+    try:
+        current = root.lstat()
+        identity = (current.st_dev, current.st_ino, current.st_ctime_ns)
+        return (stat.S_ISDIR(current.st_mode) and _canonical_root(root, identity)
+                and stat.S_ISDIR(directory.lstat().st_mode) and stat.S_ISREG(path.lstat().st_mode))
+    except OSError:
+        return False
+
+
 def review_path(papers_root, slug):
     """Resolve the same canonical review for chat retrieval and document export."""
     if (not isinstance(slug, str) or not slug or slug.startswith((".", "_"))
             or any(char in slug for char in ("/", "\\", "\x00"))):
         return None, None
-    directory = (papers_root / slug).resolve()
-    path = (directory / "review.md").resolve()
-    if not directory.is_relative_to(papers_root) or not path.is_relative_to(directory):
-        return None, None
+    directory = papers_root / slug
+    path = directory / "review.md"
+    if not _direct_review(papers_root, directory, path):
+        # Missing paths and symlinks still need full resolution and both
+        # containment checks, including a link to another paper's review.
+        directory = directory.resolve()
+        path = (directory / "review.md").resolve()
+        if not directory.is_relative_to(papers_root) or not path.is_relative_to(directory):
+            return None, None
     return path, "/papers/" + quote(slug, safe="") + "/index.html"
 
 

@@ -11,7 +11,8 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 KG = (
     "build_knowledge_graph", "audit", "generations", "snapshot_requests", "scope", "institutions",
-    "benchmark", "doi_recovery", "recover_evidence", "query_intent", "chat_stream",
+    "benchmark", "doi_recovery", "recover_evidence", "query_intent", "topic_contrast", "chat_stream",
+    "discovery", "opportunities", "answer_scope", "answer_methods", "answer_quality", "feedback", "quality_checks",
     "claim_evidence", "retrieval", "citations", "concepts", "graph_store", "offline_workflow", "inquiry",
     "research", "comparison", "landscape", "answer_plan", "chat.ChatTests",
 )

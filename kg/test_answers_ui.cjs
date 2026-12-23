@@ -51,11 +51,14 @@ function testPng(width,height) {
       overview:'Legacy chat overview.',overview_refs:['G3'],comparison:'Legacy chat comparison.',
       example:{ref:'G3',title:'Chat Paper Beta',text:'Chat representative Beta.'},representative:'G3'}
   ]}};
+  const verification='근거가 확인된 3개 문단을 담고 수치가 일치하지 않는 1개 문단은 제외했습니다. <b>확인</b> [G2]';
   const chatResponse={answer:'Synthetic answer [G2]',citations:[
     {id:'G1',kind:'scope',label:'Synthetic scope'},
     {id:'G2',kind:'paper',label:'Chat Paper Alpha',url:'http://localhost/papers/a/index.html',group:'Synthetic Chat Alpha',representative:true},
     {id:'G3',kind:'paper',label:'Chat Paper Beta',url:'http://localhost/papers/a/index.html',group:'Synthetic Chat Beta'}
-  ],provider:'local',model:'synthetic',presentation:chatView,context:{corpus:[
+  ],provider:'local',model:'synthetic',settings:{unverified_claims:1,max_output_tokens:4096},
+    presentation:{...chatView,verification_notice:verification},
+    context:{evidence_quality:{excluded_claims:1,cited_papers:2,excerpt_papers:2},corpus:[
     {node_id:'n2',label:'Chat Paper Alpha',kind:'paper',group:'Synthetic Chat Alpha',note:'DO NOT RENDER MEMO CATALOGUE'},
     {node_id:'n3',label:'Chat Paper Beta',kind:'paper',group:'Synthetic Chat Beta',note:'DO NOT RENDER MEMO CATALOGUE'}
   ]}};
@@ -128,13 +131,13 @@ function testPng(width,height) {
       const events=['2024-02-28','2024-03-10','2024-02','2024-03-01','2024-03-20',
         '2024-03-20','2024-03-21','2024-03-16','2024-03-13','2024-03-17']
         .map((date,i)=>({date,label:[long,term,'Co-Scientist와 ScientistTwo의 비교'][i]||'연구 '+i,refs}));
-      const view={title:'나란히 비교',columns:['비교 기준','방법 A','방법 B'],
+      const view={title:'나란히 비교',report_title:'NeurIPS 2026 전후 소재 분야 AI 연구의 변화',columns:['비교 기준','방법 A','방법 B'],
         rows:[{cells:['검증',long+'\n재현 여부는 확인되지 않음','실험'],refs}],figures:[
           {kind:'directed',title:'인과',edges},{kind:'undirected',title:'관련',edges},
           {kind:'timeline',title:'연구 흐름',events}]};
       const ending='**시사점**\n공통 과제는 외부 검증 [G1]';
       view.insights={ending,items:[{label:'전체 흐름',summary:'외부 검증의 필요성',detail:'공통 과제는 외부 검증',refs}]};
-      document.querySelector('main').append(window.KGAnswers.mount({view,question:'연구 비교',answerId:'test',
+      document.querySelector('main').append(window.KGAnswers.mount({view,question:'소재 분야만 한정해서 정리해봐',answerId:'test',
         citations:[{id:'G1',label:'논문',excerpt:'다시 보기',kind:'paper',reviewURL:'http://localhost/papers/a/index.html',
           pdf_key:'ABC23456',has_text:true,bibliography:{title:'논문 제목',text:'A. Kim, 논문 제목 (2026).',url:'https://doi.org/10.1234/a'},
           figures:[{url:'/papers/a/figures/fig1.png',caption:'그림 설명',size:68},
@@ -383,6 +386,24 @@ function testPng(width,height) {
     await chatPage.waitForFunction(()=>!document.querySelector('#chatSend').disabled);
     await chatPage.click('#chatSend');
     await chatPage.waitForSelector('.chat-message.assistant .landscape-chat-chapter');
+    async function checkNotice(box,after) {
+      const notice=box.locator(after+' + .answer-verification-notice');
+      assert.deepEqual(await notice.allTextContents(),[verification]);
+      assert.equal(await notice.locator('*').count(),0);
+      assert.equal((await box.textContent()).split(verification).length,2);
+      assert.ok(await notice.isVisible());
+    }
+    const assistant=chatPage.locator('.chat-message.assistant');
+    await checkNotice(assistant,'.chat-author');
+    assert.doesNotMatch(await assistant.innerText(),/인용 미확인 문단|제외 문단/);
+    assert.match(await assistant.locator('.chat-quality summary').innerText(),/인용 논문 2편/);
+    await assistant.locator('.answer-expand').click();
+    await checkNotice(chatPage.locator('.answer-preview .answer-report'),'.answer-meta');
+    const saving=chatPage.waitForEvent('download');
+    await chatPage.locator('.answer-preview-bar button').first().click();
+    const partialDownload=await saving;
+    await chatPage.locator('.answer-preview-bar button').last().click();
+    await chatPage.locator('.answer-preview').waitFor({state:'detached'});
     assert.deepEqual(await chatPage.locator('.chat-message.assistant .landscape-chat-chapter > h3').allTextContents(),
       ['I. 연구 흐름','II. 방법론별 상세']);
     assert.deepEqual(await chatPage.locator('.landscape-chat-chapter').first().locator(':scope > h4').allTextContents(),
@@ -478,7 +499,7 @@ function testPng(width,height) {
       };
     });
     const h=await grab('.answer-hwpx');
-    assert.match(h.suggestedFilename(),/\.hwpx$/);
+    assert.equal(h.suggestedFilename(),'KG_NeurIPS 2026 전후 소재 분야 AI 연구의 변화.hwpx');
     await checkDates(page.locator('#paperTimeline'));
     await checkWords('.paper-chart');
     assert.deepEqual(requests[2].images.map(i=>i.kind+':'+(i.provider??i.index)),['online:Claude','local:0','local:1','local:2']);
@@ -490,13 +511,23 @@ function testPng(width,height) {
       await landscapeDownload.saveAs(landscapeFile);
       assert.equal(requests.length,landscapeRequestCount);
       const download=await grab('main > .answer-tools .answer-html');
+      assert.equal(download.suggestedFilename(),'KG_NeurIPS 2026 전후 소재 분야 AI 연구의 변화.html');
       const file=path.join(tmp,'answer.html');
       await download.saveAs(file);
+      const partialFile=path.join(tmp,'partial.html');
+      await partialDownload.saveAs(partialFile);
       assert.equal(requests.length,3);
       await context.setOffline(true);
+      const offline=await context.newPage();
+      await offline.goto(pathToFileURL(partialFile).href);
+      await checkNotice(offline.locator('.answer-report'),'.answer-meta');
+      await offline.close();
       await page.goto(pathToFileURL(file).href);
       assert.equal(await page.evaluate(()=>document.characterSet),'UTF-8');
-      assert.equal(await page.locator('h1').innerText(),'연구 비교');
+      assert.equal(await page.locator('.answer-verification-notice').count(),0);
+      assert.equal(await page.locator('h1').innerText(),'NeurIPS 2026 전후 소재 분야 AI 연구의 변화');
+      assert.equal(await page.title(),await page.locator('h1').innerText());
+      assert.doesNotMatch(await page.content(),/한정해서 정리해봐/);
       assert.equal(await page.locator('script').count(),0);
       assert.equal(await page.locator('svg').count(),3);
       await checkDates(page.locator('.timeline svg'));
@@ -504,7 +535,8 @@ function testPng(width,height) {
       assert.equal(await page.locator('table').count(),1);
       assert.match(await page.locator('tbody').innerText(),/재현 여부는 확인되지 않음/);
       assert.doesNotMatch(await page.locator('article').innerText(),/…|\.{3}/);
-      assert.equal(await page.locator('a[href="#ref-G1"]').count(),4);
+      assert.equal(await page.locator('a[href="#ref-G1"]').count(),5);
+      assert.equal(await page.locator('table a[href="#ref-G1"]').count(),1);
       assert.match(await page.locator('.answer-takeaways').innerText(),/외부 검증의 필요성/);
       assert.equal(await page.locator('.answer-conclusion h2').innerText(),'시사점');
       assert.equal((await page.locator('article').innerText()).split('공통 과제는 외부 검증').length,2);

@@ -59,6 +59,15 @@ class InsightTests(unittest.TestCase):
                 insights.validate({**self.raw, "trend": {**self.raw["trend"], **change}}, self.cards)
         self.assertIsNone(insights.prompt(self.request, self.claims[:1]))
 
+    def test_cross_study_summary_must_keep_metric_and_value_together(self):
+        self.cards["E1"]["text"] = "정확도는 83%였다."
+        self.cards["E2"]["text"] = "정밀도는 95%였다."
+        self.raw["trend"]["detail"] = "정확도는 95%였다."
+        with self.assertRaisesRegex(ValueError, "unsupported synthesis"):
+            insights.validate(self.raw, self.cards)
+        self.raw["trend"]["detail"] = "정확도는 83%였다."
+        self.assertTrue(insights.validate(self.raw, self.cards))
+
     def test_require_cross_field_trend_and_connected_example(self):
         cards = {**self.cards, "E3": dict(self.cards["E2"], refs=["G3"], groups=["물리"])}
         cards["E1"]["groups"] = cards["E2"]["groups"] = ["재료"]
