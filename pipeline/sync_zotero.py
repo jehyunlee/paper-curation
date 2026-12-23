@@ -13,20 +13,23 @@ Usage:
 
 import argparse
 import json
-import os
 import re
-import shutil
 import urllib.request
 import urllib.parse
 from datetime import datetime
+from pathlib import Path
+
+from lib.corpus_store import CorpusStoreBusyError, CorpusStoreError
+from lib.review_deletion import publish_changes
 
 from config_loader import PAPERS_DIR as _PAPERS_DIR
-PAPERS_DIR = str(_PAPERS_DIR)
-
 from config_loader import get_zotero_api_key, get_zotero_user_id, get_collections, get_topic_dir, _ssl_ctx
 
+PAPERS_DIR = str(_PAPERS_DIR)
+
+
 # Zotero 자격증명은 호출 지점에서 해석한다 (import 시 키 요구·네트워크 왕복 없음).
-COLLECTIONS = get_collections()
+COLLECTIONS = None
 
 
 def log(msg):
@@ -133,7 +136,7 @@ def match_paper(index_paper, zotero_items, zotero_doi_map, zotero_title_map):
 
 # 삭제 안전 가드 임계값.
 #   - 빈 fetch: 토픽 논문이 있는데 Zotero 가 0건을 돌려주면 (transient 200-empty 등)
-#     모든 단일-토픽 논문 디렉토리가 rmtree 대상이 되므로 무조건 차단.
+#     모든 단일-토픽 논문이 삭제 대상이 되므로 기본 차단.
 #   - 비율: 한 사이클에 토픽 논문의 이 비율 이상이 삭제 대상이면 (정상 주간 churn 이
 #     아니라 fetch 결함일 가능성) 차단. --force-delete 로 우회.
 _DELETE_RATIO_THRESHOLD = 0.30
@@ -141,14 +144,15 @@ _DELETE_RATIO_THRESHOLD = 0.30
 
 def _run_sync(topic, *, dry_run=False, force_delete=False):
     """Programmatic entrypoint for sync_zotero."""
-    collection_key = COLLECTIONS.get(topic)
+    collections = get_collections() if COLLECTIONS is None else COLLECTIONS
+    collection_key = collections.get(topic)
     if not collection_key:
         print(f"Unknown topic: {topic}")
         return
 
-    index_path = os.path.join(PAPERS_DIR, "_papers_index.json")
-    with open(index_path, "r", encoding="utf-8") as f:
-        papers = json.load(f)
+    index_path = Path(PAPERS_DIR) / "_papers_index.json"
+    original = index_path.read_bytes()
+    papers = json.loads(original)
 
     # Fetch Zotero
     log(f"Fetching Zotero collection '{topic}' ({collection_key})...")
@@ -184,13 +188,13 @@ def _run_sync(topic, *, dry_run=False, force_delete=False):
             remaining_topics = [t for t in p.get("topics", []) if t != topic]
             deleted.append((p, remaining_topics))
 
-    log(f"\nResults:")
+    log("\nResults:")
     log(f"  Matched: {len(matched)}")
     log(f"  Title changed: {len(title_changed)}")
     log(f"  Deleted from Zotero: {len(deleted)}")
 
     if title_changed:
-        log(f"\n--- Title changes ---")
+        log("\n--- Title changes ---")
         for p, zi in title_changed:
             log(f"  {p['slug'][:35]}")
             log(f"    OLD: {p['title'][:70]}")
@@ -219,8 +223,8 @@ def _run_sync(topic, *, dry_run=False, force_delete=False):
 
     # --- 삭제 안전 가드 ---------------------------------------------------
     # fetch_zotero_items 는 retry/floor 가 없어 transient 200-empty 나 짧은 응답에서
-    # 모든 미매칭 논문을 "Zotero 에서 삭제됨" 으로 오인할 수 있다. 디렉토리 rmtree 는
-    # 영구·비가역이므로, 의심스러운 fetch 에서는 파괴적 삭제만 차단한다.
+    # 모든 미매칭 논문을 "Zotero 에서 삭제됨" 으로 오인할 수 있다. 의심스러운 fetch 에서는
+    # 단일-토픽 논문 삭제와 다른 기기로의 삭제 전파를 차단한다.
     # (title-update / remove-topic 는 비파괴적이므로 그대로 진행.)
     delete_blocked = False
     if to_delete_dir and not force_delete:
@@ -244,65 +248,43 @@ def _run_sync(topic, *, dry_run=False, force_delete=False):
             # 파괴적 삭제만 비활성화하고 비파괴적 변경은 계속 적용한다.
             to_delete_dir = []
 
-    # Execute
-    log("\nExecuting...")
-    changes = 0
+    if not (to_delete_dir or to_remove_topic or title_changed):
+        return
 
-    # Title updates
+    # All edits are in memory until the locked publication below.
     for p, zi in title_changed:
-        for paper in papers:
-            if paper["slug"] == p["slug"]:
-                paper["title"] = zi["title"]
-                changes += 1
-                break
-        log(f"  Updated title: {p['slug'][:40]}")
-
-    # Remove topic tag
+        p["title"] = zi["title"]
     for p, remaining in to_remove_topic:
-        for paper in papers:
-            if paper["slug"] == p["slug"]:
-                paper["topics"] = remaining
-                cls = paper.get("classifications", {})
-                cls.pop(topic, None)
-                # primary_topic must stay one of `topics`; a stale primary left
-                # a paper counted in a topic it no longer belongs to.
-                if paper.get("primary_topic") == topic:
-                    paper["primary_topic"] = remaining[0]
-                changes += 1
-                break
-        log(f"  Removed '{topic}': {p['slug'][:40]}")
+        p["topics"] = remaining
+        p.get("classifications", {}).pop(topic, None)
+        if p.get("primary_topic") == topic:
+            p["primary_topic"] = remaining[0]
 
-    # Delete entirely
-    for p, _ in to_delete_dir:
-        papers = [paper for paper in papers if paper["slug"] != p["slug"]]
-        slug_dir = os.path.join(PAPERS_DIR, p["slug"])
-        if os.path.isdir(slug_dir):
-            shutil.rmtree(slug_dir)
-            log(f"  Deleted: {p['slug'][:40]} (dir removed)")
-        else:
-            log(f"  Deleted: {p['slug'][:40]} (index only)")
-        changes += 1
+    removed = [p for p, _ in to_delete_dir]
+    final = {p["slug"] for p in removed}
+    kept = [p for p in papers if p["slug"] not in final]
+    if len(kept) + len(removed) != len(papers):
+        raise CorpusStoreError("Duplicate paper slug")
+    gone = final | {p["slug"] for p, _ in to_remove_topic}
+    classification = None
+    cls_path = Path(get_topic_dir(topic)) / "_new_classification.json"
+    if gone and cls_path.exists():
+        before = cls_path.read_bytes()
+        cls_data = json.loads(before)
+        assignments = cls_data.get("assignments", [])
+        cls_data["assignments"] = [a for a in assignments if a.get("slug") not in gone]
+        if len(cls_data["assignments"]) != len(assignments):
+            classification = (cls_path, before, cls_data)
 
-    # Save
-    with open(index_path, "w", encoding="utf-8") as f:
-        json.dump(papers, f, ensure_ascii=False, indent=2)
-
-    # The topic's classifier output still lists papers that just left it, and
-    # validate_papers then reports each as "classified but has no connections".
-    gone = {p["slug"] for p, _ in to_remove_topic} | {p["slug"] for p, _ in to_delete_dir}
-    cls_path = os.path.join(str(get_topic_dir(topic)), "_new_classification.json")
-    if gone and os.path.exists(cls_path):
-        with open(cls_path, encoding="utf-8") as f:
-            cls_data = json.load(f)
-        before = len(cls_data.get("assignments", []))
-        cls_data["assignments"] = [a for a in cls_data.get("assignments", [])
-                                   if a.get("slug") not in gone]
-        if len(cls_data["assignments"]) != before:
-            with open(cls_path, "w", encoding="utf-8") as f:
-                json.dump(cls_data, f, ensure_ascii=False, indent=2)
-            log(f"  Dropped {before - len(cls_data['assignments'])} assignments from {cls_path}")
-
-    log(f"\nDone. {changes} changes applied. {len(papers)} papers remaining.")
+    try:
+        recorded = publish_changes(index_path, original, kept, removed, classification)
+    except CorpusStoreBusyError as exc:
+        log(f"[ABORT] {exc}. No changes applied. Retry later.")
+        return
+    if removed:
+        log(f"  Removed {len(removed)} from index, recorded {recorded} confirmed review deletions.")
+    changes = len(title_changed) + len(to_remove_topic) + len(removed)
+    log(f"\nDone. {changes} changes applied. {len(kept)} papers remaining.")
 
 
 def main():
