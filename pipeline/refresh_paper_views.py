@@ -5,7 +5,8 @@ Existing search indexes determine their own retrieval/model/source policy. A
 missing index uses the search builder's standard hybrid policy. Hybrid cache
 misses can incur separate Google embedding costs; review budgets do not cover
 these calls. Each rebuilt index is followed by its offline (local-embedding)
-index, which loopback pages prefer (``build_offline_index.py --refresh``). No
+index, which loopback pages prefer (``build_offline_index.py --refresh``). Use
+``--kg-only`` for metadata, offline bibliography ingest and the local KG. No
 PDF ingestion, classification, connection inference or deployment is performed
 here.
 """
@@ -29,6 +30,7 @@ PIPELINE_DIR = Path(__file__).resolve().parent
 if str(PIPELINE_DIR) not in sys.path:
     sys.path.insert(0, str(PIPELINE_DIR))
 from config_loader import PAPERS_DIR, load_config
+from lib import kg_refresh
 
 DEFAULT_MODEL = "gemini-embedding-001"
 OUTPUT_LIMIT = 2 * 1024 * 1024
@@ -158,10 +160,13 @@ def _run_builder(command: list[str], *, timeout: float) -> dict[str, Any]:
     return result
 
 
-def _retry_command(slugs: list[str], papers: Path, previous_topics: list[str], all_topics: bool) -> str:
+def _retry_command(slugs: list[str], papers: Path, previous_topics: list[str], all_topics: bool,
+                   kg_only: bool) -> str:
     command = [sys.executable, str(PIPELINE_DIR / "refresh_paper_views.py")]
     if all_topics:
         command += ["--all-topics"]
+    if kg_only:
+        command += ["--kg-only"]
     for slug in slugs:
         command += ["--slug", str(slug)]
     command += ["--papers-dir", str(papers)]
@@ -253,7 +258,8 @@ def _paper_steps(papers: Path, slug: str, index_path: Path) -> list[dict[str, An
 
 def _refresh_paper_views(slug: str | None = None, *, slugs=(), papers_dir: str | Path | None = None,
                          previous_topics=(), all_topics: bool = False, dry_run: bool = False,
-                         timeout: float = 900.0, allow_paid: bool = True) -> dict[str, Any]:
+                         timeout: float = 900.0, allow_paid: bool = True,
+                         kg_only: bool = False) -> dict[str, Any]:
     """Plan and build from a single snapshot under the caller's operation lease.
 
     Several slugs share one pass: each paper's own steps run per paper, and
@@ -267,7 +273,7 @@ def _refresh_paper_views(slug: str | None = None, *, slugs=(), papers_dir: str |
     report: dict[str, Any] = {"schema_version": 1, "status": "planned" if dry_run else "completed",
                               "slug": targets[0] if len(targets) == 1 else None, "slugs": targets,
                               "topics": [], "steps": [], "errors": [],
-                              "retry_command": _retry_command(targets, papers, previous, all_topics)}
+                              "retry_command": _retry_command(targets, papers, previous, all_topics, kg_only)}
     if papers != Path(PAPERS_DIR).expanduser().resolve():
         report.update(status="skipped", reason="standalone output outside the canonical corpus")
         return report
@@ -276,6 +282,8 @@ def _refresh_paper_views(slug: str | None = None, *, slugs=(), papers_dir: str |
             raise ValueError("timeout must be between 0 and 3600 seconds")
         if all_topics == bool(targets):
             raise ValueError("choose registered slugs or all_topics")
+        if kg_only and all_topics:
+            raise ValueError("kg_only requires registered slugs")
         from lib.corpus_store import _is_safe_slug
         for target in targets:
             if not _is_safe_slug(target):
@@ -311,13 +319,24 @@ def _refresh_paper_views(slug: str | None = None, *, slugs=(), papers_dir: str |
                     raise ValueError("registered paper review is missing")
                 topics |= paper_topic_set
                 registered.append(target)
+            if kg_only and report.get("unregistered"):
+                raise ValueError("cannot publish unregistered papers to the KG")
             if not registered:
                 report.update(status="skipped", reason="paper is not registered in the canonical corpus")
                 return report
             for target in registered:
-                report["steps"] += _paper_steps(papers, target, index_path)
+                report["steps"].extend(step for step in _paper_steps(papers, target, index_path)
+                                       if not kg_only or step["builder"] != "review")
+            # Publish once per committed batch, before independent site rebuilds
+            # or unpriced embedding calls can delay or block local KG search.
+            kg_root = papers.parent.parent / "kg"
+            if kg_root.is_symlink():
+                raise ValueError("refusing a symlinked KG root")
+            report["steps"].append({"topic": "papers", "builder": "kg", "status": "planned",
+                                    "command": kg_refresh.command(papers), "slugs": registered,
+                                    "outputs": [str(kg_root / "current.json")]})
         topics.discard("_cross")
-        report["topics"] = sorted(topics)
+        report["topics"] = [] if kg_only else sorted(topics)
         for topic in report["topics"]:
             directory = _topic_path(papers, topic)
             try:
@@ -342,7 +361,7 @@ def _refresh_paper_views(slug: str | None = None, *, slugs=(), papers_dir: str |
             if (directory / "network.html").is_file():
                 report["steps"].append(_network_step(topic, directory))
         try:
-            cross_steps = _cross_plan(papers, report["topics"], all_topics=all_topics)
+            cross_steps = [] if kg_only else _cross_plan(papers, report["topics"], all_topics=all_topics)
             report["steps"].extend(cross_steps)
             if cross_steps:
                 report["topics"] = sorted({*report["topics"], "_cross"})
@@ -369,7 +388,8 @@ def _refresh_paper_views(slug: str | None = None, *, slugs=(), papers_dir: str |
 
 def refresh_paper_views(slug: str | None = None, *, slugs=(), papers_dir: str | Path | None = None,
                         previous_topics=(), all_topics: bool = False, dry_run: bool = False,
-                        timeout: float = 900.0, allow_paid: bool = True) -> dict[str, Any]:
+                        timeout: float = 900.0, allow_paid: bool = True,
+                        kg_only: bool = False) -> dict[str, Any]:
     """Refresh a registered paper's views, or all topics when explicit.
 
     Call only after releasing review/index/operation locks. Failures are returned
@@ -381,7 +401,7 @@ def refresh_paper_views(slug: str | None = None, *, slugs=(), papers_dir: str | 
     targets = _targets(slug, slugs)
     arguments = {"slugs": targets, "papers_dir": papers, "previous_topics": previous_topics,
                  "all_topics": all_topics, "dry_run": dry_run,
-                 "timeout": timeout, "allow_paid": allow_paid}
+                 "timeout": timeout, "allow_paid": allow_paid, "kg_only": kg_only}
     if dry_run or papers != Path(PAPERS_DIR).expanduser().resolve():
         return _refresh_paper_views(**arguments)
     from lib.corpus_store import _is_safe_slug, corpus_operation_lock
@@ -431,8 +451,22 @@ def _execute_steps(report: dict[str, Any], papers: Path, *, timeout: float, allo
             if any(Path(path).is_symlink() for path in step.get("outputs", [])):
                 raise ValueError("refusing to overwrite a symlinked view output")
             if step["builder"] == "metadata":
-                _sync_review_metadata(papers, step["slug"])
+                # Standalone index writers also use this short lease. Release
+                # it before any bibliography or KG subprocess is started.
+                from lib.corpus_store import corpus_index_lock
+                with corpus_index_lock(papers):
+                    _sync_review_metadata(papers, step["slug"])
                 step["status"] = "completed"
+                continue
+            if step["builder"] == "bibliography" and any(
+                    prior["builder"] == "metadata" and prior["slug"] == step["slug"]
+                    and prior["status"] != "completed" for prior in report["steps"]):
+                step.update(status="skipped", reason="metadata refresh failed")
+                continue
+            if step["builder"] == "kg" and any(
+                    previous["builder"] in {"metadata", "bibliography"} and previous["status"] != "completed"
+                    for previous in report["steps"]):
+                step.update(status="skipped", reason="metadata or bibliography refresh failed")
                 continue
             if step["builder"] == "offline" and any(
                     previous["topic"] == step["topic"] and previous["builder"] in {"search", "cross"}
@@ -454,7 +488,7 @@ def _execute_steps(report: dict[str, Any], papers: Path, *, timeout: float, allo
             if step["topic"] == "_cross" and step["builder"] == "network" and any(
                     previous["builder"] == "cross" and previous["status"] == "failed" for previous in report["steps"]):
                 raise ValueError("aggregate network blocked by failed aggregate refresh")
-            if step["builder"] not in {"review", "bibliography"}:
+            if step["builder"] not in {"review", "bibliography", "kg"}:
                 _topic_path(papers, step["topic"]).mkdir(parents=True, exist_ok=True)
             result = _run_builder(step["command"], timeout=timeout)
             step.update(result)
@@ -462,6 +496,8 @@ def _execute_steps(report: dict[str, Any], papers: Path, *, timeout: float, allo
                 step.setdefault("error", "builder did not complete")
             elif any(not Path(path).is_file() or Path(path).stat().st_size == 0 for path in step["outputs"]):
                 raise ValueError("builder did not publish every required output")
+            elif step["builder"] == "kg":
+                step["snapshot_id"] = kg_refresh.verify(papers, step["slugs"])
         except Exception as exc:
             step.update(status="failed", error=_safe_output(f"{type(exc).__name__}: {exc}"))
 
@@ -474,12 +510,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--papers-dir")
     parser.add_argument("--previous-topic", action="append", default=[])
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--kg-only", action="store_true",
+                        help="Refresh registered metadata, offline bibliography and KG only")
     parser.add_argument("--timeout", type=float, default=900.0)
     args = parser.parse_args(argv)
     result = refresh_paper_views(slugs=args.slug or (), papers_dir=args.papers_dir,
                                  previous_topics=args.previous_topic, all_topics=args.all_topics,
-                                 dry_run=args.dry_run, timeout=args.timeout)
+                                 dry_run=args.dry_run, timeout=args.timeout, kg_only=args.kg_only)
     print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
+    if args.kg_only and result["status"] not in {"planned", "completed"}:
+        return 1
     return 1 if result["status"] == "failed" else 0
 
 

@@ -244,7 +244,11 @@ def _validate_request(payload: Any) -> dict[str, Any]:
         raise LocalReviewError("failed", "unsupported feature")
     provider, model = _selection(payload.get("provider", PROVIDER), payload.get("model"))
     credential_ref = payload.get("credential_ref")
-    if credential_ref is not None and credential_ref != f"credential:{provider}":
+    from lib.text_providers import SUBSCRIPTION_REF
+    if credential_ref == SUBSCRIPTION_REF:
+        if provider != "anthropic" or payload.get("budget") is not None:
+            raise LocalReviewError("failed", "Claude subscription requires Anthropic without an API budget")
+    elif credential_ref is not None and credential_ref != f"credential:{provider}":
         raise LocalReviewError("failed", "invalid credential_ref")
     budget = _budget(payload.get("budget"))
     reservation_token = payload.get("reservation_token")
@@ -378,6 +382,11 @@ def _pdf_preflight(pdf_path: Path) -> dict[str, Any]:
     return {"pdf_bytes": size}
 
 
+def _subscription(request):
+    from lib.text_providers import SUBSCRIPTION_REF
+    return request["credential_ref"] == SUBSCRIPTION_REF
+
+
 def _missing_runtimes(provider: str) -> list[str]:
     missing = []
     if sys.version_info[:2] != (3, 12):
@@ -388,7 +397,8 @@ def _missing_runtimes(provider: str) -> list[str]:
         locking_available = False
     if not locking_available:
         missing.append("POSIX file locking")
-    provider_module = {"anthropic": ("anthropic", "anthropic"),
+    provider_module = {"subscription": ("lib.claude_subscription", "Claude Code"),
+                       "anthropic": ("anthropic", "anthropic"),
                        "openai": ("openai", "openai"),
                        "google": ("google.genai", "google-genai")}[provider]
     for module, label in (("fitz", "PyMuPDF"), ("jsonschema", "jsonschema"), provider_module):
@@ -637,18 +647,24 @@ def _preflight(request: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any] 
         if existing is not None:
             return pdf_info, existing
 
-    try:
-        from lib.credentials import resolve_credential
-        resolve_credential(request["provider"], request["credential_ref"])
-    except Exception:
-        return pdf_info, _response(
-            "needs-key",
-            error=f"{_required_key(request['provider'])} or its OS keyring credential is required only when this review is executed",
-            estimate=_plan_estimate(pdf_info, request),
-            provider=request["provider"], model=request["model"],
-        )
+    if _subscription(request):
+        from lib import claude_subscription
+        if not claude_subscription.available():
+            return pdf_info, _response("needs-login", error="Claude Code subscription login required",
+                                       provider=request["provider"], model=request["model"])
+    else:
+        try:
+            from lib.credentials import resolve_credential
+            resolve_credential(request["provider"], request["credential_ref"])
+        except Exception:
+            return pdf_info, _response(
+                "needs-key",
+                error=f"{_required_key(request['provider'])} or its OS keyring credential is required only when this review is executed",
+                estimate=_plan_estimate(pdf_info, request),
+                provider=request["provider"], model=request["model"],
+            )
 
-    missing = _missing_runtimes(request["provider"])
+    missing = _missing_runtimes("subscription" if _subscription(request) else request["provider"])
     if missing:
         return pdf_info, _response(
             "needs-runtime",
@@ -676,7 +692,7 @@ def _validate_reservation(request: dict[str, Any]) -> None:
         return
     try:
         _owned_reservation(Path(papers_dir).resolve(), slug, token or "")
-        if "max_cost_usd" in (request.get("budget") or {}):
+        if _subscription(request) or "max_cost_usd" in (request.get("budget") or {}):
             from lib.corpus_store import restrict_view_refresh_to_budget
             restrict_view_refresh_to_budget(papers_dir, slug, token or "")
     except CorpusStoreError as exc:
@@ -1107,7 +1123,7 @@ def _with_view_refresh(result: dict[str, Any], request: dict[str, Any], *, dry_r
         budget = request.get("budget") or {}
         views = refresh_paper_views(
             request["output_dir"].name, papers_dir=request["output_dir"].parent,
-            dry_run=dry_run, allow_paid="max_cost_usd" not in budget,
+            dry_run=dry_run, allow_paid=not _subscription(request) and "max_cost_usd" not in budget,
         )
     except Exception as exc:
         import shlex
@@ -1136,6 +1152,14 @@ def _with_view_refresh(result: dict[str, Any], request: dict[str, Any], *, dry_r
 
 def run_request(payload: Any, *, execute: bool = False) -> dict[str, Any]:
     """Validate and plan/execute one request without ever printing to stdout."""
+    result = _run_request(payload, execute=execute)
+    if isinstance(payload, dict) and payload.get("credential_ref") and _subscription(payload):
+        result["required_keys"] = []
+        result["authentication"] = "claude-subscription"
+    return result
+
+
+def _run_request(payload: Any, *, execute: bool) -> dict[str, Any]:
     request: dict[str, Any] | None = None
     try:
         request = _validate_request(payload)

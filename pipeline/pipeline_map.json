@@ -302,7 +302,7 @@
           "features": [
             "bibliography-update"
           ],
-          "desc": "서지 DB를 갱신하고(기관 소스 준비 → 반영 → 정리 → 같이 보면 좋은 논문 반영 → 엄격 검사) 맥미니로 보냅니다.",
+          "desc": "기관 정보와 논문 연결을 서지 DB에 반영하고 엄격 검사 후 로컬 KG를 갱신합니다. 이후 서지 DB를 맥미니로 보냅니다.",
           "cost": "local",
           "outputs": [
             ".cache/bibliography.sqlite3"
@@ -313,6 +313,7 @@
             "finalize_bibliography_db",
             "sync_paper_connections",
             "check_bibliography_db",
+            "build_knowledge_graph",
             "sync_bibliography_db"
           ]
         },

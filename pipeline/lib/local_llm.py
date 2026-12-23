@@ -58,12 +58,13 @@ def _forget_key_on_401(exc: HTTPError) -> None:
 
 
 def _request(path: str, body: dict | None = None) -> Request:
+    endpoint = omlx_url()  # Reject non-loopback targets before accessing the keychain.
     headers = {"Authorization": "Bearer " + api_key()}
     data = None
     if body is not None:
         headers["Content-Type"] = "application/json"
         data = json.dumps(body, ensure_ascii=False).encode("utf-8")
-    return Request(omlx_url() + path, data=data, headers=headers, method="POST" if data else "GET")
+    return Request(endpoint + path, data=data, headers=headers, method="POST" if data else "GET")
 
 
 def model_info(timeout: float = 5) -> dict:

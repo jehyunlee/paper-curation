@@ -27,6 +27,7 @@ CLOUD_PROVIDERS = frozenset(("anthropic", "openai", "google"))
 # capabilities (related-paper explanations, summary/chat) keep DEFAULT_MODELS.
 # Existing review.md files are not regenerated: a change applies to new reviews
 # (the review cache key includes the model, so old cache entries simply miss).
+SUBSCRIPTION_REF = "credential:claude-subscription"
 REVIEW_CAPABILITIES = frozenset(("review", "data_artifacts"))
 REVIEW_MODELS = {
     "anthropic": "claude-sonnet-5-5",
@@ -227,7 +228,10 @@ def generate_structured(provider, model, system, prompt, schema, *, capability, 
     validation_schema = schema.get("input_schema", schema) if capability == "review" else schema
     if not isinstance(validation_schema, dict):
         raise ProviderSelectionError("invalid structured generation request")
-    key = _credential(provider, credential_ref)
+    subscription = credential_ref == SUBSCRIPTION_REF
+    if subscription and (provider != "anthropic" or capability not in REVIEW_CAPABILITIES):
+        raise ProviderSelectionError("Claude subscription is only supported for paper reviews")
+    key = None if subscription else _credential(provider, credential_ref)
     provider_schema = _strict_schema(validation_schema)
     tool_name = "emit_review" if capability == "review" else "emit_json"
     tool = {"name": tool_name, "input_schema": provider_schema}
@@ -235,7 +239,11 @@ def generate_structured(provider, model, system, prompt, schema, *, capability, 
         from run_update_force import REVIEW_TOOL_SCHEMA
         tool["description"] = REVIEW_TOOL_SCHEMA["description"]
     try:
-        if provider == "local":
+        if subscription:
+            from lib import claude_subscription
+            data = claude_subscription.generate(chosen, system, prompt, provider_schema)
+            usage = {}
+        elif provider == "local":
             data, usage = _call_local(system, prompt, provider_schema, max_output_tokens)
         elif provider == "anthropic" and chosen in ANTHROPIC_JSON_OUTPUT_MODELS:
             from anthropic import Anthropic, transform_schema

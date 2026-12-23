@@ -40,6 +40,58 @@ SPECTER2 코사인 + 제목·저자 BM25/RRF로 로컬 검색하지만, 설명 �
 
 🇬🇧 [English README](README.en.md)
 
+### Zotero 신규 논문 자동 리뷰와 KG 갱신 (macOS, Python 3.12)
+
+개인 라이브러리의 `zotero.intake_topic`에 해당하는 컬렉션을 약 3분마다 확인합니다.
+`ai4s+scisci`는 **AI4S와 SciSci 두 컬렉션의 합집합**입니다. 최초 목록은 건너뛰고,
+새로 들어온 항목에 로컬 PDF가 하나 있고 저장이 끝났을 때 처리합니다. 이미 등록한
+논문은 중복 생성하지 않습니다. Zotero 원본은 읽기 전용입니다.
+
+자동 리뷰는 Claude Code 개인 구독으로 Sonnet 5.5에 논문에서 추출한 텍스트와
+서지 정보를 보냅니다. 리뷰와 Data Artifacts 분석 모두 구독 인증이 필요합니다.
+API 키나 다른 모델로 자동 전환하지 않습니다. 자체 결제 한도는 두지 않습니다.
+[Claude 구독 사용량](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan)과
+[추가 사용량 설정](https://support.claude.com/en/articles/12429409-manage-usage-credits-for-paid-claude-plans)이 적용됩니다.
+수동 리뷰 및 KG 질문의 모델 설정은 독립적입니다.
+
+처음 설치할 때 저장소 루트에서 Python 3.12 환경으로 다음 명령을 실행합니다.
+
+```bash
+python pipeline/auto_review.py --init
+python pipeline/auto_review.py --enable
+```
+
+이후 [구독 로그인 바로가기](scripts/claude_review_login.command)를 실행하면 인증을 확인하고
+감시를 시작합니다. `needs-login` 상태가 계속될 때도 같은 바로가기를 사용합니다.
+KG 서버를 시작하면 활성화된 감시가 재개됩니다. Mac 로그인 때 감시와 KG 서버를
+함께 시작하려면 저장소 루트에서 다음 명령을 한 번 실행합니다.
+
+```zsh
+/bin/zsh scripts/login_services.command install
+```
+
+현재 사용자의 `~/Library/LaunchAgents/dev.paper-curation.login.plist`에 등록합니다.
+로그인하면 Terminal에서 시작 스크립트가 한 번 실행되므로 창이 보일 수 있습니다.
+브라우저는 자동으로 열리지 않습니다. [KG 화면](http://127.0.0.1:8888/)은 필요할 때 엽니다.
+같은 KG가 이미 실행 중이면 재사용합니다. 다른 서비스가 8888 포트를 사용 중이면
+`occupied`로 표시하고 그 서비스를 유지합니다. 감시를 중지하거나 일시 정지한 설정도 유지됩니다.
+
+`/bin/zsh scripts/login_services.command status`로 등록과 실행 상태를 확인합니다.
+`/bin/zsh scripts/login_services.command uninstall`은 다음 로그인부터의 자동 시작만
+해제합니다. 이미 실행 중인 프로세스는 유지됩니다.
+KG 서버 코드를 변경했다면 대화와 초안을 저장하고
+`/bin/zsh scripts/login_services.command restart-kg`를 실행합니다.
+이 명령은 이 저장소의 로컬 서버가 맞고 사용 중인 연결이 없는지 확인합니다.
+재시작 후에는 페이지를 새로고침하고 파일을 다시 첨부합니다.
+리뷰 처리 상태는 `python pipeline/auto_review.py --status`로 확인합니다. 일시 정지는 `--pause`,
+재개는 `--enable`입니다. 처리 상태와 기준 목록은 `.cache/auto-review/`에 보존합니다.
+
+리뷰가 완료되면 로컬 인덱스와 서지 DB에 등록하고 KG를 갱신합니다. 자동 감시는
+토픽 사이트의 유료 임베딩, 배포, 이메일을 실행하지 않습니다. KG 갱신 실패는
+`kg_pending`으로 남겨 다음 주기에 갱신만 재시도합니다. 생성 중 중단 등으로
+`held`에 표시된 논문은 원인 확인 후 `python pipeline/auto_review.py --retry ITEM_KEY`로
+다시 대기열에 넣습니다. 이때 구독 사용량이 다시 차감될 수 있습니다.
+
 > **[기능 지도 바로 열기](https://tech.jehyunlee.dev/paper-curation/feature-map.html)** — 기능·파이프라인을 펼치고 클릭해 설명, 비용, 전송 대상을 확인하세요. 설치 없이 브라우저에서 동작합니다. [English](https://tech.jehyunlee.dev/paper-curation/feature-map.en.html)
 
 <details>

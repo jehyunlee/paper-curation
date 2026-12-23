@@ -5,6 +5,7 @@ import contextlib
 import io
 import json
 import shlex
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -34,6 +35,7 @@ class RefreshPaperViewsTests(unittest.TestCase):
                          "classifications": {"stale": {"primary_category": "old"}}}]
         self._write_index()
         self._topic("demo")
+        self.verify = self.enterContext(patch.object(views.kg_refresh, "verify", return_value="test-kg"))
         for target, kwargs in (
             ("PAPERS_DIR", {"new": self.papers}),
             ("load_config", {"return_value": {"zotero": {"collections": {"demo": [], "other": []}}}}),
@@ -89,6 +91,11 @@ class RefreshPaperViewsTests(unittest.TestCase):
             database = Path(command[command.index("--output") + 1])
             database.parent.mkdir(parents=True, exist_ok=True)
             database.write_bytes(b"SQLite format 3\x00")
+        elif script == "build_knowledge_graph.py":
+            kg = Path(command[command.index("--output") + 1])
+            self.assertEqual(kg, self.root.resolve() / "kg")
+            kg.mkdir(exist_ok=True)
+            (kg / "current.json").write_text('{"snapshot_id":"test-kg"}', encoding="utf-8")
         elif script == "build_cross_index.py":
             directory = self.papers.parent / "_cross"
             for name in ("index.html", "_search_index.json", "_paper_connections.json", "_cross_meta.json"):
@@ -147,6 +154,58 @@ class RefreshPaperViewsTests(unittest.TestCase):
         self.assertEqual(report["status"], "failed", report)
         step, = self._steps(report, "bibliography")
         self.assertEqual(step["status"], "failed")
+        self.assertEqual(self._steps(report, "kg")[0]["status"], "skipped")
+        self.verify.assert_not_called()
+
+    def test_kg_only_is_local_even_for_a_hybrid_topic_and_cross_index(self):
+        self._topic("demo", mode="hybrid", model="google", network=True)
+        self._topic("_cross", mode="hybrid", model="google", network=True)
+        report = self._refresh(kg_only=True, allow_paid=False)
+        self.assertEqual(report["status"], "completed", report)
+        self.assertEqual([step["builder"] for step in report["steps"]], ["metadata", "bibliography", "kg"])
+        self.assertNotIn("embedding_cost", report)
+        self.assertIn("--kg-only", shlex.split(report["retry_command"]))
+        self.assertIn("--offline", report["steps"][1]["command"])
+        self.assertIn("--no-email", report["steps"][1]["command"])
+        kg = report["steps"][-1]
+        self.assertIn("--refresh", kg["command"])
+        self.assertEqual(kg["snapshot_id"], "test-kg")
+        self.verify.assert_called_once_with(self.papers.resolve(), [self.slug])
+        self.network.assert_not_called()
+
+    def test_kg_only_releases_index_lock_before_build_and_stops_after_metadata_failure(self):
+        from lib.corpus_store import CorpusStoreBusyError, corpus_index_lock
+
+        def update(papers, slug):
+            with self.assertRaises(CorpusStoreBusyError):
+                with corpus_index_lock(papers, timeout=0):
+                    pass
+
+        def build(command, *, timeout):
+            with corpus_index_lock(self.papers, timeout=0):
+                return self._build(command, timeout=timeout)
+
+        self.sync.side_effect = update
+        self.builder.side_effect = build
+        self.assertEqual(self._refresh(kg_only=True)["status"], "completed")
+        self.builder.reset_mock()
+        self.sync.side_effect = ValueError("metadata failed")
+        result = self._refresh(kg_only=True)
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual([step["status"] for step in result["steps"]], ["failed", "skipped", "skipped"])
+        self.builder.assert_not_called()
+
+    def test_stale_snapshot_or_absent_registration_prevents_kg_only_success(self):
+        self.verify.side_effect = ValueError("KG publication is stale")
+        report = self._refresh(kg_only=True)
+        self.assertEqual(report["status"], "failed")
+        self.assertEqual(self._steps(report, "kg")[0]["status"], "failed")
+        self.assertIn("stale", report["errors"][0])
+        self.assertIn("--kg-only", report["retry_command"])
+        self.builder.reset_mock()
+        report = self._refresh(slugs=["043_Missing"], kg_only=True)
+        self.assertEqual(report["status"], "failed")
+        self.builder.assert_not_called()
 
     def test_reregistration_refreshes_old_and_new_membership_union_once(self):
         self._topic("old")
@@ -200,7 +259,7 @@ class RefreshPaperViewsTests(unittest.TestCase):
         builders = {Path(call.args[0][1]).name for call in self.builder.call_args_list}
         self.assertEqual(builders, {"-c", "build_bibliography_db.py", "build_search_index.py",
                                     "build_topic_index.py", "generate_network.py",
-                                    "build_offline_index.py"})
+                                    "build_offline_index.py", "build_knowledge_graph.py"})
         self.assertEqual([step["builder"] for step in report["steps"][:3]],
                          ["metadata", "review", "bibliography"])
         order = [step["builder"] for step in report["steps"] if step["topic"] == "demo"]
@@ -232,6 +291,7 @@ class RefreshPaperViewsTests(unittest.TestCase):
         self.assertEqual(report["status"], "completed", report)
         self.assertEqual(report["topics"], ["demo", "other", "registered-only"])
         self.assertFalse(self._steps(report, "review"))
+        self.assertFalse(self._steps(report, "kg"))
         self.sync.assert_not_called()
         self.assertEqual((orphan / "index.html").read_bytes(), before)
         self.assertIn("--all-topics", shlex.split(report["retry_command"]))
@@ -256,6 +316,11 @@ class RefreshPaperViewsTests(unittest.TestCase):
         self.assertEqual(sorted(call.args[1] for call in self.sync.call_args_list),
                          sorted([self.slug, second]))
         self.assertEqual(shlex.split(report["retry_command"]).count("--slug"), 2)
+        steps = [step["builder"] for step in report["steps"]]
+        self.assertEqual(steps.count("kg"), 1)
+        self.assertLess(max(i for i, name in enumerate(steps) if name == "bibliography"), steps.index("kg"))
+        self.assertLess(steps.index("kg"), steps.index("search"))
+        self.verify.assert_called_once_with(self.papers.resolve(), [self.slug, second])
 
     def test_batch_reports_unregistered_slugs(self):
         report = views.refresh_paper_views(slugs=[self.slug, "099_Gone"], papers_dir=self.papers)
@@ -412,6 +477,7 @@ class RefreshPaperViewsTests(unittest.TestCase):
         report = self._refresh(allow_paid=False)
         self.assertEqual(report["status"], "failed")
         self.assertTrue(any("budget" in error for error in report["errors"]))
+        self.assertEqual(self._steps(report, "kg")[0]["status"], "completed")
         self.assertFalse(any(Path(call.args[0][1]).name == "build_search_index.py"
                              for call in self.builder.call_args_list))
         self._topic("demo", mode="bm25")
@@ -453,13 +519,64 @@ class RefreshPaperViewsTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(json.loads(stdout.getvalue()), failure)
         refresh.assert_called_once_with(slugs=(), papers_dir=str(self.papers), previous_topics=[],
-                                        all_topics=True, dry_run=True, timeout=30.0)
+                                        all_topics=True, dry_run=True, timeout=30.0, kg_only=False)
 
     def test_cli_takes_several_slugs_for_one_pass(self):
         with patch.object(views, "refresh_paper_views", return_value={"status": "completed"}) as refresh, \
              contextlib.redirect_stdout(io.StringIO()):
             views.main(["--slug", "042_A", "--slug", "043_B"])
         self.assertEqual(refresh.call_args.kwargs["slugs"], ["042_A", "043_B"])
+
+
+class ReviewKGIntegrationTests(unittest.TestCase):
+    def test_registered_reviews_publish_searchable_generations_and_reject_stale_data(self):
+        import build_bibliography_db as bib
+        import build_papers_index as indexer
+        from kg import chat
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        papers = root / "docs" / "papers"
+        database = root / ".cache" / "bibliography.sqlite3"
+        database.parent.mkdir()
+        index = papers / "_papers_index.json"
+        original_builder = views._run_builder
+        self.enterContext(patch.object(indexer, "PAPERS_DIR", str(papers)))
+        self.enterContext(patch.object(views, "PAPERS_DIR", papers))
+
+        def build(command, *, timeout):
+            # The bibliography CLI always reads the real installation. Give the
+            # unmodified KG subprocess a temporary local DB with the same schema.
+            if Path(command[1]).name == "build_bibliography_db.py":
+                if not database.exists():
+                    with contextlib.closing(sqlite3.connect(database)) as conn:
+                        conn.executescript(bib.SCHEMA)
+                return {"status": "completed", "returncode": 0}
+            self.assertEqual(Path(command[1]).name, "build_knowledge_graph.py")
+            return original_builder(command, timeout=timeout)
+
+        self.enterContext(patch.object(views, "_run_builder", side_effect=build))
+        rows, versions = [], []
+        corpus = chat.GraphCorpus(root / "kg", papers)
+        for slug in ("001_Telescope", "002_Battery"):
+            paper = papers / slug
+            paper.mkdir(parents=True)
+            rows.append(dict(slug=slug, title=slug.split("_")[1], topics=["demo"]))
+            index.write_text(json.dumps(rows), encoding="utf-8")
+            (paper / "review.md").write_text(f"# {slug}\n## Essence\nSynthetic paper on {slug}.\n")
+            report = views.refresh_paper_views(slug, kg_only=True, allow_paid=False)
+            self.assertEqual(report["status"], "completed", report)
+            version = report["steps"][-1]["snapshot_id"]
+            versions.append(version)
+            _, references, _ = corpus.retrieve(rows[-1]["title"], [], {"snapshot_id": version},
+                                                allow_embeddings=False)
+            self.assertIn(rows[-1]["title"], [r["label"] for r in references])
+        self.assertNotEqual(*versions)
+        self.assertEqual(views.refresh_paper_views(slug, kg_only=True)["steps"][-1]["snapshot_id"], version)
+        with self.assertRaisesRegex(ValueError, "missing from the KG"):
+            views.kg_refresh.verify(papers, ["003_Absent"])
+        (paper / "review.md").write_text("Changed after publication")
+        with self.assertRaisesRegex(ValueError, "stale"):
+            views.kg_refresh.verify(papers, [slug])
 
 
 class ReviewMetadataSyncTests(unittest.TestCase):

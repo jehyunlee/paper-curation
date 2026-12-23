@@ -135,6 +135,26 @@ class PdfMatchSanityTests(unittest.TestCase):
             "Kubler", "Evolution of the social network of scientific "
                       "collaborations A.L. Barabasi, H. Jeong"))
 
+    def russian(self, text):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "text.md"
+            path.write_text(text, encoding="utf-8")
+            return engine._zotero_text_sanity(
+                {"title": "Научные публикации и эмбеддинг-пространство знаний",
+                 "DOI": "10.26907/1562-5419-2026-29-2-565-594",
+                 "creators": [{"lastName": "Marinosyan", "firstName": "A. K."}]},
+                str(path))[0]
+
+    def test_russian_title_matches_its_upper_case_heading(self):
+        self.assertTrue(self.russian(
+            "НАУЧНЫЕ ПУБЛИКАЦИИ И ЭМБЕДДИНГ-ПРОСТРАНСТВО ЗНАНИЙ\n"
+            "А. Х. Мариносян, С. Г. Григорьев. Marinosyan A. K."))
+
+    def test_russian_title_rejects_another_paper_by_the_same_author(self):
+        self.assertFalse(self.russian(
+            "ЦИФРОВАЯ ТРАНСФОРМАЦИЯ ОБРАЗОВАНИЯ В ВУЗАХ\n"
+            "А. Х. Мариносян. Marinosyan A. K."))
+
 
 def _streaming_messages(sent, reply):
     """Fake ``client.messages`` whose ``stream(...)`` context yields ``reply``."""

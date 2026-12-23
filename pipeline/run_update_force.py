@@ -33,6 +33,7 @@ import urllib.request
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
+from pathlib import Path
 
 # Paths
 from config_loader import (
@@ -41,7 +42,7 @@ from config_loader import (
     get_topic_dir, get_google_key, get_intake_topic, get_intake_collection_keys,
 )
 from lib.categories import category_slug
-from lib import data_artifacts
+from lib import data_artifacts, kg_refresh
 from lib import interaction_map
 PAPERS_DIR = str(_PAPERS_DIR)
 PROJECT_ROOT = PIPELINE_DIR.parent
@@ -398,8 +399,8 @@ def run_bibliography_build_steps(run_step):
     )
 
 
-def run_bibliography_publish_steps(run_step):
-    """Import connections, validate, then publish; a failed gate prevents the push.
+def run_bibliography_publish_steps(run_step, *, reviewed=()):
+    """Import connections, validate and publish local KG before remote sync.
 
     Must run after the `_cross` refresh. `sync_paper_connections --import`
     requires every corpus paper as a source key in `_cross`, and `_cross` only
@@ -418,6 +419,11 @@ def run_bibliography_publish_steps(run_step):
         ["python", "pipeline/check_bibliography_db.py", "--strict"],
         600,
     )
+    # Connection import is the last DB write. Do not leave local search
+    # stale while the optional remote authority is unavailable.
+    papers = Path(PAPERS_DIR).resolve()
+    run_step("build_knowledge_graph", kg_refresh.command(papers), 1800)
+    kg_refresh.verify(papers, reviewed)
     run_step(
         "sync_bibliography_db (push)",
         ["python", "pipeline/sync_bibliography_db.py", "--push"],
@@ -879,9 +885,10 @@ def _zotero_text_sanity(item, text_md_path, min_title_coverage=0.6):
     # "BiCoord: 장기간 시공간 협응 양팔 조작 벤치마크" yield several keywords
     # rather than just one English fragment. ASCII tokens still need >3
     # chars to skip stopwords; Hangul tokens use a ≥2-char threshold
-    # since Korean morphemes are short.
+    # since Korean morphemes are short. Cyrillic is kept too: dropping it left
+    # Russian titles with no keywords, so only the author name was checked.
     title_lower = (item.get("title") or "").lower()
-    title_words = re.sub(r"[^a-z0-9가-힣\s]", " ", title_lower).split()
+    title_words = re.sub(r"[^a-z0-9가-힣а-яё\s]", " ", title_lower).split()
     kw = [w for w in title_words
           if (w.isascii() and len(w) > 3) or (not w.isascii() and len(w) >= 2)
           ][:6]
@@ -972,6 +979,23 @@ def _normalize_odl_markdown_images(text):
     return re.sub(r"\n{3,}", "\n\n", text)
 
 
+def _readable_ratio(text):
+    """Share of non-space characters that are letters or digits in any script.
+
+    OpenDataLoader decodes fonts without a usable ToUnicode map into symbol
+    glyphs ("❉❡❡♣ ❧❡❛♥✐♥❣") while PyMuPDF recovers the real text. Real papers,
+    including Korean, Cyrillic and math-heavy ones, score above 0.65; that
+    output scores about 0.1.
+    """
+    chars = [c for c in text if not c.isspace()]
+    if not chars:
+        return 0.0
+    return sum(unicodedata.category(c)[0] in "LN" for c in chars) / len(chars)
+
+
+MIN_READABLE_RATIO = 0.5
+
+
 def extract_text(pdf_path, slug_dir):
     text_path = os.path.join(slug_dir, "text.md")
 
@@ -991,10 +1015,13 @@ def extract_text(pdf_path, slug_dir):
                 with open(os.path.join(tmpdir, md_files[0]), "r", encoding="utf-8") as f:
                     text = f.read()
                 if text and len(text) > 100:
-                    text = _normalize_odl_markdown_images(text)
-                    with open(text_path, "w", encoding="utf-8") as f:
-                        f.write(text)
-                    return True
+                    if _readable_ratio(text) < MIN_READABLE_RATIO:
+                        log("  OpenDataLoader produced unreadable glyphs; falling back to PyMuPDF")
+                    else:
+                        text = _normalize_odl_markdown_images(text)
+                        with open(text_path, "w", encoding="utf-8") as f:
+                            f.write(text)
+                        return True
     except ImportError as e:
         log("  OpenDataLoader unavailable; falling back to PyMuPDF. "
             f"Install it with `pip install -r requirements.txt` ({e})")
@@ -3149,6 +3176,7 @@ def main():
             "finalize_bibliography_db",
             "sync_paper_connections",
             "check_bibliography_db",
+            "build_knowledge_graph",
             "sync_bibliography_db (push)",
         }
 
@@ -3518,7 +3546,7 @@ def main():
         # and refreshing its page plus any already-enabled network.
         run_cross_view_refresh(run_step, topic)
         run_offline_index_refresh(run_step, topic)
-        run_bibliography_publish_steps(run_step)
+        run_bibliography_publish_steps(run_step, reviewed=newly_completed)
 
         # Fixed query vectors make this a deterministic, network-free deploy
         # gate. A source collection and the merged agent collection must both
