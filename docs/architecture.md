@@ -170,7 +170,7 @@ LLM I/O bound 단계는 카테고리 단위로 병렬화돼 wall-clock 이 약 4
 |---|---|---|---|
 | `build_category_summaries` (카테고리 한글 description + sub-themes) | `CAT_SUMMARY_PARALLEL` | 8 | Haiku |
 | `generate_timelines` STEP 1 narrative | `TIMELINE_NARRATIVE_PARALLEL` | 8 | Opus streaming |
-| `generate_timelines` STEP 2 PaperBanana 이미지 | `TIMELINE_IMAGE_PARALLEL` | 4 | Gemini image |
+| `generate_timelines` STEP 2 PaperBanana 이미지 (카테고리별 워커 프로세스 `lib/paperbanana_worker.py`) | `TIMELINE_IMAGE_PARALLEL` | 3 | Gemini image |
 
 Tier 1~3 에서는 worker 수를 낮춰 ITPM cap 을 피해야 합니다.
 

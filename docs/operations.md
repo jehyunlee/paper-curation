@@ -402,7 +402,11 @@ tiers should drop:
 Phase 2 added per-category parallelism for the post-review phase:
 - `CAT_SUMMARY_PARALLEL` (default 8) — Haiku per-category summaries
 - `TIMELINE_NARRATIVE_PARALLEL` (default 8) — Opus per-category narratives
-- `TIMELINE_IMAGE_PARALLEL` (default 4) — PaperBanana per-category images
+- `TIMELINE_IMAGE_PARALLEL` (default 3) — PaperBanana per-category images. Each image
+  runs in its own worker process (`lib/paperbanana_worker.py`): PaperBanana changes
+  the process cwd and keeps event-loop-bound clients in module globals, so threads
+  could not share it. A stuck worker is killed on stdout idle (10 min) or wall (30 min)
+  and the candidate is retried on the Gemini schedule.
 
 Wall-clock for finalize phase: ~25 min → ~6 min at Tier 4.
 

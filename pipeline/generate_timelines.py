@@ -342,18 +342,28 @@ Sub-category counts:
 {sub_counts_text}
 Papers:
 {papers_text}"""
-        summary = _parse_summary_json(opus_streaming_call(prompt))
-        focus = summary["current_state_summary"].strip()
-        themes = summary["sub_themes"]
-        if not focus or not isinstance(themes, list) or not themes:
-            raise ValueError(f"incomplete venue summary for {category}")
-        for theme in themes:
-            name = theme["name"]
-            if name not in sub_counts or not theme["description_ko"].strip():
-                raise ValueError(f"invalid venue sub-theme {name!r} for {category}")
-            theme["paper_count"] = sub_counts[name]
-        summary.update(category=category, paper_count=len(papers), sub_category_counts=dict(sub_counts))
-        return focus, focus, summary
+        # One malformed Opus answer must not abort the whole venue run (the
+        # map-mode caller raises on any category failure): ask again, bounded.
+        last_error = None
+        for attempt in range(1, 4):
+            try:
+                summary = _parse_summary_json(opus_streaming_call(prompt))
+                focus = summary["current_state_summary"].strip()
+                themes = summary["sub_themes"]
+                if not focus or not isinstance(themes, list) or not themes:
+                    raise ValueError(f"incomplete venue summary for {category}")
+                for theme in themes:
+                    name = theme["name"]
+                    if name not in sub_counts or not theme["description_ko"].strip():
+                        raise ValueError(f"invalid venue sub-theme {name!r} for {category}")
+                    theme["paper_count"] = sub_counts[name]
+            except (json.JSONDecodeError, ValueError, KeyError, TypeError, AttributeError) as e:
+                last_error = e
+                log(f"    [venue-summary] attempt {attempt} for {category} unusable: {str(e)[:120]}")
+                continue
+            summary.update(category=category, paper_count=len(papers), sub_category_counts=dict(sub_counts))
+            return focus, focus, summary
+        raise ValueError(f"venue summary for {category} unusable after 3 attempts") from last_error
 
     prompt = f"""Analyze the following {len(papers)} papers in the "{category}" category of {topic}.
 
@@ -698,16 +708,12 @@ def save_timeline_narrative(topic_dir, executive_summary, category_summaries,
 # Step 2: PaperBanana Image Generation
 # ═══════════════════════════════════════════
 
-import threading as _threading
-
-# 이미지 생성은 process-global os.dup2(fd 1/2) 리다이렉트 + PaperBanana 의
-# os.chdir 를 건드린다. fd 테이블과 cwd 는 스레드가 아니라 프로세스 단위라,
-# 이미지 ThreadPool 의 워커가 동시에 dup2/chdir 하면 서로의 상태를 덮어써서
-# "Bad file descriptor" 로 step 전체가 죽는다. 이 lock 이 fd 리다이렉트 ~
-# 복원 + generate_diagram 호출 구간 전체를 직렬화한다 → 이미지 생성이 사실상
-# 직렬이 되지만, 어차피 PaperBanana/Gemini 이미지 RPM 이 진짜 병목이라
-# 손실은 미미하고 충돌 클래스는 사라진다.
-_PB_GLOBAL_LOCK = _threading.Lock()
+# 이미지 한 장 = PaperBanana 워커 프로세스 하나 (lib/paperbanana_worker.py).
+# generate_diagram 은 os.chdir 와 모듈 전역 async 클라이언트를 건드려 스레드
+# 안전하지 않다. 프로세스로 격리하면 카테고리 여러 개를 동시에 그릴 수 있고,
+# 멈춘 호출은 kill 로 실제 종료된다 (이전 스레드 방식은 누수만 남겼다).
+_PB_WORKER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib", "paperbanana_worker.py")
+_PB_TAIL_LINES = 40         # worker 출력 꼬리: 실패 원인 판정(_is_gemini_transient)용
 
 # Gemini 재시도 스케줄: capped exponential [30s,90s,300s,600s] (최대 ~17분).
 # 예전 [60,60,60,1800,1800] (=63분/candidate) 는 candidate×category 곱으로
@@ -733,13 +739,6 @@ _GEMINI_RETRY_SCHEDULE = _load_gemini_schedule()
 # 더 자지 않고 즉시 포기한다. env TIMELINE_GEMINI_BUDGET_S 로 조정.
 _GEMINI_BUDGET_S = int(os.environ.get("TIMELINE_GEMINI_BUDGET_S", "1200"))  # 20분
 
-# watchdog ABORT 신호용 sentinel. _pb_call_with_watchdog 의 워커 스레드는
-# 하드 킬이 불가능해서(파이썬 협조적 스레드) timeout 으로 abort 하면 백그라운드에
-# 누수된 채 계속 Gemini 를 때린다. 그 위에 새 candidate 를 더 띄우면 누수만
-# 가중되므로, ABORT 가 나면 이 sentinel 을 흘려보내 해당 카테고리의 candidate
-# 루프를 즉시 멈춘다 (스레드를 죽이진 않는 interim 대응).
-_PB_ABORT = object()
-
 
 def _is_gemini_transient(exc_or_text):
     """Gemini 에러가 재시도 가치가 있는지 판정.
@@ -758,9 +757,9 @@ def _is_gemini_transient(exc_or_text):
 # run 5~10 minutes. The real "stuck" signal is **stdout silence**: when the
 # Gemini endpoint hangs without raising, no agent print() ever arrives.
 #
-# So we redirect fds 1/2 into a pipe and have a reader thread tail the lines,
-# stamping a last_activity counter on every byte received. A watchdog loop in
-# the main thread aborts if either:
+# So the worker process's stdout is piped back here and a reader thread tails
+# the lines, stamping a last_activity counter on every one. The watchdog loop
+# kills the worker if either:
 #   - idle (no stdout for _PB_IDLE_TIMEOUT_S) — strong stuck signal
 #   - wall (total elapsed > _PB_WALL_TIMEOUT_S) — failsafe ceiling
 _PB_IDLE_TIMEOUT_S = 600    # 10 min of stdout silence = stuck (raised from 180s
@@ -772,126 +771,100 @@ _PB_FILE_STABLE_S  = 15     # output file present + stable for this long = succe
 
 
 def _pb_call_with_watchdog(method_text, caption, output_path, critic_rounds):
-    """Invoke PaperBanana with stdout-idle + wall-clock + file-presence watchdog.
+    """Render one diagram in a PaperBanana worker process under a watchdog.
 
-    Returns (png_bytes_or_None, status):
-      status == "ok"            → worker returned cleanly
-      status == "file_complete" → output file on disk + stable; worker still running
-                                   (PaperBanana finished writing but is in wrap-up)
-      status == "idle_timeout"  → no stdout for _PB_IDLE_TIMEOUT_S and no output file
-      status == "wall_timeout"  → exceeded _PB_WALL_TIMEOUT_S
-    The worker thread may keep running in the background after timeout;
-    Python threads are cooperative and cannot be hard-killed. Callers should
-    treat any status with an existing, non-empty output_path as success.
+    Returns (status, tail):
+      status == "ok"            → worker exited 0 (image written)
+      status == "file_complete" → output file on disk + stable while the worker
+                                   was still in wrap-up; the worker was killed
+      status == "failed"        → worker exited non-zero (``tail`` has its output)
+      status == "idle_timeout"  → no stdout for _PB_IDLE_TIMEOUT_S, worker killed
+      status == "wall_timeout"  → exceeded _PB_WALL_TIMEOUT_S, worker killed
+    ``tail`` is the last _PB_TAIL_LINES lines the worker printed. Callers treat
+    any status with an existing, non-empty output_path as success.
     """
-    import os as _os
+    import collections
+    import json as _json
+    import subprocess
+    import sys as _sys
     import threading
     import time as _time
-    from lib.paperbanana import generate_diagram
 
-    # 0) Remove any pre-existing output file so the watchdog's _file_ready()
-    # check can't trigger on a stale candidate left over from a prior run.
-    # Without this, generate_diagram() can fail silently while the OLD file
-    # still satisfies `os.path.exists + size > 0`, getting "salvaged from
-    # disk" as a phantom success.
+    # Remove any pre-existing output file so _file_ready() can't trigger on a
+    # stale candidate left over from a prior run and salvage a phantom success.
     try:
-        if output_path and _os.path.exists(str(output_path)):
-            _os.remove(str(output_path))
+        if output_path and os.path.exists(str(output_path)):
+            os.remove(str(output_path))
     except Exception:
         pass
 
-    # process-global os.dup2(fd 1/2) 리다이렉트 + PaperBanana 의 os.chdir 는
-    # 프로세스 단위 상태라 동시 호출이 서로를 덮어쓴다. 이 lock 으로 fd 리다이렉트
-    # ~ 복원 + worker 실행 전 구간을 직렬화한다 (이미지 생성은 사실상 직렬이지만
-    # Gemini 이미지 RPM 이 진짜 병목이라 손실은 작고 fd 충돌 클래스는 제거된다).
-    with _PB_GLOBAL_LOCK:
-        return _pb_call_locked(
-            method_text, caption, output_path, critic_rounds,
-            generate_diagram, _os, threading, _time)
-
-
-def _pb_call_locked(method_text, caption, output_path, critic_rounds,
-                    generate_diagram, _os, threading, _time):
-    """fd/cwd-민감 영역 본체. 반드시 _PB_GLOBAL_LOCK 보유 상태로만 호출."""
-    # 1) Re-route fd 1/2 → pipe write end. Save originals.
-    saved_out = _os.dup(1)
-    saved_err = _os.dup(2)
-    pipe_r, pipe_w = _os.pipe()
-    _os.dup2(pipe_w, 1)
-    _os.dup2(pipe_w, 2)
-    _os.close(pipe_w)  # fds 1 and 2 are now the only writers
+    job_path = f"{output_path}.job.json"
+    with open(job_path, "w", encoding="utf-8") as f:
+        _json.dump({"method": method_text, "caption": caption, "aspect_ratio": "16:9",
+                    "critic_rounds": critic_rounds, "exp_mode": "demo_planner_critic",
+                    "retrieval_setting": "auto", "output_path": str(output_path)}, f,
+                   ensure_ascii=False)
+    env = {**os.environ, "PYTHONUNBUFFERED": "1", "PYTHONUTF8": "1"}
+    proc = subprocess.Popen([_sys.executable, _PB_WORKER, job_path], env=env,
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True, errors="replace")
 
     last_activity = [_time.time()]
     activity_lock = threading.Lock()
+    tail = collections.deque(maxlen=_PB_TAIL_LINES)
 
     def reader():
-        """Forward PB stdout to saved_out as '[pb] <line>', stamp activity."""
+        """Forward worker stdout as '[pb] <line>', stamp activity, keep the tail."""
         try:
-            with _os.fdopen(pipe_r, "r", buffering=1, errors="replace") as f:
-                for line in f:
-                    line = line.rstrip("\n")
-                    if line:
-                        _os.write(saved_out, f"      [pb] {line}\n".encode("utf-8", errors="replace"))
-                    with activity_lock:
-                        last_activity[0] = _time.time()
+            for line in proc.stdout:
+                line = line.rstrip("\n")
+                if line:
+                    print(f"      [pb] {line}", flush=True)
+                    tail.append(line)
+                with activity_lock:
+                    last_activity[0] = _time.time()
         except Exception:
             pass
 
     reader_t = threading.Thread(target=reader, daemon=True, name="pb-stdout-reader")
     reader_t.start()
 
-    result_box = {"value": None, "exc": None, "done": False}
-
-    def worker():
-        try:
-            result_box["value"] = generate_diagram(
-                method=method_text, caption=caption,
-                aspect_ratio="16:9", critic_rounds=critic_rounds,
-                exp_mode="demo_planner_critic",
-                retrieval_setting="auto",
-                output_path=output_path,
-            )
-        except BaseException as e:  # capture even SystemExit-style
-            result_box["exc"] = e
-        finally:
-            result_box["done"] = True
-
-    worker_t = threading.Thread(target=worker, daemon=True, name="pb-worker")
-    worker_t.start()
-
     def _file_ready():
         """Output file exists with non-zero size."""
         try:
-            return bool(output_path) and _os.path.exists(str(output_path)) \
-                   and _os.path.getsize(str(output_path)) > 0
+            return bool(output_path) and os.path.exists(str(output_path)) \
+                   and os.path.getsize(str(output_path)) > 0
         except Exception:
             return False
 
     t0 = _time.time()
     file_seen_at = None       # time we first saw output_path present
     file_seen_size = 0
-    status = "ok"
-    while not result_box["done"]:
-        worker_t.join(timeout=_PB_POLL_INTERVAL_S)
-        if result_box["done"]:
+    status = None
+    while status is None:
+        try:
+            rc = proc.wait(timeout=_PB_POLL_INTERVAL_S)
+        except subprocess.TimeoutExpired:
+            rc = None
+        if rc is not None:
+            status = "ok" if rc == 0 else "failed"
             break
         elapsed = _time.time() - t0
         with activity_lock:
             idle = _time.time() - last_activity[0]
 
-        # B: output-file presence trumps both timeouts. Once PaperBanana has
+        # Output-file presence trumps both timeouts. Once PaperBanana has
         # written the PNG to disk, the work is meaningfully done — anything
-        # the worker thread is still doing is cleanup/return marshalling.
+        # the worker is still doing is cleanup/return marshalling.
         if _file_ready():
             try:
-                cur_size = _os.path.getsize(str(output_path))
+                cur_size = os.path.getsize(str(output_path))
             except Exception:
                 cur_size = 0
             if file_seen_at is None:
                 file_seen_at = _time.time()
                 file_seen_size = cur_size
             else:
-                # File is stable (same size) for _PB_FILE_STABLE_S → finalize.
                 stable = (cur_size == file_seen_size and
                           (_time.time() - file_seen_at) >= _PB_FILE_STABLE_S)
                 if stable:
@@ -902,31 +875,22 @@ def _pb_call_locked(method_text, caption, output_path, critic_rounds,
                     file_seen_at = _time.time()
 
         if elapsed > _PB_WALL_TIMEOUT_S:
-            # Wall ceiling — still salvage if file exists.
             status = "file_complete" if _file_ready() else "wall_timeout"
-            break
-        if idle > _PB_IDLE_TIMEOUT_S:
-            # Stdout silence — also salvage if file exists (the silence is
-            # most likely PaperBanana's post-write wrap-up).
+        elif idle > _PB_IDLE_TIMEOUT_S:
             status = "file_complete" if _file_ready() else "idle_timeout"
-            break
 
-    # 2) Restore fd 1/2 (this closes the pipe writers → reader sees EOF).
+    if proc.poll() is None:
+        proc.kill()
+        try:
+            proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            pass
+    reader_t.join(timeout=5)
     try:
-        _os.dup2(saved_out, 1)
-        _os.dup2(saved_err, 2)
-    finally:
-        try: _os.close(saved_out)
-        except Exception: pass
-        try: _os.close(saved_err)
-        except Exception: pass
-
-    reader_t.join(timeout=2)
-
-    if result_box["exc"] is not None and status == "ok":
-        # Worker raised before any watchdog fired
-        raise result_box["exc"]
-    return result_box["value"], status
+        os.remove(job_path)
+    except OSError:
+        pass
+    return status, "\n".join(tail)
 
 
 def generate_with_paperbanana(method_text, caption, output_path, critic_rounds=3):
@@ -936,8 +900,8 @@ def generate_with_paperbanana(method_text, caption, output_path, critic_rounds=3
     Returns:
       float  — 성공 (저장된 PNG 의 KB)
       None   — soft 실패 (재시도 후 포기 / non-transient empty)
-      _PB_ABORT — watchdog abort (워커 누수). 호출측(generate_candidates)은
-                  이 신호를 받으면 같은 카테고리의 candidate 루프를 즉시 멈춘다.
+    watchdog 이 죽인 호출(idle/wall timeout)은 일시 실패로 보고 같은 스케줄로 재시도한다;
+    워커는 별도 프로세스라 누수 없이 종료된다.
 
     재시도 sleep 은 _GEMINI_BUDGET_S(기본 20분) 의 deadline 으로 상한을 둔다 —
     한 카테고리가 막혀도 예산을 넘기면 fail-soft(None) 로 빠져 다른 카테고리가
@@ -959,34 +923,30 @@ def generate_with_paperbanana(method_text, caption, output_path, critic_rounds=3
         t0 = _time.time()
         log(f"    [paperbanana] calling generate_diagram (attempt {attempt_idx}, "
             f"idle≤{_PB_IDLE_TIMEOUT_S}s, wall≤{_PB_WALL_TIMEOUT_S}s)...")
-        try:
-            png_bytes, status = _pb_call_with_watchdog(
-                method_text, caption, output_path, critic_rounds)
-        except Exception as e:
-            last_exc = e
-            if not _is_gemini_transient(e):
-                log(f"    [gemini-retry] non-transient error, aborting: {e}")
-                raise
-            continue
+        status, tail = _pb_call_with_watchdog(method_text, caption, output_path, critic_rounds)
         elapsed = _time.time() - t0
-        # A non-"ok" status from the watchdog is informational. The real
-        # success criterion is "does the PNG exist on disk with non-zero size".
-        # status=="file_complete" already signals success-via-disk.
-        if status not in ("ok", "file_complete") and not (
-                output_path and os.path.exists(output_path)
-                and os.path.getsize(output_path) > 0):
-            log(f"    [paperbanana-watchdog] ABORT: {status} after {elapsed:.0f}s — "
-                f"abandoning candidate (worker thread leaked into background; "
-                f"stopping remaining candidates for this category)")
-            return _PB_ABORT
+        # The watchdog status is informational. The real success criterion is
+        # "does the PNG exist on disk with non-zero size"; status=="file_complete"
+        # already signals success-via-disk.
         if os.path.exists(output_path) and os.path.getsize(output_path) > 0:
             note = "" if status == "ok" else f" (status={status}, salvaged from disk)"
             log(f"    [paperbanana] ok in {elapsed:.0f}s{note}")
             return os.path.getsize(output_path) / 1024
-        log(f"    [paperbanana] ERROR: empty output after {elapsed:.0f}s (status={status})")
-        last_exc = RuntimeError("PaperBanana returned empty output")
-        if not _is_gemini_transient(last_exc):
+        if status in ("idle_timeout", "wall_timeout"):
+            # The worker process was killed; nothing lingers, so this is just a
+            # transient failure for the retry schedule.
+            log(f"    [paperbanana-watchdog] {status} after {elapsed:.0f}s — worker killed")
+            last_exc = RuntimeError(f"PaperBanana {status}")
+            continue
+        last_exc = RuntimeError(f"PaperBanana worker {status} after {elapsed:.0f}s: "
+                                + (tail.strip().splitlines() or ["no output"])[-1][:300])
+        if not _is_gemini_transient(tail):
+            if status == "failed":
+                log(f"    [gemini-retry] non-transient error, aborting: {last_exc}")
+                raise last_exc
+            log(f"    [paperbanana] ERROR: empty output after {elapsed:.0f}s (status={status})")
             return None
+        log(f"    [paperbanana] transient failure after {elapsed:.0f}s: {last_exc}")
 
     log(f"    [gemini-retry] GAVE UP after schedule {_GEMINI_RETRY_SCHEDULE}. "
         f"Last error: {last_exc}")
@@ -1001,11 +961,6 @@ def generate_candidates(method_text, caption, prefix, candidates_dir, n=5):
         log(f"  Candidate #{i}...")
         try:
             kb = generate_with_paperbanana(method_text, caption, out_path)
-            if kb is _PB_ABORT:
-                # watchdog 가 워커를 누수시킨 채 abort. 그 위에 새 candidate 를
-                # 더 띄우면 누수만 가중되므로 이 카테고리 candidate 루프를 중단.
-                log(f"  #{i}: ABORT (leaked worker) — stopping candidates for '{prefix}'")
-                break
             if kb:
                 log(f"  #{i}: {kb:.0f}KB (PaperBanana)")
                 results.append((i, kb, out_path))
@@ -1562,12 +1517,12 @@ def _run_timeline(topic="ai4s", *, candidates=3, narrative_only=False,
     image_failures = []
     # Category timelines (a map topic's category figures are sub-theme maps)
     if not main_only and not use_map:
-        # ThreadPool: PaperBanana (Gemini image) calls per category.
-        # 이미지 생성의 fd/cwd 민감 구간은 _PB_GLOBAL_LOCK 으로 직렬화되므로
-        # 워커를 여러 개 띄워도 lock 에서 줄을 서기만 한다. default 1 로 두어
-        # 직렬임을 명시 (Gemini 이미지 RPM 이 진짜 병목). 필요 시 env override.
+        # ThreadPool: one PaperBanana worker process per category at a time.
+        # 카테고리 한 장에 후보 3장 × 3~6분이라 직렬이면 10개 카테고리에 2시간이 넘는다.
+        # 워커가 별도 프로세스라 동시 실행이 안전하다; 기본 3 은 Gemini 이미지 RPM 을
+        # 넘지 않는 보수적인 값이다. env TIMELINE_IMAGE_PARALLEL 로 조정.
         from concurrent.futures import ThreadPoolExecutor, as_completed
-        img_workers = int(os.environ.get("TIMELINE_IMAGE_PARALLEL", "1"))
+        img_workers = int(os.environ.get("TIMELINE_IMAGE_PARALLEL", "3"))
 
         def _gen_one_image(cat_name):
             slug = category_slug(cat_name)
