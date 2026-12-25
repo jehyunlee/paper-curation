@@ -170,10 +170,29 @@ def _review_one(folder, papers, state, row):
 
 
 def _refresh(papers, job):
+    """Finish like a manual review: related papers, then every published view.
+
+    Connections are retried on their own until they succeed; a later view
+    failure only retries the views.
+    """
+    if not job.get("connected"):
+        from refresh_paper_connections import refresh_connections
+        try:
+            result = refresh_connections(job["slug"], views=False)
+        except Exception as exc:
+            job["error"] = f"connections: {type(exc).__name__}"
+            return
+        if result.get("status") != "completed":
+            job["error"] = f"connections: {result.get('status')}"
+            return
+        job["connected"] = True
     from refresh_paper_views import refresh_paper_views
-    report = refresh_paper_views(slugs=[job["slug"]], papers_dir=papers, kg_only=True, allow_paid=False)
+    report = refresh_paper_views(slugs=[job["slug"]], papers_dir=papers)
     if report["status"] == "completed":
+        job.pop("error", None)
         job["state"] = "registered"
+    else:
+        job["error"] = "views"
 
 
 def cycle(folder, papers, state):

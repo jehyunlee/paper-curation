@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import patch
 
 from pipeline import auto_review as auto
+import refresh_paper_connections
 import refresh_paper_views
 
 
@@ -25,6 +26,8 @@ class AutoReviewTests(unittest.TestCase):
         self.review = self.enterContext(patch.object(auto.local_review, "run_request", side_effect=self.engine))
         self.views = self.enterContext(patch.object(refresh_paper_views, "refresh_paper_views",
                                                    return_value={"status": "completed"}))
+        self.connect = self.enterContext(patch.object(refresh_paper_connections, "refresh_connections",
+                                                     return_value={"status": "completed", "related_count": 5}))
         self.row = dict(key="PAPER1", title="A detailed synthetic study", doi="10.1234/test",
                         authors=["Kim"], date="2026-12-13", status="ready", pdf_path=str(root/"a.pdf"),
                         item=dict(key="PAPER1", title="A detailed synthetic study", DOI="10.1234/test"))
@@ -70,8 +73,8 @@ class AutoReviewTests(unittest.TestCase):
         entry, = json.loads(self.index.read_bytes())
         self.assertEqual(entry["topics"], [self.topic])
         self.assertEqual(entry["zotero_item_key"], "PAPER1")
-        self.views.assert_called_once_with(slugs=[entry["slug"]], papers_dir=self.papers,
-                                           allow_paid=False, kg_only=True)
+        self.connect.assert_called_once_with(entry["slug"], views=False)
+        self.views.assert_called_once_with(slugs=[entry["slug"]], papers_dir=self.papers)
         self.assertEqual(self.state["jobs"]["PAPER1"]["state"], "registered")
         self.assertEqual((self.folder / "state.json").stat().st_mode & 0o777, 0o600)
 
@@ -83,7 +86,22 @@ class AutoReviewTests(unittest.TestCase):
         self.cycle()
         self.assertEqual(self.executions, 1)
         self.assertEqual(self.views.call_count, 2)
+        self.connect.assert_called_once()
         self.assertEqual(self.state["jobs"]["PAPER1"]["state"], "registered")
+
+    def test_connection_failure_retries_connections_before_views(self):
+        self.connect.side_effect = [RuntimeError("provider down"), {"status": "completed", "related_count": 3}]
+        self.cycle()
+        job = self.state["jobs"]["PAPER1"]
+        self.assertEqual((job["state"], job["error"]), ("kg_pending", "connections: RuntimeError"))
+        self.views.assert_not_called()
+        self.discover.return_value = []
+        self.cycle()
+        self.assertEqual(self.executions, 1)
+        self.assertEqual(self.connect.call_count, 2)
+        self.views.assert_called_once()
+        self.assertEqual(self.state["jobs"]["PAPER1"]["state"], "registered")
+        self.assertNotIn("error", self.state["jobs"]["PAPER1"])
 
     def test_no_unapproved_processing_duplicate_or_scope_drift(self):
         self.state["review"] = None

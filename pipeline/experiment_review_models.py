@@ -79,11 +79,11 @@ _real_generate = text_providers.generate_structured
 _real_validate = text_providers._validate_selection
 
 
-def _validate_arm_model(provider, model, capability):
+def _validate_arm_model(provider, model, capability, credential_ref=None):
     """Experiment-only: admit each arm's model, not just the provider default."""
     if any(a["provider"] == provider and a["model"] == model for a in ARMS.values()):
         return model
-    return _real_validate(provider, model, capability)
+    return _real_validate(provider, model, capability, credential_ref)
 
 
 def _install_thinking_level() -> None:
