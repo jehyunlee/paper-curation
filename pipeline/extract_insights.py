@@ -570,7 +570,7 @@ def extract_paper_connections(topic, cat_papers, all_topic_papers=None,
 
     originalities = extract_originalities(pool)
     cache_path = os.path.join(topic_dir, "_embeddings_cache.json") if topic_dir else None
-    embeddings, slugs = compute_embeddings(originalities, cache_path)
+    embeddings, slugs = compute_embeddings(originalities, cache_path, topic=topic)
 
     link_limit = max_links()
     full_cand = compute_related_candidates(embeddings, slugs, top_k=link_limit,

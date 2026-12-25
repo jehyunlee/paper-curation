@@ -76,7 +76,7 @@ class BundleError(RuntimeError):
     """
 
 
-def load_bundle(topic_dir):
+def load_bundle(topic_dir, topic):
     """Load the joblib bundle saved by topic_modeling.py.
 
     Returns dict with: hdbscan_model, umap_cluster, centroids (tid→768D vec),
@@ -98,12 +98,13 @@ def load_bundle(topic_dir):
     # 현재 분류에 쓸 임베딩 모드와 대조한다. 다르면 신 모델 벡터를 구 모델
     # manifold 에 투영하는 셈이라 분류가 조용히 망가진다 (approximate_predict 가
     # 엉뚱한 sub-cluster 로 보냄). 구 번들에는 키가 없으므로 base/mean 으로 간주.
-    from lib import specter2_embed
+    from lib import paper_embeddings
     bundle_tag = bundle.get("embed_model", "specter2_base_mean")
-    if bundle_tag != specter2_embed.EMBED_TAG:
+    current_tag = paper_embeddings.embed_tag(topic)
+    if bundle_tag != current_tag:
         raise BundleError(
             "분류 임베딩 모드가 학습된 모델 번들과 다릅니다 "
-            f"(번들 embed_model={bundle_tag!r}, 현재={specter2_embed.EMBED_TAG!r}). "
+            f"(번들 embed_model={bundle_tag!r}, 현재={current_tag!r}). "
             "임베딩이 바뀌었으니 신 모델 벡터를 구 모델 manifold 에 그대로 투영할 수 "
             "없습니다. topic_modeling.py 를 먼저 재실행해 같은 임베딩으로 HDBSCAN "
             "모델을 다시 학습·저장한 뒤 classify_papers 를 돌리세요.")
@@ -196,7 +197,7 @@ def _run_classify(topic, *, slugs=None, dry_run=False):
     topic_dir = str(get_topic_dir(topic))
 
     # 1. HDBSCAN bundle (학습된 모델)
-    bundle = load_bundle(topic_dir)
+    bundle = load_bundle(topic_dir, topic)
     # n_subclusters 는 metadata-only 키라 load_bundle 의 required 검증 대상이 아니다.
     # 구버전/부분 번들에 없을 수 있으므로 centroids 개수로 fallback (KeyError 방지).
     n_subclusters = bundle.get("n_subclusters", len(bundle.get("centroids", {})))
@@ -214,7 +215,7 @@ def _run_classify(topic, *, slugs=None, dry_run=False):
     from topic_modeling import extract_originalities, compute_embeddings
     originalities = extract_originalities(topic_papers)
     cache_path = os.path.join(topic_dir, "_embeddings_cache.json")
-    embeddings, slugs = compute_embeddings(originalities, cache_path)
+    embeddings, slugs = compute_embeddings(originalities, cache_path, topic=topic)
     slug_to_vec = dict(zip(slugs, embeddings))
 
     # 4. Slug filter (--slugs)
@@ -357,10 +358,10 @@ def refit_bundle(topic, *, dry_run=False):
 
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     from topic_modeling import extract_originalities, compute_embeddings, run_clustering
-    from lib import specter2_embed
+    from lib import paper_embeddings
     originalities = extract_originalities(topic_papers)
     cache_path = os.path.join(topic_dir, "_embeddings_cache.json")
-    embeddings, slugs = compute_embeddings(originalities, cache_path)
+    embeddings, slugs = compute_embeddings(originalities, cache_path, topic=topic)
     keep = [i for i, s in enumerate(slugs) if s in labelled]
     embeddings, slugs = np.asarray(embeddings)[keep], [slugs[i] for i in keep]
     orig_map = dict(zip(slugs, [originalities[s] for s in slugs]))
@@ -388,7 +389,7 @@ def refit_bundle(topic, *, dry_run=False):
         "hdbscan_model": hdbscan_model, "umap_cluster": umap_cluster,
         "centroids": {int(k): v for k, v in centroids.items()},
         "tid_to_cat": tid_to_cat, "tid_to_subname": tid_to_subname,
-        "embed_model": specter2_embed.EMBED_TAG,
+        "embed_model": paper_embeddings.embed_tag(topic),
         "umap_2d": umap_2d, "umap_3d": umap_3d,
         "trained_at": datetime.now().isoformat(),
         "refit_from_labels": True,

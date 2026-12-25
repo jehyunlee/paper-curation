@@ -24,7 +24,7 @@ class BundleErrorTests(unittest.TestCase):
     def test_missing_bundle_raises_instead_of_exiting(self):
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaises(classify_papers.BundleError):
-                classify_papers.load_bundle(tmp)
+                classify_papers.load_bundle(tmp, "ai4s")
 
     def test_embed_mode_mismatch_raises(self):
         import joblib
@@ -34,7 +34,7 @@ class BundleErrorTests(unittest.TestCase):
                          "embed_model": "not-the-current-mode"},
                         Path(tmp) / "_hdbscan_model.joblib")
             with self.assertRaisesRegex(classify_papers.BundleError, "embed_model"):
-                classify_papers.load_bundle(tmp)
+                classify_papers.load_bundle(tmp, "ai4s")
 
 
 class TimelineMismatchTests(unittest.TestCase):

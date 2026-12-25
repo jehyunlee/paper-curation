@@ -183,7 +183,7 @@ class ExtractInsightsWiringTests(unittest.TestCase):
     def setUp(self):
         self.topic_modeling = types.ModuleType("topic_modeling")
         self.topic_modeling.extract_originalities = lambda papers: papers
-        self.topic_modeling.compute_embeddings = lambda originalities, cache_path: (
+        self.topic_modeling.compute_embeddings = lambda originalities, cache_path, topic="ai4s": (
             "fake-embeddings", [paper["slug"] for paper in originalities]
         )
         self.topic_modeling.compute_related_candidates = lambda embeddings, slugs, top_k, papers: {

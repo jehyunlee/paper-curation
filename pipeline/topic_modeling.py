@@ -181,7 +181,7 @@ def extract_originalities(topic_papers):
 # Step 2: SPECTER2 Embedding
 # ═══════════════════════════════════════════
 
-def compute_embeddings(originalities, cache_path=None):
+def compute_embeddings(originalities, cache_path=None, topic="ai4s"):
     """SPECTER2로 임베딩 계산. 캐시 지원 (incremental: 신규·변경 논문만 재계산).
 
     임베딩은 공유 로더 `lib.specter2_embed` 를 통한다 — base + proximity adapter
@@ -197,13 +197,13 @@ def compute_embeddings(originalities, cache_path=None):
     입력은 검사하지 않는 반쪽 가드였다. 이제 슬러그별 originality sha256 을 함께
     저장하고, 기록이 없거나 어긋나는 슬러그만 다시 임베딩한다.
     """
-    from lib import specter2_embed
+    from lib import paper_embeddings
     from lib.originality_extractor import text_digest
 
     digests = {s: text_digest(t) for s, t in originalities.items()}
 
     current_slugs = sorted(originalities.keys())
-    current_tag = specter2_embed.EMBED_TAG
+    current_tag = paper_embeddings.embed_tag(topic)
 
     if cache_path and os.path.exists(cache_path):
         log(f"  Loading cached embeddings: {cache_path}")
@@ -250,8 +250,8 @@ def compute_embeddings(originalities, cache_path=None):
 
             if new_slugs:
                 new_texts = [originalities[s] for s in new_slugs]
-                log(f"  Embedding {len(new_texts)} new/changed papers via shared SPECTER2 loader...")
-                new_embeddings = specter2_embed.embed_texts(new_texts)
+                log(f"  Embedding {len(new_texts)} new/changed papers ({current_tag})...")
+                new_embeddings = paper_embeddings.embed_texts(topic, new_texts)
                 for s, emb in zip(new_slugs, new_embeddings):
                     slug_to_emb[s] = emb
 
@@ -276,8 +276,8 @@ def compute_embeddings(originalities, cache_path=None):
     slugs = current_slugs
     texts = [originalities[s] for s in slugs]
 
-    log(f"  Embedding {len(texts)} papers via shared SPECTER2 loader ({current_tag})...")
-    embeddings = specter2_embed.embed_texts(texts)
+    log(f"  Embedding {len(texts)} papers ({current_tag})...")
+    embeddings = paper_embeddings.embed_texts(topic, texts)
 
     if cache_path:
         os.makedirs(os.path.dirname(cache_path), exist_ok=True)
@@ -887,10 +887,10 @@ def _run_topic_model(topic="ai4s", *, skip_connections=False,
 
     # Step 2
     log("\n" + "=" * 50)
-    log("STEP 2: SPECTER2 EMBEDDING")
+    log("STEP 2: PAPER EMBEDDING")
     log("=" * 50)
     cache_path = os.path.join(topic_dir, "_embeddings_cache.json")
-    embeddings, slugs = compute_embeddings(originalities, cache_path)
+    embeddings, slugs = compute_embeddings(originalities, cache_path, topic=topic)
 
     # Step 3: Fine-grained clustering (sklearn HDBSCAN + UMAP)
     log("\n" + "=" * 50)
@@ -987,9 +987,11 @@ def _run_topic_model(topic="ai4s", *, skip_connections=False,
     # 즉 클러스터링은 density-faithful (HDBSCAN), centroid 는 outlier 와
     # 부차 카테고리 선정에만 사용한다 (원 설계 그대로).
     if not skip_classification:
+        from lib import paper_embeddings
         topic_info_data = {
             "generated_at": datetime.now().strftime("%Y-%m-%d"),
-            "model": "SPECTER2 + hdbscan.HDBSCAN(prediction_data=True) + UMAP",
+            "model": f"{paper_embeddings.model_for_topic(topic)} + hdbscan.HDBSCAN(prediction_data=True) + UMAP",
+            "embed_model": paper_embeddings.embed_tag(topic),
             "n_papers": len(topic_papers),
             "n_topics": len(topic_names),
             "topics": {str(tid): info for tid, info in topic_names.items()},
@@ -1009,7 +1011,6 @@ def _run_topic_model(topic="ai4s", *, skip_connections=False,
         #   - tid_to_cat[tid]     → parent category name
         #   - centroids[tid]      → outlier fallback + all_categories top-N (cosine on 768D)
         import joblib
-        from lib import specter2_embed
         bundle = {
             "hdbscan_model": hdbscan_model,
             "umap_cluster": umap_cluster,
@@ -1018,7 +1019,7 @@ def _run_topic_model(topic="ai4s", *, skip_connections=False,
             "tid_to_subname": {int(k): v["name"] for k, v in topic_names.items()},
             # 분류기(classify_papers)가 동일 임베딩 모드인지 검증하는 가드 키.
             # 번들의 manifold 가 어느 임베딩으로 학습됐는지 박아 둔다.
-            "embed_model": specter2_embed.EMBED_TAG,
+            "embed_model": paper_embeddings.embed_tag(topic),
             # 시각화 transformer — classify_papers.compute_viz_coords 가 신규 논문을
             # 같은 2D/3D 공간에 투영해 _umap_coords.json 에 좌표를 채우는 데 사용.
             "umap_2d": umap_2d,

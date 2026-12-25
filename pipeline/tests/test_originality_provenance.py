@@ -231,9 +231,13 @@ class EmbeddingCacheInputGuardTests(unittest.TestCase):
                 calls.append(list(texts))
                 return np.ones((len(texts), 4), dtype=np.float32)
 
-        with tempfile.TemporaryDirectory() as d:
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as d, \
+                patch("config_loader.load_config", return_value={}):
+            # The developer's config.json may put the default topic on SPECTER3;
+            # this test measures the cache decision, so pin the SPECTER2 path.
             cache = os.path.join(d, "_embeddings_cache.json")
-            # SPECTER2 로더를 가로챈다 — 이 테스트가 재는 건 캐시 판정이지 임베딩이 아니다.
+            # SPECTER2 로더를 가로채다 — 이 테스트가 재는 건 캐시 판정이지 임베딩이 아니다.
             import lib
             from lib import specter2_embed as real
             lib.specter2_embed = FakeEmbed

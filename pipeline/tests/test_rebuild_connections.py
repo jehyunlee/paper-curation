@@ -110,7 +110,7 @@ class RebuildConnectionsTests(unittest.TestCase):
     def model(self):
         model = types.ModuleType("topic_modeling")
         model.extract_originalities = Mock(side_effect=lambda pool: {p["slug"]: "text" for p in pool})
-        model.compute_embeddings = Mock(side_effect=lambda texts, cache: (
+        model.compute_embeddings = Mock(side_effect=lambda texts, cache, topic="ai4s": (
             [[1.0, 0.0] for _ in texts], list(texts)))
         model.compute_related_candidates = Mock(side_effect=lambda vectors, slugs, **kw: {
             s: [(t, .8) for t in slugs if t != s] for s in slugs})

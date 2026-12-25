@@ -251,7 +251,7 @@ def recompute_global(topics, dry_run=False, *, index=None):
         directory = topic_path(topic)
         directory.mkdir(parents=True, exist_ok=True)
         cache = str(directory / "_embeddings_cache.json")
-        embeddings, slugs = compute_embeddings(extract_originalities(pool), cache)
+        embeddings, slugs = compute_embeddings(extract_originalities(pool), cache, topic=topic)
         by_slug = {p["slug"]: p for p in pool}
         if len(slugs) != len(by_slug) or set(slugs) != set(by_slug):
             raise RuntimeError(f"incomplete embeddings for topic: {topic}")
