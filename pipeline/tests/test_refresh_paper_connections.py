@@ -121,14 +121,19 @@ class RefreshConnectionsTest(unittest.TestCase):
         return path
 
     def test_plan_declares_cloud_explanations_without_paid_calls(self):
-        with patch.dict("sys.modules", {"lib.specter2_embed": None, "anthropic": None}):
-            result = self.mod.plan_connections(self.slug)
-        self.assertEqual(result["status"], "ready")
-        self.assertNotIn("max_cost_usd", result)
-        self.assertTrue(result["embedding_required"])
-        self.assertEqual(result["topics"], ["demo"])
-        self.assertEqual(result["explanation"]["provider"], "anthropic")
-        self.assertEqual(result["explanation"]["cost_class"], "paid")
+        # The plan names the credential config.json selects for batch explanations.
+        for config, cost_class in (({}, "paid"),
+                                   ({"relation_explanations": {"credential": "claude-subscription"}},
+                                    "subscription")):
+            with patch.dict("sys.modules", {"lib.specter2_embed": None, "anthropic": None}), \
+                 patch("config_loader.load_config", return_value=config):
+                result = self.mod.plan_connections(self.slug)
+            self.assertEqual(result["status"], "ready")
+            self.assertNotIn("max_cost_usd", result)
+            self.assertTrue(result["embedding_required"])
+            self.assertEqual(result["topics"], ["demo"])
+            self.assertEqual(result["explanation"]["provider"], "anthropic")
+            self.assertEqual(result["explanation"]["cost_class"], cost_class)
         self.explain_pair.assert_not_called()
 
     def test_plan_rejects_invalid_slug_without_a_cost_argument(self):

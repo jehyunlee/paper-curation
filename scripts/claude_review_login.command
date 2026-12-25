@@ -25,7 +25,9 @@ has_review_login() {
 }
 if ! has_review_login; then
   print -- "브라우저에서 Claude 개인 구독 계정으로 로그인하세요."
-  (cd "$HOME" && /usr/bin/env -i HOME="$HOME" PATH="$PATH" LANG=en_US.UTF-8 claude auth login --claudeai) || login_error "Claude 로그인을 완료하지 못했습니다."
+  # Claude Code stores the login under USER; the review, KG server and an
+  # interactive `claude` must all use the same keychain entry.
+  (cd "$HOME" && /usr/bin/env -i HOME="$HOME" USER="$(/usr/bin/id -un)" PATH="$PATH" LANG=en_US.UTF-8 claude auth login --claudeai) || login_error "Claude 로그인을 완료하지 못했습니다."
   has_review_login || login_error "Claude 개인 구독을 확인하지 못했습니다. 대기 중인 논문은 그대로 둡니다."
 fi
 print -- "구독을 확인했습니다. 이미 설정한 Zotero 감시를 다시 시작합니다."

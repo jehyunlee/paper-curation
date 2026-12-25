@@ -144,7 +144,7 @@ def plan_connections(slug: str) -> dict:
                             "classified": _is_classified(paper, t)} for t in topics]
     classify_topics = [c["topic"] for c in classification_plan if c["model_bundle"]]
     from lib.related import max_links
-    from lib.text_providers import DEFAULT_MODELS
+    from lib import relation_explanations
     limit = max_links()
     details = []
     for topic in topics:
@@ -159,11 +159,7 @@ def plan_connections(slug: str) -> dict:
             "status": "ready",
             "embedding_required": sum(d["missing_embedding_count"] for d in details),
             "candidate_limit": limit, "topic_plan": details,
-            "explanation": {"provider": "anthropic",
-                            "model": DEFAULT_MODELS["anthropic"],
-                            "transmission": "paper summaries for selected pairs and existing retrieval-backed incoming pairs",
-                            "credential_ref": "credential:anthropic",
-                            "cost_class": "paid"},
+            "explanation": relation_explanations.selection(),
             "classification_plan": classification_plan,
             "classify_topics": classify_topics,
             "steps": (["classify_papers"] if classify_topics else [])
@@ -185,10 +181,10 @@ def _embedding_for_target(slug: str, paper: dict, topic: str, pool: list[dict]) 
             raise ValueError(f"invalid cached embedding vectors for topic: {topic}")
     missing = [p for p in pool if p["slug"] not in mapping]
     if missing:
-        from lib.specter2_embed import embed_texts
-        from lib import specter2_embed
+        from lib import paper_embeddings
+        expected_tag = paper_embeddings.embed_tag(topic)
         tag = data.get("embed_model")
-        if tag != specter2_embed.EMBED_TAG:
+        if tag != expected_tag:
             raise ValueError(f"embedding model mismatch for topic: {topic}")
         papers_root = Path(PAPERS_DIR).resolve()
         for item in missing:
@@ -196,8 +192,8 @@ def _embedding_for_target(slug: str, paper: dict, topic: str, pool: list[dict]) 
                              kind="candidate review")
             if not review.is_file():
                 raise ValueError(f"missing reviewed candidate: {item['slug']}")
-        vectors = np.asarray(embed_texts([_originality(p) for p in missing]), dtype=float)
-        if data.get("embed_model") != specter2_embed.EMBED_TAG:
+        vectors = np.asarray(paper_embeddings.embed_texts(topic, [_originality(p) for p in missing]), dtype=float)
+        if data.get("embed_model") != expected_tag:
             raise ValueError(f"embedding model changed during update for topic: {topic}")
         existing = next(iter(mapping.values()), None)
         expected_dim = len(existing) if existing is not None else vectors.shape[1]

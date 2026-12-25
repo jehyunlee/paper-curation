@@ -25,7 +25,7 @@ from __future__ import annotations
 import os
 from concurrent.futures import ThreadPoolExecutor
 
-from lib.relation_explanations import MissingSourceText, UnexplainablePair, explain_pair
+from lib.relation_explanations import MissingSourceText, UnexplainablePair, explain_pair, selection
 
 MAX_LINKS_ENV = "RELATED_LINKS"
 DEFAULT_MAX_LINKS = 5
@@ -79,6 +79,10 @@ def build_connections(candidates: dict, papers: list[dict], *, limit: int | None
     explained: dict[tuple[str, str], dict] = {}
     ungrounded: set[frozenset] = set()
     failures: list[Exception] = []
+    if requests:
+        chosen = selection()
+        print(f"  explaining {len(requests)} pairs with {chosen['model']} "
+              f"({chosen['cost_class']}; cached pairs are reused)", flush=True)
 
     def run(pair):
         try:

@@ -29,6 +29,17 @@ CLOUD_PROVIDERS = frozenset(("anthropic", "openai", "google"))
 # (the review cache key includes the model, so old cache entries simply miss).
 SUBSCRIPTION_REF = "credential:claude-subscription"
 REVIEW_CAPABILITIES = frozenset(("review", "data_artifacts"))
+# A personal Claude plan (Claude Code CLI) answers every structured text task
+# with its one supported model, Sonnet 5.5; no API key is read.
+SUBSCRIPTION_CAPABILITIES = frozenset(("review", "data_artifacts", "summary", "chat", "comparison"))
+SUBSCRIPTION_MODEL = "claude-sonnet-5-5"
+
+
+def model_for(provider: str, capability: str, credential_ref: str | None = None) -> str:
+    """The one model a selection runs on; the subscription has its own."""
+    if credential_ref == SUBSCRIPTION_REF and provider == "anthropic":
+        return SUBSCRIPTION_MODEL
+    return (REVIEW_MODELS if capability in REVIEW_CAPABILITIES else DEFAULT_MODELS)[provider]
 REVIEW_MODELS = {
     "anthropic": "claude-sonnet-5-5",
     "openai": DEFAULT_MODELS["openai"],
@@ -82,7 +93,8 @@ def _safe_error(exc: Exception) -> TextProviderError:
     return ProviderResponseError("provider request failed")
 
 
-def _validate_selection(provider: str, model: str | None, capability: str) -> str:
+def _validate_selection(provider: str, model: str | None, capability: str,
+                        credential_ref: str | None = None) -> str:
     if not isinstance(capability, str) or capability not in {"summary", "chat", "comparison", "review", "data_artifacts"}:
         raise UnsupportedCapabilityError("unsupported text capability")
     if not isinstance(provider, str) or provider not in DEFAULT_MODELS:
@@ -91,7 +103,7 @@ def _validate_selection(provider: str, model: str | None, capability: str) -> st
         raise UnsupportedCapabilityError(f"{capability} requires a cloud provider")
     if provider == "local" and capability not in {"summary", "chat"}:
         raise UnsupportedCapabilityError("unsupported local model capability")
-    expected = (REVIEW_MODELS if capability in REVIEW_CAPABILITIES else DEFAULT_MODELS)[provider]
+    expected = model_for(provider, capability, credential_ref)
     chosen = model or expected
     if chosen != expected:
         raise ProviderSelectionError("unsupported model for provider")
@@ -220,7 +232,10 @@ def _call_local(system, prompt, schema, max_output_tokens):
 
 def generate_structured(provider, model, system, prompt, schema, *, capability, max_output_tokens, credential_ref=None) -> dict:
     """Call exactly the selected provider and return validated JSON metadata."""
-    chosen = _validate_selection(provider, model, capability)
+    subscription = credential_ref == SUBSCRIPTION_REF
+    if subscription and (provider != "anthropic" or capability not in SUBSCRIPTION_CAPABILITIES):
+        raise ProviderSelectionError("Claude subscription supports Anthropic text tasks only")
+    chosen = _validate_selection(provider, model, capability, credential_ref)
     if not isinstance(schema, dict) or not isinstance(max_output_tokens, int) or max_output_tokens < 1:
         raise ProviderSelectionError("invalid structured generation request")
     # Review callers may pass the existing Anthropic tool declaration directly.
@@ -228,9 +243,6 @@ def generate_structured(provider, model, system, prompt, schema, *, capability, 
     validation_schema = schema.get("input_schema", schema) if capability == "review" else schema
     if not isinstance(validation_schema, dict):
         raise ProviderSelectionError("invalid structured generation request")
-    subscription = credential_ref == SUBSCRIPTION_REF
-    if subscription and (provider != "anthropic" or capability not in REVIEW_CAPABILITIES):
-        raise ProviderSelectionError("Claude subscription is only supported for paper reviews")
     key = None if subscription else _credential(provider, credential_ref)
     provider_schema = _strict_schema(validation_schema)
     tool_name = "emit_review" if capability == "review" else "emit_json"
@@ -261,10 +273,14 @@ def generate_structured(provider, model, system, prompt, schema, *, capability, 
             text = next((b.text for b in getattr(response, "content", []) if getattr(b, "type", "") == "text"), None)
             data, usage = _parse_json(text), _usage(getattr(response, "usage", None))
         elif provider == "anthropic":
-            from anthropic import Anthropic
+            from anthropic import Anthropic, transform_schema
+            # Strict tool use makes the grammar enforce the schema: without it
+            # claude-sonnet-5 dropped the required comparison `status` field
+            # (2026-12-23). transform_schema as in the JSON-output path above.
+            strict_tool = {**tool, "input_schema": transform_schema(provider_schema), "strict": True}
             response = Anthropic(api_key=key, max_retries=0).messages.create(model=chosen, max_tokens=max_output_tokens,
                 system=system, messages=[{"role": "user", "content": prompt}],
-                tools=[tool], tool_choice={"type": "tool", "name": tool_name})
+                tools=[strict_tool], tool_choice={"type": "tool", "name": tool_name})
             if getattr(response, "stop_reason", None) == "max_tokens": raise ProviderTruncatedError("provider response was truncated")
             blocks = getattr(response, "content", [])
             block = next((b for b in blocks if getattr(b, "type", "") == "tool_use" and getattr(b, "name", "") == tool_name), None)

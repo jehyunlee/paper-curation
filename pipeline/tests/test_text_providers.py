@@ -19,6 +19,26 @@ class TextProviderTests(unittest.TestCase):
         return generate_structured(provider, None, "system", "prompt", {"type": "object"},
                                    capability="summary", max_output_tokens=7)
 
+    def test_subscription_answers_text_tasks_without_api_credentials(self):
+        from lib import text_providers
+        schema = {"type": "object", "properties": {"ok": {"type": "boolean"}},
+                  "required": ["ok"], "additionalProperties": False}
+        ref = text_providers.SUBSCRIPTION_REF
+        with patch("lib.claude_subscription.generate", return_value={"ok": True}) as cli, \
+                patch("lib.text_providers._credential") as key:
+            for capability in ("summary", "chat", "comparison"):
+                result = generate_structured("anthropic", None, "system", "prompt", schema,
+                                             capability=capability, max_output_tokens=7,
+                                             credential_ref=ref)
+                self.assertEqual(result["model"], text_providers.SUBSCRIPTION_MODEL)
+            with self.assertRaises(ProviderSelectionError):
+                generate_structured("openai", None, "system", "prompt", schema, capability="summary",
+                                    max_output_tokens=7, credential_ref=ref)
+        key.assert_not_called()
+        self.assertEqual(cli.call_count, 3)
+        from lib import claude_subscription
+        self.assertEqual(claude_subscription.MODEL, text_providers.SUBSCRIPTION_MODEL)
+
     def test_cloud_clients_disable_implicit_retries_and_bound_output(self):
         anthropic_client = unittest.mock.Mock()
         anthropic_client.return_value.messages.create.return_value = SimpleNamespace(
@@ -33,7 +53,7 @@ class TextProviderTests(unittest.TestCase):
         google_client.return_value.models.generate_content.return_value = SimpleNamespace(
             text='{"ok": true}', candidates=[], usage_metadata=SimpleNamespace(
                 prompt_token_count=1, candidates_token_count=2))
-        anthropic = SimpleNamespace(Anthropic=anthropic_client)
+        anthropic = SimpleNamespace(Anthropic=anthropic_client, transform_schema=lambda schema: schema)
         openai = SimpleNamespace(OpenAI=openai_client)
         retry_options = unittest.mock.Mock()
         http_options = unittest.mock.Mock()
@@ -52,6 +72,9 @@ class TextProviderTests(unittest.TestCase):
         self.assertEqual(anthropic_client.call_args.kwargs["max_retries"], 0)
         self.assertEqual(openai_client.call_args.kwargs["max_retries"], 0)
         self.assertEqual(anthropic_client.return_value.messages.create.call_args.kwargs["max_tokens"], 7)
+        # Forced tool use is strict, so the grammar keeps every required field.
+        tool, = anthropic_client.return_value.messages.create.call_args.kwargs["tools"]
+        self.assertIs(tool["strict"], True)
         self.assertEqual(openai_client.return_value.chat.completions.create.call_args.kwargs["max_completion_tokens"], 7)
         # Gemini bills thinking inside max_output_tokens; the visible cap rides on top.
         from lib.text_providers import REASONING_ALLOWANCE, output_token_bound

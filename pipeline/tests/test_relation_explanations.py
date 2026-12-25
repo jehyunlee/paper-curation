@@ -56,6 +56,12 @@ class RelationExplanationTests(unittest.TestCase):
         paths = patch.multiple(explanations, PAPERS_DIR=self.papers, CACHE_DIR=self.cache)
         paths.start()
         self.addCleanup(paths.stop)
+        # The developer's config.json must not decide which credential a test sees.
+        self.config = {}
+        config = patch("config_loader.load_config", side_effect=lambda: self.config)
+        config.start()
+        self.addCleanup(config.stop)
+        self.addCleanup(explanations.use_credential, None)
         self.payload = {"forward_relation": "alternative", "forward_reason": FORWARD_REASON,
                         "reverse_relation": "alternative", "reverse_reason": REVERSE_REASON}
         provider = patch.object(text_providers, "generate_structured", side_effect=self._generate)
@@ -85,6 +91,46 @@ class RelationExplanationTests(unittest.TestCase):
             with self.assertRaises(explanations.UnexplainablePair):
                 self._explain()
             self.assertEqual(generate.call_count, 2)
+
+    # --- credential selection ----------------------------------------------
+
+    def test_subscription_uses_its_model_and_reuses_api_explanations(self):
+        api = self._explain()
+        self.assertEqual(self.generate.call_count, 1)
+        explanations.use_credential(text_providers.SUBSCRIPTION_REF)
+        self.assertEqual(explanations.selection()["cost_class"], "subscription")
+        # The pair already explained with the API key is served, not re-sent.
+        self.assertEqual(self._explain()["reason"], api["reason"])
+        self.assertEqual(self.generate.call_count, 1)
+        for path in self._cache_paths():
+            path.unlink()
+        self._explain()
+        self.assertEqual(self.generate.call_count, 2)
+        self.assertEqual(self.generate.call_args.args[1], text_providers.SUBSCRIPTION_MODEL)
+        self.assertEqual(self.generate.call_args.kwargs["credential_ref"], text_providers.SUBSCRIPTION_REF)
+        # And the other way round: a pair explained on the subscription is not
+        # bought again when the batch scripts run on the API key.
+        explanations.use_credential(explanations.API_CREDENTIAL_REF)
+        self.assertEqual(self._explain()["model"], text_providers.SUBSCRIPTION_MODEL)
+        self.assertEqual(self.generate.call_count, 2)
+        with self.assertRaises(explanations.RelationExplanationError):
+            explanations.use_credential("credential:openai")
+
+    def test_config_json_selects_the_subscription_for_batch_runs(self):
+        # No caller selection: topic_modeling / rebuild_connections follow config.json.
+        self.assertEqual(explanations.selection()["cost_class"], "paid")
+        self.config = {"relation_explanations": {"credential": "claude-subscription"}}
+        self.assertEqual(explanations.selection()["credential_ref"], text_providers.SUBSCRIPTION_REF)
+        self._explain()
+        self.assertEqual(self.generate.call_args.args[1], text_providers.SUBSCRIPTION_MODEL)
+        self.assertEqual(self.generate.call_args.kwargs["credential_ref"], text_providers.SUBSCRIPTION_REF)
+        # An explicit caller choice (run_feature) beats the config default.
+        explanations.use_credential(explanations.API_CREDENTIAL_REF)
+        self.assertEqual(explanations.selection()["cost_class"], "paid")
+        explanations.use_credential(None)
+        self.config = {"relation_explanations": {"credential": "openai"}}
+        with self.assertRaises(explanations.RelationExplanationError):
+            explanations.selection()
 
     # --- summary comparison -------------------------------------------------
 
@@ -116,7 +162,9 @@ class RelationExplanationTests(unittest.TestCase):
     def test_truncation_retries_with_more_room_without_caching_partial_output(self):
         cut = text_providers.ProviderTruncatedError("truncated")
         self.generate.side_effect = [cut, cut]
-        with self.assertRaises(text_providers.ProviderTruncatedError):
+        # Still truncated with twice the room: this pair is left out of the batch
+        # (build_connections drops it) rather than failing every other pair.
+        with self.assertRaises(explanations.UnexplainablePair):
             self._explain()
         calls = self.generate.call_args_list
         self.assertEqual(len(calls), 2)

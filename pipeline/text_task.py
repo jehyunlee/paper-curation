@@ -11,7 +11,8 @@ import re
 import sys
 import unicodedata
 
-from lib.text_providers import DEFAULT_MODELS, TextProviderError, generate_structured, output_token_bound
+from lib.text_providers import (DEFAULT_MODELS, SUBSCRIPTION_REF, TextProviderError, generate_structured,
+                                model_for, output_token_bound)
 
 CLAIMS_SCHEMA = {"type": "object", "properties": {"status": {"type": "string", "enum": ["completed", "insufficient-data"]},
     "claims": {"type": "array",
@@ -35,11 +36,16 @@ def _validate(request):
         return None, _error("unsupported feature or provider")
     if provider == "local" and feature == "comparison":
         return None, _error("the local model supports summary and chat only")
-    model = request.get("model", DEFAULT_MODELS[provider])
-    if model != DEFAULT_MODELS[provider]: return None, _error("unsupported model for provider")
     reference = request.get("credential_ref")
-    if reference is not None and (provider == "local" or reference != f"credential:{provider}"):
+    subscription = reference == SUBSCRIPTION_REF
+    if reference is not None and (provider == "local" or reference != f"credential:{provider}") and not (
+            subscription and provider == "anthropic"):
         return None, _error("invalid credential_ref")
+    if subscription and (request.get("max_cost_usd") is not None or request.get("per_million_rates") is not None):
+        return None, _error("the Claude subscription has no monetary budget")
+    expected = model_for(provider, feature, reference)
+    model = request.get("model", expected)
+    if model != expected: return None, _error("unsupported model for provider")
     sources = request.get("sources")
     if not isinstance(sources, list) or not sources: return None, _error("sources are required")
     if feature == "comparison" and len(sources) < 2: return None, _error("comparison requires at least two sources")
@@ -131,8 +137,12 @@ def run(request, execute=False):
         "per_million_rates": request.get("per_million_rates"),
     })
     input_sha256 = hashlib.sha256((system + "\n" + prompt).encode()).hexdigest()
+    subscription = validated["credential_ref"] == SUBSCRIPTION_REF
     if validated["provider"] == "local":
         credential = {"configured": True, "reference": None}
+    elif subscription:
+        from lib import claude_subscription
+        credential = {"configured": claude_subscription.available(), "reference": SUBSCRIPTION_REF}
     else:
         from lib.credentials import credential_status
         status = credential_status(validated["provider"])
@@ -142,16 +152,26 @@ def run(request, execute=False):
             "cost_estimate_usd": estimate, "input_sha256": input_sha256,
             "input_token_upper_bound": input_bound,
             "credential": credential}
+    if subscription:
+        # Counted against the Claude plan's usage limits, not billed per token.
+        plan["authentication"] = "claude-subscription"
+        plan["cost_estimate_usd"] = None
+        plan["cost_class"] = "subscription"
+        plan["data_destinations"] = ["anthropic (Claude Code subscription)"]
     if budget_error:
         plan["status"] = "budget-unavailable" if "requires" in budget_error else "budget-exceeded"
         plan["error"] = {"type": "budget_error", "message": budget_error}
         return plan
     if not credential["configured"]:
-        plan["status"] = "needs-key"
-        plan["error"] = {"type": "credential_missing", "message": "selected provider credential is unavailable"}
+        if subscription:
+            plan["status"] = "needs-login"
+            plan["error"] = {"type": "login_required", "message": "Claude Code subscription login required"}
+        else:
+            plan["status"] = "needs-key"
+            plan["error"] = {"type": "credential_missing", "message": "selected provider credential is unavailable"}
         return plan
     modules = ["jsonschema"]
-    sdk = {"anthropic": "anthropic", "openai": "openai", "google": "google.genai"}.get(validated["provider"])
+    sdk = None if subscription else {"anthropic": "anthropic", "openai": "openai", "google": "google.genai"}.get(validated["provider"])
     if sdk:
         modules.append(sdk)
     missing = []

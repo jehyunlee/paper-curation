@@ -27,6 +27,35 @@ class TextTaskTests(unittest.TestCase):
         self.assertEqual(result["status"], "budget-unavailable")
         call.assert_not_called()
 
+    def test_subscription_runs_on_the_plan_without_an_api_key(self):
+        request = self.request | {"provider": "anthropic", "feature": "comparison",
+                                  "credential_ref": "credential:claude-subscription",
+                                  "sources": [{"id": "one", "title": "One", "text": "Supported fact."},
+                                              {"id": "two", "title": "Two", "text": "Other fact."}]}
+        payload = {"data": {"status": "completed", "claims": [
+            {"text": "방법론: claim", "source_id": "one", "quote": "Supported fact."}]},
+            "provider": "anthropic", "model": "claude-sonnet-5-5"}
+        with patch("lib.claude_subscription.available", return_value=True), \
+                patch("lib.credentials.credential_status") as keys, \
+                patch("text_task.generate_structured", return_value=payload) as call:
+            plan = run(request)
+            result = run(request, execute=True)
+        keys.assert_not_called()
+        self.assertEqual((plan["status"], plan["model"], plan["authentication"]),
+                         ("ready", "claude-sonnet-5-5", "claude-subscription"))
+        self.assertIsNone(plan["cost_estimate_usd"])
+        self.assertEqual(call.call_args.kwargs["credential_ref"], "credential:claude-subscription")
+        self.assertEqual(result["status"], "completed")
+
+    def test_subscription_needs_login_and_has_no_money_budget(self):
+        request = self.request | {"provider": "anthropic", "credential_ref": "credential:claude-subscription"}
+        with patch("lib.claude_subscription.available", return_value=False), \
+                patch("text_task.generate_structured") as call:
+            self.assertEqual(run(request, execute=True)["status"], "needs-login")
+            self.assertEqual(run(request | {"max_cost_usd": 1})["status"], "failed")
+            self.assertEqual(run(request | {"provider": "openai"})["status"], "failed")
+        call.assert_not_called()
+
     def test_local_zero_api_budget_needs_no_cloud_rates(self):
         result = run(self.request | {"max_cost_usd": 0})
         self.assertEqual(result["status"], "ready")

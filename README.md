@@ -52,7 +52,17 @@ SPECTER2 코사인 + 제목·저자 BM25/RRF로 로컬 검색하지만, 설명 �
 API 키나 다른 모델로 자동 전환하지 않습니다. 자체 결제 한도는 두지 않습니다.
 [Claude 구독 사용량](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan)과
 [추가 사용량 설정](https://support.claude.com/en/articles/12429409-manage-usage-credits-for-paid-claude-plans)이 적용됩니다.
-수동 리뷰 및 KG 질문의 모델 설정은 독립적입니다.
+수동 리뷰 및 KG 질문의 모델 설정은 독립적입니다. Paper Curio에서 리뷰 제공자를
+‘Claude 구독’으로 고르면 리뷰, 관련 논문 연결 설명, 논문 비교·요약도 같은 구독
+(`credential:claude-subscription`, Sonnet 5.5)으로 실행되고 API 키를 읽지 않습니다.
+배치 스크립트(`topic_modeling.py` Step 6, `rebuild_connections.py`,
+`refresh_paper_connections.py`, `classify_papers.py`)의 관련 논문 연결 설명은
+`config.json`의 `"relation_explanations": {"credential": "claude-subscription"}`로
+같은 구독에 올립니다. 이 항목이 없으면 Anthropic API 키(`claude-sonnet-5`)를 씁니다.
+한쪽에서 만든 설명은 다른 쪽에서도 캐시로 재사용합니다. 서브토픽 명명·카테고리 그룹화,
+카테고리 요약, 인사이트, 타임라인 서사는 여전히 API 키로 실행합니다.
+Claude Code는 로그인을 키체인에 `USER`별로 저장하므로 모든 호출은 실제 사용자 이름으로
+실행해 한 번의 로그인을 리뷰·KG·터미널이 공유합니다.
 
 처음 설치할 때 저장소 루트에서 Python 3.12 환경으로 다음 명령을 실행합니다.
 
@@ -86,9 +96,11 @@ KG 서버 코드를 변경했다면 대화와 초안을 저장하고
 리뷰 처리 상태는 `python pipeline/auto_review.py --status`로 확인합니다. 일시 정지는 `--pause`,
 재개는 `--enable`입니다. 처리 상태와 기준 목록은 `.cache/auto-review/`에 보존합니다.
 
-리뷰가 완료되면 로컬 인덱스와 서지 DB에 등록하고 KG를 갱신합니다. 자동 감시는
-토픽 사이트의 유료 임베딩, 배포, 이메일을 실행하지 않습니다. KG 갱신 실패는
-`kg_pending`으로 남겨 다음 주기에 갱신만 재시도합니다. 생성 중 중단 등으로
+리뷰가 완료되면 로컬 인덱스와 서지 DB에 등록한 뒤 수동 리뷰와 같은 마무리를 합니다.
+연관 논문(분류, 후보 검색, Anthropic API 키로 쓰는 관계 설명)을 계산하고, 토픽 사이트의
+화면과 검색 인덱스(검색 인덱스는 Google 임베딩 비용이 생길 수 있음), KG를 갱신합니다.
+배포와 이메일은 실행하지 않습니다. 연관 논문이나 화면 갱신이 실패하면
+`kg_pending`으로 남겨 다음 주기에 실패한 단계부터 다시 시도합니다. 생성 중 중단 등으로
 `held`에 표시된 논문은 원인 확인 후 `python pipeline/auto_review.py --retry ITEM_KEY`로
 다시 대기열에 넣습니다. 이때 구독 사용량이 다시 차감될 수 있습니다.
 

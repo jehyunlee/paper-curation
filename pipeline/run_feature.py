@@ -87,7 +87,11 @@ def _validate(feature: dict, request: Any) -> dict:
         raise FeatureBlocked("failed", "provider is not supported for this capability")
     selected = provider or next(iter(feature["supported_providers"]), None)
     reference = request.get("credential_ref")
-    if reference is not None and (selected is None or selected == "local" or reference != f"credential:{selected}"):
+    from lib.text_providers import SUBSCRIPTION_REF
+    subscription = (reference == SUBSCRIPTION_REF and selected == "anthropic"
+                    and feature["id"] in TEXT_FEATURES | {"review", "related-papers"})
+    if reference is not None and not subscription and (
+            selected is None or selected == "local" or reference != f"credential:{selected}"):
         raise FeatureBlocked("failed", "invalid credential reference")
     budget = request.get("budget")
     if budget is not None:
@@ -190,6 +194,9 @@ def _preflight(feature: dict, request: dict, params: dict) -> dict:
         plan["steps"] = [f"{params['operation']}:{'bm25' if feature_id == 'keyword-search' else 'hybrid'}"]
     elif feature_id == "related-papers":
         from refresh_paper_connections import plan_connections
+        from lib import relation_explanations
+        from lib.text_providers import SUBSCRIPTION_REF
+        relation_explanations.use_credential(request.get("credential_ref"))
         try:
             details = plan_connections(params["slug"])
         except ValueError as exc:
@@ -197,9 +204,16 @@ def _preflight(feature: dict, request: dict, params: dict) -> dict:
         plan.update(details)
         plan["model"] = details["explanation"]["model"]
         plan["steps"] = [*plan["steps"], "explain_related_papers"]
-        plan["cost"] = {"status": "unknown", "cost_class": "paid"}
-        if importlib.util.find_spec("anthropic") is None:
-            raise FeatureBlocked("needs-runtime", "Anthropic SDK is required for related-paper explanations")
+        if request.get("credential_ref") == SUBSCRIPTION_REF:
+            from lib import claude_subscription
+            plan["cost"] = {"status": "subscription", "cost_class": "subscription"}
+            plan["authentication"] = "claude-subscription"
+            if not claude_subscription.available():
+                raise FeatureBlocked("needs-login", "Claude Code subscription login required")
+        else:
+            plan["cost"] = {"status": "unknown", "cost_class": "paid"}
+            if importlib.util.find_spec("anthropic") is None:
+                raise FeatureBlocked("needs-runtime", "Anthropic SDK is required for related-paper explanations")
     elif feature_id == "extract":
         pdf, output = Path(params["pdf_path"]), Path(params["output_dir"])
         if not pdf.is_absolute() or not output.is_absolute():
@@ -274,7 +288,8 @@ def _preflight(feature: dict, request: dict, params: dict) -> dict:
             raise FeatureBlocked("needs-runtime", "Node.js and Git are required for publication")
         _require_file(ROOT / "docs" / params["topic"] / "index.html", "topic HTML")
         _credential("cloudflare-account")
-    if provider:
+    from lib.text_providers import SUBSCRIPTION_REF
+    if provider and request.get("credential_ref") != SUBSCRIPTION_REF:
         _credential(provider, request.get("credential_ref"))
     return plan
 
@@ -342,6 +357,8 @@ def _execute(feature: dict, params: dict) -> dict:
     pipe = ROOT / "pipeline"
     if feature_id == "related-papers":
         from refresh_paper_connections import refresh_connections
+        from lib import relation_explanations
+        relation_explanations.use_credential(params.get("_credential_ref"))
         from classify_papers import BundleError
         # The shared stage owns its writer lease for both CLI and Curio calls.
         try:
@@ -481,7 +498,7 @@ def run_request(payload: Any, *, execute: bool = False) -> dict[str, Any]:
         else:
             lease = contextlib.nullcontext()
         with lease, _safe_output():
-            result = _execute(feature, params)
+            result = _execute(feature, {**params, "_credential_ref": payload.get("credential_ref")})
         return {**plan, "status": "completed", **result}
     except FeatureBlocked as exc:
         return _result(feature_id, exc.status, error=str(exc))

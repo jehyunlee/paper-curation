@@ -30,6 +30,15 @@ CACHE_DIR = PROJECT_ROOT / ".cache" / "relation_explanations"
 PROMPT_VERSION = "paper-summary-comparison-v3"
 GROUNDED_PROMPT_VERSION = "paper-comparison-v5"   # read-only: cached explanations
 PROVIDER = "anthropic"
+API_CREDENTIAL_REF = f"credential:{PROVIDER}"
+# credential:anthropic (API key) or the Claude Code subscription; one process,
+# one selection. A caller (run_feature) may set it explicitly; otherwise the
+# batch scripts (topic_modeling, rebuild/refresh connections, classify) take
+# config.json "relation_explanations": {"credential": "claude-subscription"},
+# the API key when that section is absent.
+_credential_ref: str | None = None
+_CONFIG_CREDENTIALS = {"anthropic": API_CREDENTIAL_REF,
+                       "claude-subscription": text_providers.SUBSCRIPTION_REF}
 RELATIONS = ("alternative", "foundation", "extension", "application", "counterpoint")
 MAX_CONTEXT_CHARS = 24000          # grounded cache identity only
 MAX_ORIGINALITY_CHARS = 1200
@@ -411,6 +420,44 @@ def _give_up(cache: Path, identity: dict, reason: str, data=None):
     raise UnexplainablePair(reason)
 
 
+def configured_credential() -> str:
+    """The credential config.json names for explanations (API key by default)."""
+    from config_loader import load_config
+    section = load_config().get("relation_explanations") or {}
+    name = section.get("credential", "anthropic") if isinstance(section, dict) else "anthropic"
+    try:
+        return _CONFIG_CREDENTIALS[name]
+    except KeyError:
+        raise RelationExplanationError(
+            f"config.json relation_explanations.credential must be one of "
+            f"{', '.join(_CONFIG_CREDENTIALS)}, not {name!r}") from None
+
+
+def use_credential(credential_ref: str | None) -> None:
+    """Select the API key or the Claude subscription; None returns to the config default."""
+    global _credential_ref
+    if credential_ref is not None and credential_ref not in _CONFIG_CREDENTIALS.values():
+        raise RelationExplanationError("unsupported credential for relation explanations")
+    _credential_ref = credential_ref
+
+
+def credential_ref() -> str:
+    return _credential_ref or configured_credential()
+
+
+def _model() -> str:
+    return text_providers.model_for(PROVIDER, "comparison", credential_ref())
+
+
+def selection() -> dict:
+    ref = credential_ref()
+    subscription = ref == text_providers.SUBSCRIPTION_REF
+    return {"provider": PROVIDER, "model": _model(),
+            "transmission": "paper summaries for selected pairs and existing retrieval-backed incoming pairs",
+            "credential_ref": ref,
+            "cost_class": "subscription" if subscription else "paid"}
+
+
 def explain_pair(source: dict, target: dict) -> dict:
     """Return a forward explanation and its independently worded reverse.
 
@@ -434,11 +481,19 @@ def explain_pair(source: dict, target: dict) -> dict:
     swapped = left["slug"] > right["slug"]
     if swapped:
         left, right = right, left
-    model = text_providers.DEFAULT_MODELS[PROVIDER]
+    model = _model()
     if not isinstance(model, str) or not model.strip():
         raise RelationExplanationError("comparison explanation requires a model")
+    # The API key and the subscription are two ways of paying for the same
+    # Sonnet explanation; a pair cached under either is served to the other
+    # rather than paid for again.
+    alternates = [m for m in (text_providers.DEFAULT_MODELS[PROVIDER], text_providers.SUBSCRIPTION_MODEL)
+                  if m != model]
 
     found = _grounded_cached(left, right, model)
+    for other in alternates:
+        if found is None:
+            found = _grounded_cached(left, right, other)
     if found is None:
         public = ("slug", "title", "date", "authors", "fields", "essence", "originality")
         context = {"source": {k: left[k] for k in public}, "target": {k: right[k] for k in public}}
@@ -448,6 +503,12 @@ def explain_pair(source: dict, target: dict) -> dict:
                     "provider": PROVIDER, "model": model, "prompt_version": PROMPT_VERSION,
                     "prompt_sha256": _sha256((SYSTEM_PROMPT + "\n" + prompt).encode("utf-8"))}
         cache = _cache_path(identity)
+        if not cache.exists():
+            for other in alternates:
+                other_identity = {**identity, "model": other}
+                if _cache_path(other_identity).exists():
+                    identity, model, cache = other_identity, other, _cache_path(other_identity)
+                    break
         cached = cache.exists()
         result = _read_cache(cache, identity) if cached else None
         request_prompt = prompt
@@ -458,10 +519,13 @@ def explain_pair(source: dict, target: dict) -> dict:
                     result = text_providers.generate_structured(
                         PROVIDER, model, SYSTEM_PROMPT, request_prompt, EXPLANATION_SCHEMA,
                         capability="comparison", max_output_tokens=output_tokens,
-                        credential_ref=f"credential:{PROVIDER}")
-                except text_providers.ProviderTruncatedError:
+                        credential_ref=credential_ref())
+                except text_providers.ProviderTruncatedError as exc:
+                    # A pair the model cannot finish within twice the budget is
+                    # left out of this batch (nothing cached, so a later run
+                    # tries again) instead of aborting thousands of other pairs.
                     if attempt == 1:
-                        raise
+                        raise UnexplainablePair(f"truncated: {exc}") from exc
                     output_tokens *= 2
                     continue
                 except text_providers.ProviderSchemaError as exc:

@@ -157,6 +157,36 @@ class FeatureRunnerTests(unittest.TestCase):
         execute.assert_called_once_with(self.paper.name, views=True)
         child.assert_not_called()
 
+    def test_related_on_the_claude_subscription_reads_no_api_key(self):
+        from lib import relation_explanations
+        self.addCleanup(relation_explanations.use_credential, None)
+        request = self.request("related-papers", slug=self.paper.name)
+        request.update(provider="anthropic", credential_ref="credential:claude-subscription")
+        seen = []
+
+        def connect(slug, views):
+            seen.append(relation_explanations.selection())
+            return {"outputs": ["index.html"], "related_count": 3}
+        with patch("refresh_paper_connections.plan_connections",
+                   side_effect=lambda slug: {**self.related_plan,
+                                             "explanation": relation_explanations.selection()}), \
+             patch("refresh_paper_connections.refresh_connections", side_effect=connect), \
+             patch("lib.claude_subscription.available", return_value=True), \
+             patch.object(runner, "_credential") as credential:
+            result = runner.run_request(request, execute=True)
+        self.assertEqual(result["status"], "completed", result)
+        self.assertEqual(result["model"], "claude-sonnet-5-5")
+        self.assertEqual(result["cost"], {"status": "subscription", "cost_class": "subscription"})
+        self.assertEqual(seen[0]["credential_ref"], "credential:claude-subscription")
+        credential.assert_not_called()
+        with patch("refresh_paper_connections.plan_connections", return_value=self.related_plan), \
+             patch("lib.claude_subscription.available", return_value=False):
+            self.assertEqual(runner.run_request(request)["status"], "needs-login")
+        # The subscription is Anthropic-only and not a credential for other features.
+        other = self.request("related-papers", slug=self.paper.name) | {
+            "provider": "openai", "credential_ref": "credential:claude-subscription"}
+        self.assertEqual(runner.run_request(other)["status"], "failed")
+
     def test_related_invalid_paths_and_unsupported_controls_block_before_planning(self):
         request = self.request("related-papers", slug=self.paper.name)
         invalid = [
