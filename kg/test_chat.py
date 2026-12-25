@@ -91,6 +91,24 @@ class FakeRuntime:
             {"text": "이 범위의 그래프 집계입니다.", "source_id": "G1", "quote": '"논문 수": '}]}}
 
 
+class ProseTests(unittest.TestCase):
+    def test_adjacent_prose_preserves_evidence_and_source_boundaries(self):
+        from kg.answer_views import prose_paragraphs
+        sources = [dict(id="G2", title="Long title"), dict(id="G3", title="Other")]
+        claims = [dict(source_id=sid, text=text, quote="원문") for sid, text in [
+            ("G2", "Long title 연구는 자료를 모았습니다."),
+            ("G2", "Long title 연구는 패턴을 분석했습니다."),
+            ("G2", "다만 표본이 작습니다."),
+            ("G3", "별도 자료를 검토했습니다."),
+            ("G3", "**결과**\n표본이 작습니다."),
+            ("G3", "차이를 확인했습니다.")]]
+        self.assertEqual(prose_paragraphs(claims, sources), [
+            "Long title 연구는 자료를 모았습니다. 패턴을 분석했습니다. [G2]",
+            "다만 표본이 작습니다. [G2]", "별도 자료를 검토했습니다. [G3]",
+            "**결과**\n표본이 작습니다. [G3]", "차이를 확인했습니다. [G3]"])
+        self.assertEqual(claims[1]["text"], "Long title 연구는 패턴을 분석했습니다.")
+
+
 class ChatTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()

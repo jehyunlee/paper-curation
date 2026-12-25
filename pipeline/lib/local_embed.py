@@ -50,6 +50,22 @@ def local_model_available(model: str = LOCAL_EMBED_MODEL, *, timeout: float = 3)
     return any(isinstance(m, dict) and m.get("name") == model for m in models or [])
 
 
+def unload_for_generation() -> bool:
+    """Evict only our resident embedding model after oMLX refuses a load."""
+    try:
+        url = ollama_url()
+        with urlopen(url + "/api/ps", timeout=3) as response:
+            models = json.load(response)["models"]
+        if not any(m["name"] == LOCAL_EMBED_MODEL for m in models):
+            return False
+        body = json.dumps({"model": LOCAL_EMBED_MODEL, "keep_alive": 0, "stream": False}).encode()
+        request = Request(url + "/api/generate", data=body, headers={"Content-Type": "application/json"})
+        with urlopen(request, timeout=10) as response:
+            return json.load(response)["done_reason"] == "unload"
+    except (OSError, ValueError, KeyError, TypeError, LocalEmbedError):
+        return False
+
+
 def query_text(question: str) -> str:
     """Wrap a reader question in the Qwen3-Embedding query instruction."""
     return f"Instruct: {QUERY_INSTRUCTION}\nQuery: {question}"

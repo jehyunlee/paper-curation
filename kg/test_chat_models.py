@@ -11,6 +11,7 @@ import warnings
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 
 from kg import chat_models as models
 
@@ -42,6 +43,28 @@ class AdapterTests(unittest.TestCase):
 
     def reply(self):
         return {"status": "completed", "claims": [{"text": "One paper.", "source_id": "G1", "quote": "One paper."}]}
+
+    def test_local_memory_retry_only_after_eviction(self):
+        from io import BytesIO
+        request = self.request("local", effort="none")
+        def failure(code):
+            return HTTPError("http://localhost", code, "PRIVATE", {}, None)
+        reply = {"choices": [{"message": {"content": json.dumps(self.reply())}}]}
+        with patch("lib.local_embed.unload_for_generation", return_value=True) as unload, \
+             patch("lib.local_llm.open_chat", side_effect=[failure(507), BytesIO(json.dumps(reply).encode())]) as call:
+            self.assertEqual(models._local(request, "s", "u", {}), self.reply())
+            unload.assert_called_once_with()
+            self.assertEqual(call.call_args_list[0], call.call_args_list[1])
+        for code, freed, calls in [(401, True, 1), (507, False, 1), (507, True, 2)]:
+            with patch("lib.local_embed.unload_for_generation", return_value=freed) as unload, \
+                 patch("lib.local_llm.open_chat", side_effect=failure(code)) as call, \
+                 self.assertRaises(HTTPError) as raised:
+                models._local(request, "s", "u", {})
+            self.assertEqual(call.call_count, calls)
+            self.assertEqual(unload.call_count, int(code == 507))
+            message = models._diagnostic_error_message(raised.exception, "generation", "id", logged=True)
+            self.assertNotIn("PRIVATE", message)
+            self.assertEqual("local_memory_limit" in message, code == 507)
 
     def test_execute_logs_allowlisted_sdk_status_and_safe_landscape_batch(self):
         self.exhaust_subscription()

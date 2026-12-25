@@ -372,6 +372,8 @@ const live=survey || compare || landscape || process.argv.includes('--live-local
       assert.equal(requests[1].history[1].role,'assistant');
       // A pending overview answer stays with overview even after changing graph modes.
       holdNext=true;await ask('연결도 설명해 줘.');
+      // The answer timer starts only after the graph freshness check.
+      await ticking.waitFor({state:'visible'});
       assert.equal(await ticking.count(),1);
       await page.click('#filtersOpen');await page.click('[data-mode="geography"]');await ready();
       assert.equal(await page.locator('.chat-message').count(),0);

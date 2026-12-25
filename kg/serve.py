@@ -18,7 +18,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from urllib.request import urlopen
 
 try:  # Module tests and the double-click script both use this entrypoint.
-    from . import answer_service, chat_files, paper_refs, snapshots, feedback, peer_bridge
+    from . import answer_service, chat_files, paper_refs, snapshots, feedback, peer_bridge, refresh
     from .report_bridge import (
         DEFAULT_UPSTREAM, MAX_REQUEST_BYTES, BridgeResponse, ReportBridge, json_error,
         request_origin_error, route_error, trusted_host,
@@ -31,6 +31,7 @@ except ImportError:
     import chat_files
     import paper_refs
     import peer_bridge
+    import refresh
     import snapshots
     from report_bridge import (
         DEFAULT_UPSTREAM, MAX_REQUEST_BYTES, BridgeResponse, ReportBridge, json_error,
@@ -274,6 +275,7 @@ class KnowledgeGraphHandler(SimpleHTTPRequestHandler):
 
     def do_POST(self):
         is_peer = self.path == peer_bridge.ROUTE
+        is_refresh = self.path == refresh.ROUTE
         is_files = self.path.startswith("/api/chat/files")
         is_chat = self.path.startswith("/api/chat")
         is_output = self.path in answer_service.ROUTES
@@ -286,7 +288,11 @@ class KnowledgeGraphHandler(SimpleHTTPRequestHandler):
             if not self.headers.get("Origin") and self.headers.get("Sec-Fetch-Site") != "same-origin":
                 error = json_error(403, "KG 대화창에서만 평가할 수 있습니다.")
         if not error and not is_output:
-            if is_peer:
+            if is_refresh:
+                limit = 64
+                if not self.headers.get("Origin"):
+                    error = json_error(403, "이 컴퓨터의 KG 화면에서 그래프를 갱신해 주세요.")
+            elif is_peer:
                 limit = 64
                 if not self.headers.get("Origin"):
                     error = json_error(403, "이 컴퓨터의 KG 화면에서 동기화를 시작해 주세요.")
@@ -326,6 +332,13 @@ class KnowledgeGraphHandler(SimpleHTTPRequestHandler):
         self.close_connection = True
         if error:
             response = error
+        elif is_refresh:
+            if json.loads(body):
+                response = json_error(400, "그래프 갱신 요청에는 별도 설정을 보낼 수 없습니다.")
+            else:
+                status, payload = self.server.refresh.request()
+                response = BridgeResponse(status, json.dumps(payload, ensure_ascii=False).encode(),
+                                          {"Content-Type": "application/json; charset=utf-8"})
         elif is_peer:
             response = (json_error(400, "동기화 요청에는 별도 설정을 보낼 수 없습니다.") if json.loads(body)
                         else self._peer_response(start=True))
@@ -505,6 +518,7 @@ def create_server(port: int = 8888, *, kg_root=KG_ROOT, papers_root=PAPERS_ROOT,
                       report_bridge=bridge, chat_service=chat_service)
     server = KnowledgeGraphServer(("127.0.0.1", port), handler)
     server.peer = peer_bridge.PeerBridge()
+    server.refresh = refresh.RefreshService(kg_root, papers_root)
     server.chat_service = chat_service
     server.outputs = answer_service.AnswerService(papers_root=Path(papers_root).resolve())
     return server

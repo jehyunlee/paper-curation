@@ -16,6 +16,9 @@
   // What the user dialled in per provider, kept for this tab only. The server re-checks every value.
   let settingsMemory = (() => { try { return JSON.parse(sessionStorage.getItem(SETTINGS_STORAGE_KEY)) || {}; } catch (_) { return {}; } })();
   let context = window.PaperKG?.getContext() || {mode:'overview',topic:null,ready:false,label:'전체 관계'};
+  // A validated in-place refresh keeps the same tabs and attachment buckets.
+  // Any other graph switch starts a separate set of conversations.
+  let conversationRoot = context.snapshot_id;
   let activeKey = keyFor(context);
   let configuration = null;
   let checking = false;
@@ -95,7 +98,7 @@
   }
   function keyFor(scope) {
     const view=scope.mode === 'topic' ? `topic:${scope.topic}` : scope.mode;
-    return scope.snapshot_id ? `${scope.snapshot_id}:${view}` : view;
+    return conversationRoot ? `${conversationRoot}:${view}` : view;
   }
   const nodeID=/^n(?:\d+|[a-f0-9]{20})$/;
   function thread(key=activeKey) {
@@ -248,13 +251,13 @@
     $('#chatQuestion').disabled = working;
     web.disabled=working;
     $('#chatTopicButton').disabled=working || !context.ready;
-    $('#chatPending').hidden = !pending;
+    $('#chatPending').hidden = !pending && !preparing?.progress;
     const route=pending?.message.plan?.route;
-    $('#chatPending > span:nth-child(2)').textContent = pending?.key === activeKey
+    $('#chatPending > span:nth-child(2)').textContent = preparing?.progress || (pending?.key === activeKey
       ? (!route ? '질문과 찾은 근거를 검토해 답변 계획을 세우고 있습니다.'
         : route==='research-landscape' ? '계획에 따라 논문과 리뷰를 검토하고 있습니다. 흐름별 분석은 몇 분 걸릴 수 있습니다.'
         : '계획에 따라 그래프 근거를 모으고 답변을 작성하고 있습니다.')
-      : '이전 그래프의 답변을 작성하고 있습니다. 해당 그래프로 돌아가면 확인할 수 있습니다.';
+      : '이전 그래프의 답변을 작성하고 있습니다. 해당 그래프로 돌아가면 확인할 수 있습니다.');
     $('#chatProvider').disabled = !configuration?.providers?.length || working || checking;
     $('#chatEffort').disabled = !provider?.available || !effortSpec(provider).options?.length || working || checking;
     $('#chatTokens').disabled = !provider?.available || !manualTokens(provider) || working || checking;
@@ -315,9 +318,23 @@
     }
     if($('#chatMessages .chat-search-only'))renderMessages();
   }
-  function updateContext(next) {
+  function updateContext({refreshFrom,...next}) {
     const switched=next.snapshot_id !== context.snapshot_id;
-    if (switched) stopWaiting();
+    const refreshed=Boolean(refreshFrom && refreshFrom===context.snapshot_id && preparing &&
+      next.ready && next.mode===context.mode && next.topic===context.topic && next.selected_id===context.selected_id);
+    if (switched && refreshed) {
+      for (const previous of threads.values()) {
+        for (const turn of previous.messages) turn.archived=true;
+        delete previous.continuationId;
+        delete previous.deepen;
+        delete previous.highlight;
+      }
+    } else if (switched) {
+      stopWaiting();
+      conversationRoot=next.snapshot_id;
+    } else if (preparing && (!next.ready || keyFor(next)!==activeKey || next.selected_id!==context.selected_id)) {
+      stopWaiting();
+    }
     thread().draft = $('#chatQuestion').value;
     const nextKey = keyFor(next);
     if(nextKey!==activeKey || next.selected_id!==context.selected_id)clearCandidates();
@@ -335,7 +352,10 @@
     $('#chatScope').textContent = context.label || '그래프 확인 중…';
     $('#chatSelection').hidden = !context.selected_id;
     $('#chatSelectedLabel').textContent = context.selected_label || '';
-    if (changed) {
+    if (switched && refreshed) {
+      hideTopics();
+      renderMessages();
+    } else if (changed) {
       delete thread().continuationId;
       clearOptions(); $('#chatQuestion').value = thread().draft; renderMessages();
     }
@@ -587,6 +607,13 @@
       if (message.scope.selected_label) box.append(element('div','chat-message-scope',`선택 노드 · ${message.scope.selected_label}`));
       return box;
     }
+    if (message.archived) {
+      // Read-only transcript. Old evidence buttons, graph highlights, figure
+      // generation and follow-up handles must not act on the replacement KG.
+      box.append(element('div','chat-message-scope','갱신 전 답변 · 새 질문에 이전 대화는 전달되지 않습니다. 필요한 맥락은 질문에 포함해 주세요.'),
+        element('div','chat-text',message.content));
+      return box;
+    }
     if(message.verificationNotice)box.append(element('aside','answer-verification-notice',message.verificationNotice));
     if(message.scopeNote) box.append(appliedScope(message.scopeNote));
     else if(message.filterLabel && !message.readingScope) box.append(element('p','chat-filter-label',message.filterLabel));
@@ -807,7 +834,7 @@
     }
     for (const message of items) {
       messages.append(messageView(message));
-      if (message.plan) messages.append(planView(message));
+      if (message.plan && !message.archived) messages.append(planView(message));
     }
     if (pending?.key===activeKey && pending.preview) messages.append(pending.preview);
     if(searchOnly) {
@@ -929,6 +956,13 @@
     }
   }
   function stopWaiting() {
+    if (preparing) {
+      const request=preparing;
+      preparing=null;
+      request.controller.abort();
+      thread(request.key).error='질문 전송을 중지했습니다. 그래프 갱신은 서버에서 계속될 수 있습니다.';
+      controls();
+    }
     if (!pending) return;
     const request=pending;
     clearInterval(request.clock);
@@ -941,27 +975,52 @@
     if (request.key===activeKey) {$('#chatQuestion').value=previous.draft;renderMessages();}
     controls();
   }
+  async function prepare(reload=false) {
+    if (pending || preparing || files.busy()) throw new Error('진행 중인 작업이 끝나면 다시 시도해 주세요.');
+    const scope=context, key=activeKey, current=thread();
+    const job={key,controller:new AbortController()};
+    preparing=job;
+    current.error='';
+    controls();
+    try {
+      let attached;
+      if (!reload) {
+        attached=await files.prepare(input.value.trim(),key);
+        if (job!==preparing || key!==activeKey) return;
+        input.value=current.draft=attached.question;
+      }
+      const follow=current.deepen;
+      if (window.PaperKG.ensureFresh) {
+        await window.PaperKG.ensureFresh({scope,reload,signal:job.controller.signal,question:attached?.question,
+          progress(text){job.progress=text;controls();}});
+      }
+      if (job!==preparing || key!==activeKey || current!==thread()) return;
+      if (!reload && (!context.ready || attached.question!==input.value))
+        throw new Error('대화 기준이나 질문이 바뀌었습니다. 확인한 뒤 다시 보내 주세요.');
+      if (!reload && scope.snapshot_id!==context.snapshot_id && (follow || current.messages.length))
+        throw new Error('그래프를 갱신했습니다. 이전 대화는 새 답변에 전달되지 않습니다. 필요한 맥락을 질문에 넣고 다시 보내 주세요.');
+      return attached;
+    } catch (error) {
+      if (job!==preparing) return;
+      current.error=error.message;
+      if (reload) throw error;
+    } finally {
+      if (job===preparing) {preparing=null;controls();}
+    }
+  }
+  window.KGChatReload=()=>prepare(true);
   async function send(event, evidenceOnly=false) {
     event.preventDefault();
     if ($('#chatSend').disabled) return;
-    let question=$('#chatQuestion').value.trim();
-    if (!question) return;
+    if (!input.value.trim()) return;
     clearCandidates();
     const current=thread(), key=activeKey;
     const provider=evidenceOnly ? null : selectedProvider(), chosen=chosenSettings(provider);
-    const preparation={key};preparing=preparation;controls();
-    let attached;
-    try {
-      attached=await files.prepare(question,key);
-      if(preparing!==preparation)return;
-      question=attached.question;current.draft=question;
-      if(key!==activeKey)return;
-      $('#chatQuestion').value=question;
-    } catch(error) {
-      if(preparing===preparation){current.error=error.message;if(key===activeKey)controls();}
-      return;
-    } finally {if(preparing===preparation){preparing=null;controls();}}
-    const history=current.messages.filter(item=>!item.localOnly).slice(-8).map(message=>({role:message.role,content:(message.role==='user' && message.scope.selected_label ? `[당시 선택 노드: ${message.scope.selected_label}]\n` : '')+message.content.slice(0,2500)}));
+    const attached=await prepare();
+    if (!attached || key!==activeKey || current!==thread()) return;
+    const question=attached.question;
+    const history=current.messages.filter(item=>!item.localOnly && !item.archived && item.scope.snapshot_id===context.snapshot_id)
+      .slice(-8).map(message=>({role:message.role,content:(message.role==='user' && message.scope.selected_label ? `[당시 선택 노드: ${message.scope.selected_label}]\n` : '')+message.content.slice(0,2500)}));
     const search=web.checked;
     const follow=provider?.available && !search && !attached.ids.length && current.deepen &&
       question.startsWith(current.deepen.original+'\n\n') ? current.deepen : null;
@@ -1123,8 +1182,7 @@
   $('#chatStop').onclick=stopWaiting;
   $('#chatNew').onclick=()=>{
     clearOptions();
-    if(preparing?.key===activeKey)preparing=null;
-    if (pending?.key===activeKey) stopWaiting();
+    if(preparing?.key===activeKey || pending?.key===activeKey) stopWaiting();
     files.clear();
     threads.set(activeKey,{messages:[],draft:'',error:''});$('#chatQuestion').value='';renderMessages();controls();$('#chatQuestion').focus();
   };

@@ -31,6 +31,33 @@ _KOREAN_CAUSE = re.compile(r"^(.{1,36}?)(?:이|가|은|는)\s+(.{1,36}?)(?:을|�
                            r"(?:직접\s*)?(?:유발|초래|야기|촉진|증가시|감소시|영향을\s*미)")
 
 
+def prose_paragraphs(claims, sources):
+    """Group adjacent verified prose without changing the evidence or structured rows."""
+    titles = {s["id"]: s.get("title", "").strip() for s in sources}
+    paragraphs = []
+    previous = None
+    count = 0
+    for claim in claims:
+        sid = claim["source_id"]
+        text = claim["text"].strip()
+        marker = f" [{sid}]"
+        prose = (text.endswith((".", "?", "!")) and not text.startswith(("*", "-", "#", ">"))
+                 and not re.search(r"\n|\||→| — |^\d+[.)]\s", text))
+        if prose and previous == sid:
+            title = titles.get(sid)
+            if title and text.startswith(title + " 연구는 "):
+                text = text.removeprefix(title + " 연구는 ")
+            if count < 3 and len(paragraphs[-1]) + len(text) < 360 and not text.startswith(
+                    ("다만", "그러나", "반면", "한편", "하지만")):
+                paragraphs[-1] = paragraphs[-1].removesuffix(marker) + " " + text + marker
+                count += 1
+                continue
+        paragraphs.append(text + marker)
+        previous = sid if prose else None
+        count = 1
+    return paragraphs
+
+
 def _date(value):
     m = _DATE.search(str(value))
     if not m:

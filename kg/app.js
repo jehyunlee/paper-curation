@@ -1,4 +1,4 @@
-/* Independent Paper Curation explorer. All queries are against local read-only assets. */
+/* Independent Paper Curation explorer. Only the local server publishes graph updates. */
 (() => {
   'use strict';
   const $ = s => document.querySelector(s);
@@ -190,13 +190,17 @@
       label:state.mode === 'topic' ? `${state.topic} · 토픽` : state.mode === 'geography' ? '국가·기관' : '전체 관계',
       inspect:state.inspect, ready:!state.loading && Boolean(state.idx)};
   }
-  function notifyContext() { window.dispatchEvent(new CustomEvent('kg:context', {detail:chatContext()})); }
+  function notifyContext(refreshFrom) {
+    const detail=chatContext();
+    if (refreshFrom) detail.refreshFrom=refreshFrom;
+    window.dispatchEvent(new CustomEvent('kg:context', {detail}));
+  }
   // Expose context and explicit navigation, never the mutable graph state.
   function relatedPapers(query) {
     if (state.loading || !state.idx || !query?.snapshot_id || query.snapshot_id !== state.catalog?.snapshot_id) return [];
     return KGModel.relatedPapers(state.idx, query, state);
   }
-  window.PaperKG = Object.freeze({getContext:chatContext, displayReferences, showNodePanel, relatedPapers, async reveal({mode, topic, node_id, snapshot_id}) {
+  window.PaperKG = Object.freeze({getContext:chatContext, ensureFresh, displayReferences, showNodePanel, relatedPapers, async reveal({mode, topic, node_id, snapshot_id}) {
     if (!state.catalog || snapshot_id !== state.catalog.snapshot_id || !['overview','geography','topic'].includes(mode)) return false;
     if (mode === 'topic' && !state.catalog.topics.some(t => t.id === topic)) return false;
     if (state.mode !== mode || (mode === 'topic' && state.topic !== topic)) {
@@ -249,19 +253,24 @@
     notifyContext();
     refresh();
   }
-  async function loadView(inspect=false) {
+  async function loadView(inspect=false, replacement=null) {
     if (!state.catalog) return;
     state.inspect=inspect;
     const request = ++state.request;
     ++state.render;
-    state.drawer=false;
+    if (!replacement) state.drawer=false;
     layout();
     state.loading = true;
     state.idx = null;
     state.base = state.origin = null;
-    state.filters = {};
-    $('#graphFilter').reset();
-    $('#graphFilterStatus').textContent = '';
+    if (!replacement) {
+      state.filters = {};
+      $('#graphFilter').reset();
+      $('#graphFilterStatus').textContent = '';
+      $('#q').value = '';
+      state.focus = state.selected = null;
+      state.depth = 1;
+    }
     $('#graphAnalysis').open = false;
     state.sphere?.hide();
     state.renderer?.kill();
@@ -270,34 +279,41 @@
     state.visible = new Set();
     state.edgeIds = new Set();
     $('#q').disabled = true;
-    $('#q').value = '';
     $('#searchResults').hidden = true;
     $('#focusBar').hidden = true;
     $('#hoverLabel').hidden = true;
-    state.focus = state.selected = state.hovered = null;
-    state.depth = 1;
+    state.hovered = null;
     $('#detail').innerHTML = initialDetail;
     updateModes();
-    notifyContext();
+    if (!replacement) notifyContext();
     busy(`${$('#viewTitle').textContent} 그래프를 불러오는 중…`);
     try {
       const entry = descriptor();
       if (!entry) throw new Error('선택한 그래프의 데이터가 없습니다.');
-      const idx=await indexFor(entry);
+      const idx=replacement?.idx || await indexFor(entry);
       if (request !== state.request) return;
-      state.base=state.idx=idx;
+      state.base=idx;
+      state.idx=replacement?.filtered || idx;
       yearControls(idx);
       state.data=idx.data;
       const data=state.data;
       state.kinds = new Set(data.nodes.map(n => n.kind));
       state.relations = new Set(data.edges.map(e => e.relation));
-      nodeList();
+      if (replacement) {
+        // Keep the user's exclusions, allowing newly added kinds and relations.
+        for (const box of $$('[data-kind]:not(:checked)')) state.kinds.delete(box.dataset.kind);
+        for (const box of $$('[data-relation]:not(:checked)')) state.relations.delete(box.dataset.relation);
+        if (!state.idx.nodes.has(state.focus)) state.focus=null;
+        if (Object.keys(state.filters).length) filterStatus();
+        search();
+      }
+      if (state.selected) showDetail(); else nodeList();
       updatePreview(state.mode);
       $('#viewStats').textContent = `논문 ${num(entry.paper_count)}편 · 노드 ${num(data.nodes.length)} · 연결 ${num(data.edges.length)}`;
       buildFilters();
       state.loading = false;
       $('#q').disabled = false;
-      notifyContext();
+      notifyContext(replacement?.from);
       await renderGraph();
     } catch (e) {
       if (e.name === 'AbortError' || request !== state.request) return;
@@ -600,11 +616,14 @@
     }
     state.filters={from,to,trusted:$('#graphTrust').checked};
     state.idx=KGModel.restrict(state.base,state.filters);
-    const count=state.idx.data.nodes.filter(n=>n.kind==='paper').length;
-    $('#graphFilterStatus').textContent=num(count)+'편 · '+num(state.idx.data.edges.length)+'개 연결';
+    filterStatus();
     buildFilters();
     changedFilters();
   };
+  function filterStatus() {
+    const count=state.idx.data.nodes.filter(n=>n.kind==='paper').length;
+    $('#graphFilterStatus').textContent=num(count)+'편 · '+num(state.idx.data.edges.length)+'개 연결';
+  }
   function summarizeGraph(download=false) {
     if (!state.idx) return;
     // Re-project here: a collapsed graph need not have an active renderer.
@@ -747,7 +766,88 @@
   function defaultTopic(catalog) {
     return catalog.topics.find(t=>t.id==='ai4s')?.id || catalog.topics[0]?.id || '';
   }
+  let refreshing=false;
+  const changedScope='그래프나 선택한 노드가 바뀌었습니다. 대화 기준을 확인한 뒤 다시 시도해 주세요.';
+  const changedVersion='갱신 중 다른 그래프가 준비됐습니다. 새로 불러오기를 다시 눌러 주세요.';
+  async function ensureFresh({scope,signal,progress,question='',reload=false}) {
+    if (refreshing) throw new Error('그래프를 갱신하고 있습니다. 잠시 기다려 주세요.');
+    const {catalog:previous,idx:before,request,selected,topic}=state;
+    const check=()=>{
+      signal.throwIfAborted();
+      if (request!==state.request || before!==state.idx || selected!==state.selected ||
+          previous!==state.catalog || topic!==state.topic) throw new Error(changedScope);
+    };
+    const buttons=[$('#reload'),$('#reloadData'),$('#retry')];
+    const label=buttons[0].textContent;
+    const report=text=>{buttons[0].textContent=text;progress(text);};
+    refreshing=true;
+    buttons.forEach(b=>b.disabled=true);
+    const timeout=ms=>AbortSignal.any([signal,AbortSignal.timeout(ms)]);
+    try {
+      report('그래프 확인 중…');
+      let info=await fetchJSON('/snapshot-status.json',timeout(30000));
+      check();
+      if (info?.status==='stale') {
+        report('최신 논문으로 그래프 갱신 중…');
+        const response=await fetch('/api/kg/refresh',{method:'POST',mode:'same-origin',redirect:'error',
+          headers:{'Content-Type':'application/json'},body:'{}',signal:timeout(180000)});
+        info=await response.json();
+        check();
+        if (!response.ok) throw new Error(typeof info?.error==='string' ? info.error : '그래프를 갱신하지 못했습니다. 잠시 후 다시 시도해 주세요.');
+      }
+      if (info?.status!=='fresh' || typeof info.snapshot_id!=='string' || !/^[a-zA-Z0-9_-]{1,100}$/.test(info.snapshot_id))
+        throw new Error('논문 자료와 그래프를 확인하지 못했습니다. 자료를 확인하고 새로 불러오기를 눌러 주세요.');
+      // A failed view load has no index, but still owns the catalog and its
+      // conversations. Only a failed first catalog load needs a cold start.
+      if (reload && !previous) return await initialize();
+      if (previous?.snapshot_id!==scope.snapshot_id) throw new Error(changedScope);
+      if (!before && (!reload || state.loading || scope.selected_id)) throw new Error(changedScope);
+      if (info.snapshot_id===scope.snapshot_id && !reload) return;
+      const restoreChat=reload && !before && state.inspect;
+      if (!restoreChat && (scope.mode!==state.mode || scope.topic!==chatContext().topic || scope.selected_id!==selected))
+        throw new Error('현재 그래프와 대화 기준이 다릅니다. 대화 기준으로 돌아가서 다시 시도해 주세요.');
+      // Stage the exact view before changing any state. A deleted topic must never
+      // silently turn into the default topic or an unscoped question.
+      report('같은 대화 기준으로 그래프 불러오는 중…');
+      const catalog=await fetchJSON('catalog.json',timeout(30000));
+      check();
+      if (catalog?.snapshot_id!==info.snapshot_id) throw new Error(changedVersion);
+      const isTopic=scope.mode==='topic';
+      const entry=(isTopic ? catalog.topics : catalog.views).find(item=>item.id===(isTopic ? scope.topic : scope.mode));
+      if (!entry) throw new Error('새 그래프에 같은 토픽이나 보기가 없습니다. 그래프를 다시 선택해 주세요.');
+      for (const [,id] of question.matchAll(/(?:^|\s)#([\w+-]+)/g)) {
+        const matches=t=>t.id.toLowerCase()===id.toLowerCase();
+        if (previous.topics.some(matches) && !catalog.topics.some(matches))
+          throw new Error('새 그래프에서 #'+id+' 토픽을 찾지 못했습니다. 질문의 토픽을 확인해 주세요.');
+      }
+      const view=await fetchJSON(entry.file,timeout(60000));
+      check();
+      const meta=view?.metadata;
+      if (meta?.snapshot_id!==info.snapshot_id || meta.id!==entry.id ||
+          (meta.topic ?? null)!==scope.topic) throw new Error(changedVersion);
+      const idx=KGModel.index(view);
+      const filtered=Object.keys(state.filters).length ? KGModel.restrict(idx,state.filters) : idx;
+      if (selected) {
+        const old=before.nodes.get(selected), next=filtered.nodes.get(selected);
+        if (!old || !next || ['kind','slug','label'].some(k=>next[k]!==old[k]))
+          throw new Error('새 그래프에서 선택한 노드를 확인하지 못했습니다. 선택을 해제하거나 다시 선택해 주세요.');
+      }
+      await initialize({catalog,file:entry.file,idx,filtered,from:scope.snapshot_id,scope});
+      signal.throwIfAborted();
+      if (!chatContext().ready || state.idx!==filtered || state.selected!==selected) throw new Error(changedScope);
+    } catch (error) {
+      if (error.name==='TimeoutError') throw new Error('그래프 갱신을 기다리다 시간이 초과됐습니다. 잠시 후 다시 시도해 주세요.');
+      if (error.name==='TypeError' || error.name==='SyntaxError' || error.message.includes(': HTTP '))
+        throw new Error('그래프 자료를 읽지 못했습니다. KG 서버 연결을 확인하고 다시 시도해 주세요.');
+      throw error;
+    } finally {
+      refreshing=false;
+      buttons.forEach(b=>b.disabled=false);
+      buttons[0].textContent=label;
+    }
+  }
   async function initialize(prepared=null) {
+    const replacing=Boolean(prepared?.from);
     const initialization = ++state.initialization;
     $('#snapshotNotice').hidden=true;
     ++state.request;
@@ -758,7 +858,7 @@
     state.loading = true;
     state.catalog = null;
     state.idx = null;
-    notifyContext();
+    if (!replacing) notifyContext();
     state.sphere?.hide();
     $('#q').disabled = true;
     busy('그래프 목록을 불러오는 중…');
@@ -772,7 +872,7 @@
       const warnings = c.warnings || c.metadata?.warnings || [];
       $('#dataNotice').hidden = !warnings.length;
       $('#dataNotice').textContent = warnings.map(w => typeof w === 'string' ? w : (w.message || JSON.stringify(w))).join(' · ');
-      fetchJSON('/snapshot-status.json',state.catalogController.signal).catch(()=>null).then(info=>{
+      if (!replacing) fetchJSON('/snapshot-status.json',state.catalogController.signal).catch(()=>null).then(info=>{
         if (initialization!==state.initialization || (info?.status==='fresh' && info.snapshot_id===c.snapshot_id)) return;
         const notice=$('#dataNotice');
         notice.hidden=false;
@@ -780,16 +880,22 @@
       });
       $('#corpusStats').innerHTML=`전체 논문 <strong>${num(c.paper_count)}</strong>편 · <strong>${num(c.topics.length)}</strong>개 토픽`;
       $('#topic').innerHTML=c.topics.map(t=>`<option value="${esc(t.id)}">${esc(t.label || t.id)} · ${num(t.paper_count)}편</option>`).join('');
-      const params = new URLSearchParams(location.hash.slice(1));
-      state.mode=['overview','geography','topic'].includes(params.get('graph'))?params.get('graph'):'overview';
-      state.view=params.get('view')==='2d'?'2d':'3d';
-      state.topic=c.topics.some(t=>t.id===params.get('topic'))?params.get('topic'):defaultTopic(c);
+      if (!replacing) {
+        const params = new URLSearchParams(location.hash.slice(1));
+        state.mode=['overview','geography','topic'].includes(params.get('graph'))?params.get('graph'):'overview';
+        state.view=params.get('view')==='2d'?'2d':'3d';
+        state.topic=params.get('topic');
+      } else {
+        state.mode=prepared.scope.mode;
+        if (state.mode==='topic') state.topic=prepared.scope.topic;
+      }
+      if (!c.topics.some(t=>t.id===state.topic)) state.topic=defaultTopic(c);
       $('#previewTopic').innerHTML=$('#topic').innerHTML;
       $('#topic').disabled=$('#previewTopic').disabled=!c.topics.length;
       for(const b of $$('[data-expand]')) b.disabled=!descriptor(b.dataset.expand);
       if (!c.topics.length && state.mode==='topic') state.mode='overview';
       $('#updated').textContent=`자료 생성 ${new Date(c.generated_at).toLocaleString('ko-KR')}`;
-      const active=loadView(state.inspect);
+      const active=loadView(state.inspect,replacing ? prepared : null);
       for(const m of modes) if(m!==state.mode) updatePreview(m);
       await active;
     } catch (e) {if(e.name !== 'AbortError' && initialization === state.initialization) busy('그래프 목록을 불러오지 못했습니다',true,e.message);}
@@ -815,7 +921,16 @@
   $('#focusOff').onclick=()=>{state.focus=null;renderGraph();};
   $$('[data-depth]').forEach(b=>b.onclick=()=>{state.depth=Number(b.dataset.depth);renderGraph();});
   $('#reset').onclick=reset;$('#emptyReset').onclick=reset;
-  $('#reload').onclick=$('#retry').onclick=$('#reloadData').onclick=()=>initialize();
+  $('#reload').onclick=$('#retry').onclick=$('#reloadData').onclick=async()=>{
+    if (refreshing) return;
+    try {
+      if (window.KGChatReload) await window.KGChatReload();
+      else await ensureFresh({scope:chatContext(),signal:new AbortController().signal,progress(){},reload:true});
+    } catch (error) {
+      $('#loadError span').textContent=error.message;
+      $('#loadError').hidden=false;
+    }
+  };
   function idle() {
     return window.KGChatIdle?.() && state.mode==='overview' && state.topic===defaultTopic(state.catalog)
       && !state.expanded && !state.inspect && !state.selected && !state.focus && !state.references.size
@@ -826,7 +941,7 @@
   let checkingSnapshot=false;
   async function checkSnapshot() {
     const previous=state.catalog;
-    const active=()=>!document.hidden && !state.loading && state.idx && previous===state.catalog;
+    const active=()=>!refreshing && !document.hidden && !state.loading && state.idx && previous===state.catalog;
     if (checkingSnapshot || !previous || !active()) return;
     checkingSnapshot=true;
     const notice=$('#snapshotNotice');
