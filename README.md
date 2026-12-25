@@ -292,6 +292,7 @@ ingest하며, `--changed-only --skip-zotero --offline --no-email`로 외부 동�
 | 같이 보면 좋은 논문 | 후보: SPECTER2 + BM25/RRF · 설명: `claude-sonnet-5` | 후보 검색은 로컬 · 설명 캐시 미스 시 위 Sonnet 요율로 과금 |
 | Figure 검증 (vision judge) | `claude-haiku-4-5` | $1 / $5 |
 | 타임라인 내러티브 | `claude-opus-5` (5) | $5 / $25 |
+| 타임라인 그림 (PaperBanana) | 플래너·크리틱: `gemini-3.1-pro-preview` · 이미지: `gemini-nano-banana-3` | Gemini 3.1 Pro $2 / $12 (20만 토큰 초과 입력은 $4) + Nano Banana 이미지 요율. 그림 1장당 플래너 입력 ≈ 8.8만 토큰(참조 다이어그램 10개 포함) + 크리틱 ≤3회(각 ≈ 1만) + 이미지 ≤3장. 참조 다이어그램 선택은 로컬 BM25(`lib/paperbanana.rank_references`)라 과금이 없습니다 — 2026-12-25 이전에는 PaperBanana Retriever가 장당 81만 토큰을 Gemini에 보내 장당 약 $3.3가 추가로 들었습니다 |
 | 분류 | — (HDBSCAN + UMAP) | **LLM 호출 0회 → $0** |
 | 검색 임베딩 | Google `gemini-embedding-001` | Google 임베딩 요금(소액) |
 
@@ -303,7 +304,8 @@ ingest하며, `--changed-only --skip-zotero --offline --no-email`로 외부 동�
 **월간 리뷰·타임라인 대략치** — 주간 ~20편(월 ~80편) 사이클 기준, 관련 논문 설명 비용 제외:
 
 - 리뷰: 80편 × ~$0.11 ≈ **$9**
-- 타임라인(변경된 카테고리만, Opus, 비정기) ≈ **$1–3**
+- 타임라인 내러티브(변경된 카테고리만, Opus, 비정기) ≈ **$1–3**
+- 타임라인 그림(카테고리당 후보 3장 × 플래너·크리틱·이미지) ≈ 카테고리당 **$1 안팎 + 이미지 요금**. 토픽 전체(카테고리 10개 + 대표 그림, 후보 33장)를 다시 그리면 그림만 수십 달러이므로 `--categories`로 바뀐 카테고리만 그립니다.
 - **소계** ≈ **$10–12**. 관련 논문 설명의 캐시 미스 비용은 여기에 추가됩니다(Insights opt-in `--insights` 또는 전체 타임라인 재생성 시에도 증가).
 
 > **각주**: 분류(HDBSCAN)는 LLM을 전혀 호출하지 않으므로 비용이 없습니다. 관련 논문은 로컬 후보 검색과 유료 LLM 설명 생성을 구분합니다. Deep Research 답변 생성은 독자 BYOK라 운영자 비용에 포함되지 않습니다.

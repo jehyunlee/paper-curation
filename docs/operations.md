@@ -406,7 +406,12 @@ Phase 2 added per-category parallelism for the post-review phase:
   runs in its own worker process (`lib/paperbanana_worker.py`): PaperBanana changes
   the process cwd and keeps event-loop-bound clients in module globals, so threads
   could not share it. A stuck worker is killed on stdout idle (10 min) or wall (30 min)
-  and the candidate is retried on the Gemini schedule.
+  and the candidate is retried on the Gemini schedule. Reference diagrams for the
+  planner are chosen locally (`lib/paperbanana.rank_references`, BM25 over the
+  PaperBananaBench pool): PaperBanana's own Retriever sent the first 200 reference
+  methodology sections — 815K tokens — to Gemini 3.1 Pro for every image, ~$3.3
+  per image at the long-context rate (~$620 for the 190 images of 2026-12-24/25).
+  The planner prompt that remains is ~88K tokens (10 examples with images).
 
 Wall-clock for finalize phase: ~25 min → ~6 min at Tier 4.
 

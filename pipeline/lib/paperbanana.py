@@ -120,6 +120,55 @@ def _prune_ref_to_available(data_dir: Path):
         logger.warning(f"[paperbanana] ref.json prune skipped: {e}")
 
 
+def rank_references(ref_entries: list, caption: str, method: str, k: int = 10) -> list[str]:
+    """Pick the ``k`` reference diagrams for a figure by BM25 over caption + method.
+
+    PaperBanana's own Retriever asks the main model to choose them and, to do
+    so, sends the first 200 reference methodology sections — about 700K tokens
+    — in every call. On Gemini 3.1 Pro's long-context rate that was ~$3 per
+    diagram, ~$570 for the 190 diagrams of the 2026-12-24/25 regeneration,
+    while the planner/critic calls that actually draw cost cents. The same
+    pool is ranked here lexically (Deep Research's BM25) at no cost; the
+    planner still receives the 10 full examples with their images.
+    """
+    from collections import Counter
+
+    from query_search_index import _bm25_score, _build_bm25, tokenize
+
+    query_terms = tokenize(f"{caption}\n{method}")
+    if not query_terms:
+        return []
+    chunks = [{"text": f"{entry.get('visual_intent', '')}\n{entry.get('content', '')}"}
+              for entry in ref_entries]
+    documents, lengths, idf, average_length = _build_bm25(chunks, query_terms)
+    scored = []
+    for position, (tf, length) in enumerate(zip(documents, lengths)):
+        score = _bm25_score(tf, length, idf, average_length, query_terms)
+        if score > 0:
+            scored.append((-score, position))
+    scored.sort()
+    return [str(ref_entries[position]["id"]) for _, position in scored[:k]]
+
+
+def _local_retriever(base_cls, ref_path: Path):
+    """PaperBanana Retriever whose ``auto`` setting ranks references locally."""
+
+    class LocalRetrieverAgent(base_cls):
+        async def process(self, data, retrieval_setting="auto"):
+            if retrieval_setting != "auto":
+                return await super().process(data, retrieval_setting=retrieval_setting)
+            with open(ref_path, encoding="utf-8") as f:
+                entries = json.load(f)
+            data["top10_references"] = rank_references(
+                entries, str(data.get("visual_intent") or ""), str(data.get("content") or ""))
+            data["retrieved_examples"] = []  # planner loads the full examples from ref.json
+            logger.info(f"[paperbanana] {len(data['top10_references'])} reference diagrams "
+                        "chosen locally (BM25)")
+            return data
+
+    return LocalRetrieverAgent
+
+
 def _extract_final_image_b64(result: dict, exp_mode: str) -> str | None:
     """Return the base64-encoded final image from a pipeline result dict.
 
@@ -195,10 +244,10 @@ def generate_diagram(method: str, caption: str,
         _ensure_config()
 
         # Download reference dataset for auto retrieval
+        ref_path = PAPERBANANA_DIR / "data" / "PaperBananaBench" / "diagram" / "ref.json"
         if retrieval_setting == "auto":
             _ensure_dataset("diagram")
             # If dataset still not available, fall back to none
-            ref_path = PAPERBANANA_DIR / "data" / "PaperBananaBench" / "diagram" / "ref.json"
             if not ref_path.exists():
                 retrieval_setting = "none"
                 logger.info("Reference data not available, using retrieval_setting=none")
@@ -221,6 +270,10 @@ def generate_diagram(method: str, caption: str,
             work_dir=PAPERBANANA_DIR,
         )
 
+        # "auto" ranks the reference pool on this machine instead of sending
+        # it to the main model (see rank_references).
+        retriever_cls = (_local_retriever(RetrieverAgent, ref_path)
+                         if retrieval_setting == "auto" else RetrieverAgent)
         processor = PaperVizProcessor(
             exp_config=exp_config,
             vanilla_agent=VanillaAgent(exp_config=exp_config),
@@ -228,7 +281,7 @@ def generate_diagram(method: str, caption: str,
             visualizer_agent=VisualizerAgent(exp_config=exp_config),
             stylist_agent=StylistAgent(exp_config=exp_config),
             critic_agent=CriticAgent(exp_config=exp_config),
-            retriever_agent=RetrieverAgent(exp_config=exp_config),
+            retriever_agent=retriever_cls(exp_config=exp_config),
             polish_agent=PolishAgent(exp_config=exp_config),
         )
 

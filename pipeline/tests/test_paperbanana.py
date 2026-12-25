@@ -1,3 +1,5 @@
+import asyncio
+import json
 import os
 import tempfile
 import unittest
@@ -6,7 +8,8 @@ from unittest.mock import patch
 
 from pipeline.lib import paperbanana
 from pipeline.lib.paperbanana import (_extract_final_image_b64, _failed_text_stage,
-                                      _resolve_output_path)
+                                      _local_retriever, _resolve_output_path,
+                                      rank_references)
 
 
 class PaperBananaOutputPathTests(unittest.TestCase):
@@ -102,6 +105,64 @@ class PaperBananaDatasetTests(unittest.TestCase):
             self._run(tmp, fail)
             self.assertFalse(
                 (Path(tmp) / "data" / "PaperBananaBench" / "diagram" / "ref.json").exists())
+
+
+_REFERENCE_POOL = [
+    {"id": "ref_1", "visual_intent": "Figure 1: Timeline of humanoid locomotion milestones",
+     "content": "Legged robot reinforcement learning policies walk over terrain year by year."},
+    {"id": "ref_2", "visual_intent": "Figure 2: Protein folding diffusion overview",
+     "content": "Equivariant diffusion generates backbone coordinates for protein design."},
+    {"id": "ref_3", "visual_intent": "Figure 3: Quadruped controller architecture",
+     "content": "A reinforcement learning controller for legged robots over rough terrain."},
+]
+
+
+class RankReferencesTests(unittest.TestCase):
+    def test_lexically_closest_references_come_first(self):
+        ids = rank_references(_REFERENCE_POOL, "Research timeline of legged robots",
+                              "Reinforcement learning locomotion over terrain, by year.")
+        self.assertEqual(ids[:2], ["ref_1", "ref_3"])
+        self.assertNotIn("ref_2", ids[:1])
+
+    def test_limit_and_zero_score_references_are_left_out(self):
+        ids = rank_references(_REFERENCE_POOL, "protein", "diffusion backbone", k=1)
+        self.assertEqual(ids, ["ref_2"])
+        self.assertEqual(rank_references(_REFERENCE_POOL, "", ""), [])
+
+
+class LocalRetrieverTests(unittest.TestCase):
+    """``auto`` must never reach PaperBanana's model-backed retriever."""
+
+    class _ModelRetriever:
+        def __init__(self, exp_config=None):
+            self.calls = []
+
+        async def process(self, data, retrieval_setting="auto"):
+            self.calls.append(retrieval_setting)
+            data["top10_references"] = ["model-picked"]
+            return data
+
+    def _pool_path(self, tmp):
+        path = Path(tmp) / "ref.json"
+        path.write_text(json.dumps(_REFERENCE_POOL), encoding="utf-8")
+        return path
+
+    def test_auto_ranks_the_pool_locally(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            agent = _local_retriever(self._ModelRetriever, self._pool_path(tmp))()
+            data = asyncio.run(agent.process(
+                {"visual_intent": "legged robot timeline", "content": "terrain locomotion"}))
+        self.assertEqual(agent.calls, [])
+        self.assertEqual(data["top10_references"][0], "ref_1")
+        self.assertEqual(data["retrieved_examples"], [])
+
+    def test_other_settings_still_use_paperbanana(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            agent = _local_retriever(self._ModelRetriever, self._pool_path(tmp))()
+            data = asyncio.run(agent.process({"visual_intent": "x", "content": "y"},
+                                             retrieval_setting="random"))
+        self.assertEqual(agent.calls, ["random"])
+        self.assertEqual(data["top10_references"], ["model-picked"])
 
 
 if __name__ == "__main__":
