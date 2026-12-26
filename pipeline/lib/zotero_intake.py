@@ -78,9 +78,9 @@ def _collections(conn, topic):
         if len(matches) != 1:
             raise ValueError("Missing or ambiguous local Zotero collection")
         ident, key = matches[0]
-        if not key or (key in collections and collections[key] != ident):
+        if not key or (key in collections and collections[key][0] != ident):
             raise ValueError("Missing or ambiguous Zotero collection key")
-        collections[key] = ident
+        collections[key] = (ident, alias)
     return collections
 
 
@@ -94,10 +94,13 @@ def _members(conn, topic, expected_collections):
     collections = _collections(conn, topic)
     if expected_collections is not None and sorted(collections) != sorted(expected_collections):
         raise ValueError("Zotero collection scope changed")
-    ids = tuple(collections.values())
+    alias_of = {ident: alias for ident, alias in collections.values()}
+    ids = tuple(alias_of)
     marks = ",".join("?" for _ in ids)
-    rows = conn.execute(f"""
-        SELECT DISTINCT i.itemID, i.key, t.typeName, i.dateAdded, i.dateModified
+    # One row per item; the member collections it sits in become its topics.
+    rows, members = [], {}
+    for item, key, kind, added, modified, collection in conn.execute(f"""
+        SELECT i.itemID, i.key, t.typeName, i.dateAdded, i.dateModified, ci.collectionID
         FROM collectionItems ci JOIN collections c USING (collectionID)
         JOIN items i ON i.itemID=ci.itemID AND i.libraryID=c.libraryID
         JOIN itemTypes t ON t.itemTypeID=i.itemTypeID
@@ -105,10 +108,16 @@ def _members(conn, topic, expected_collections):
         WHERE ci.collectionID IN ({marks}) AND d.itemID IS NULL
         AND t.typeName NOT IN ('attachment','note','annotation')
         ORDER BY i.dateAdded, i.key
-    """, ids).fetchall()
+    """, ids):
+        if item not in members:
+            members[item] = set()
+            rows.append((item, key, kind, added, modified, members[item]))
+        members[item].add(alias_of[collection])
     if len({row[1] for row in rows if row[1]}) != len(rows):
         raise ValueError("Missing or ambiguous Zotero item key")
-    return rows
+    order = {alias: position for position, alias in enumerate(alias_of.values())}
+    return [(item, key, kind, added, modified, sorted(aliases, key=order.get))
+            for item, key, kind, added, modified, aliases in rows]
 
 
 def baseline(topic=None, *, db_path=None, expected_collections=None):
@@ -204,7 +213,7 @@ def discover(topic=None, *, exclude_keys=(), db_path=None, pdf_dir=None,
         members = (row for row in _members(conn, topic, expected_collections) if row[1] not in excluded)
         for batch in batched(members, 400):
             fields, creators, attachments = _details(conn, tuple(row[0] for row in batch))
-            for ident, key, kind, added, modified in batch:
+            for ident, key, kind, added, modified, member_topics in batch:
                 data, people, files = fields[ident], creators[ident], attachments[ident]
                 doi = clean_doi(data.get("DOI"))
                 publication = next((data[k] for k in ("publicationTitle", "proceedingsTitle", "bookTitle",
@@ -226,5 +235,5 @@ def discover(topic=None, *, exclude_keys=(), db_path=None, pdf_dir=None,
                     authors=[p.get("name") or f"{p['firstName']} {p['lastName']}".strip() for p in people],
                     arxiv_id=extract_arxiv(url, data.get("DOI"), data.get("archiveID"), data.get("extra")),
                     abstract=abstract, publication=publication, item=item, dateAdded=added, dateModified=modified,
-                    attachment_key=attachment_key, pdf_path=path, status=status))
+                    collections=member_topics, attachment_key=attachment_key, pdf_path=path, status=status))
     return result

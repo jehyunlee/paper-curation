@@ -113,9 +113,26 @@ def _recover(papers, key, job):
     return {"state": "uncertain" if job["state"] == "reviewing" else "waiting"}
 
 
+def paper_topics(topic, collections):
+    """Topics for an item found in the intake scope's member collections.
+
+    A union intake (``ai4s+scisci`` = ``ai4s`` ∪ ``scisci``) reviews an item
+    once, but the paper belongs to every member collection it sits in *and*
+    to the union: an item in "Science of Science" is ``scisci`` first, then
+    ``ai4s+scisci``. Registering only the union hid such papers from their own
+    collection's views. The first member is the primary topic.
+    """
+    members = config_loader.get_intake_members(topic)
+    present = [m for m in members if m in set(collections)]
+    if not present:
+        raise ValueError(f"item is in none of the intake member collections of {topic}")
+    return list(dict.fromkeys(present + [topic]))
+
+
 def _register(papers, topic, row, identity, reservation):
+    topics = paper_topics(topic, row["collections"])
     entry = dict(identity, authors=row["authors"], date=normalize_date(row["date"]),
-                 topics=[topic], primary_topic=topic, has_pdf=True, pdf_path=str(row["pdf_path"]),
+                 topics=topics, primary_topic=topics[0], has_pdf=True, pdf_path=str(row["pdf_path"]),
                  zotero_item_key=row["key"], review_date=today())
     corpus_store.register(papers, reservation["slug"], reservation["token"], entry, defer_views=True)
 

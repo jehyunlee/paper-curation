@@ -30,6 +30,7 @@ class AutoReviewTests(unittest.TestCase):
                                                      return_value={"status": "completed", "related_count": 5}))
         self.row = dict(key="PAPER1", title="A detailed synthetic study", doi="10.1234/test",
                         authors=["Kim"], date="2026-12-13", status="ready", pdf_path=str(root/"a.pdf"),
+                        collections=["scisci"],
                         item=dict(key="PAPER1", title="A detailed synthetic study", DOI="10.1234/test"))
         self.discover.return_value = [self.row]
         with auto.locked(self.folder):
@@ -71,12 +72,25 @@ class AutoReviewTests(unittest.TestCase):
         self.cycle()
         self.assertEqual(self.executions, 1)
         entry, = json.loads(self.index.read_bytes())
-        self.assertEqual(entry["topics"], [self.topic])
+        # An item from the "Science of Science" member collection belongs to
+        # scisci first and to the ai4s+scisci union, not to the union alone.
+        self.assertEqual(entry["topics"], ["scisci", self.topic])
+        self.assertEqual(entry["primary_topic"], "scisci")
         self.assertEqual(entry["zotero_item_key"], "PAPER1")
         self.connect.assert_called_once_with(entry["slug"], views=False)
         self.views.assert_called_once_with(slugs=[entry["slug"]], papers_dir=self.papers)
         self.assertEqual(self.state["jobs"]["PAPER1"]["state"], "registered")
         self.assertEqual((self.folder / "state.json").stat().st_mode & 0o777, 0o600)
+
+    def test_paper_topics_follow_member_collections(self):
+        with patch.object(auto.config_loader, "get_intake_members", return_value=["ai4s", "scisci"]):
+            self.assertEqual(auto.paper_topics("ai4s+scisci", ["scisci", "ai4s"]),
+                             ["ai4s", "scisci", "ai4s+scisci"])
+            self.assertEqual(auto.paper_topics("ai4s+scisci", ["ai4s"]), ["ai4s", "ai4s+scisci"])
+            with self.assertRaises(ValueError):
+                auto.paper_topics("ai4s+scisci", [])
+        with patch.object(auto.config_loader, "get_intake_members", return_value=["humanoid"]):
+            self.assertEqual(auto.paper_topics("humanoid", ["humanoid"]), ["humanoid"])
 
     def test_kg_failure_is_independently_retryable(self):
         self.views.side_effect = [{"status": "failed"}, {"status": "completed"}]

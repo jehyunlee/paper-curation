@@ -89,6 +89,13 @@ class IntakeTests(unittest.TestCase):
         new, = intake.discover(exclude_keys=first)
         self.assertEqual((new["key"], new["status"]), ("NEWKEY12", "missing_title"))
 
+    def test_rows_name_the_member_collections_an_item_sits_in(self):
+        # The union scan lists each item once; its member collections come
+        # along in intake order so registration can give it every topic.
+        rows = {row["key"]: row["collections"] for row in intake.discover()}
+        self.assertEqual(rows, {"FIRST123": ["ai4s", "scisci"], "SECOND23": ["scisci"]})
+        self.assertEqual([row["collections"] for row in intake.discover("ai4s")], [["ai4s"]])
+
     def test_retry_delayed_attachment_and_local_review_contract(self):
         self.assertEqual(intake.discover("ai4s")[0]["status"], "missing_pdf")
         self.attach(11, 1, "attachments:a.pdf")
