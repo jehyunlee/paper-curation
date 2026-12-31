@@ -120,7 +120,7 @@ Rule format and procedure: [Attribution — institution naming](docs/attribution
 | Path | Capability (ID) | Description |
 |------|-----------------|-------------|
 | Read | browsing · `institution-export` · `extract` | Read generated reviews/search/timelines without a key, export the public institution table, extract text and figures from a local PDF |
-| AI | **Structured review** `review` | `local_review.py`: text/figure extraction → the selected provider writes a 7-section Korean review (Essence·Motivation·Achievement·How·Originality·Limitation & Further Study·Evaluation; Data Artifacts under Limitation flags errors the paper may commit, per the [Data Artifact Atlas](https://app.jehyunlee.dev/dataartifact/); only newly generated or regenerated reviews include it, existing reviews are not backfilled) → HTML + bibliography sidecar. Curio Review generation additionally registers it and creates related-paper links |
+| AI | **Structured review** `review` | `local_review.py` extracts PDF text and figures. The selected provider writes six sections in Korean (Essence, Motivation, Achievement, How, Originality, Limitation & Further Study). New or regenerated reviews include [Data Artifacts](https://app.jehyunlee.dev/dataartifact/) under the last section. Reviews omit subjective ratings and verdicts. The pipeline produces HTML and a bibliography sidecar. Curio also registers the review and links related papers. |
 | AI | `summary` · `chat` · `comparison` | **Claims with verbatim quotations** grounded only in the selected PDF texts; answers whose quotations cannot be found are rejected. Summary and chat also run on the local oMLX model |
 | AI | **AI Chat / Citedby** | Multi-turn PDF conversation and citation genealogy — existing Zotero plugin features |
 | Collection | `keyword-search` · `semantic-search` | BM25 index/query without a key · Gemini-embedding hybrid index/query (Google key) |
@@ -313,7 +313,7 @@ Prepare these only when explicitly running the comprehensive curate workflow:
 | Item | Details |
 |------|---------|
 | **Zotero** | [API Key](https://www.zotero.org/settings/keys) as `ZOTERO_API_KEY` or OS-keyring `credential:zotero` + a collection with paper PDFs |
-| **API keys** | `ANTHROPIC_API_KEY` (reviews/insights) and `GOOGLE_API_KEY` (search embeddings `gemini-embedding-001` / figure validation / TTS), from the environment or the OS keyring. `RESEND_API_KEY` is only for the explicit `email` capability; `OPENAI_API_KEY` remains optional for reader BYOK / insights paths and the Citedby Decision API topic filter |
+| **API keys** | `ANTHROPIC_API_KEY` (reviews/insights) and `GOOGLE_API_KEY` (search embeddings `gemini-embedding-001` / optional figure validation / TTS), from the environment or the OS keyring. `RESEND_API_KEY` is only for the explicit `email` capability; `OPENAI_API_KEY` remains optional for reader BYOK / insights paths and the Citedby Decision API topic filter |
 | **conda env** | `py312` (Python 3.12) — created by the commands below |
 | **Java Runtime** | For `opendataloader-pdf`'s PDF extraction. macOS: `brew install --cask temurin`. Without it the pipeline falls back to PyMuPDF (lower table/structure quality) |
 
@@ -359,7 +359,7 @@ PYTHONUTF8=1 python pipeline/run_full.py --topic my_topic --mode curate --source
 |---|---|---|
 | `op_CALL_KW: pop from empty list` (numba traceback) | Classification ran outside the `py312` env | `conda activate py312` and re-run |
 | `ModuleNotFoundError: umap` / `hdbscan` / `sentence_transformers` | Missing dependency | Activate the env and run `pip install -r requirements.txt` (it includes umap-learn / hdbscan / sentence-transformers) |
-| Figures look low-quality / tables broken | Java missing → PyMuPDF fallback | `brew install --cask temurin` (macOS), then re-run |
+| Tables or text structure look wrong | Java missing → PyMuPDF fallback | `brew install --cask temurin` (macOS), then re-run |
 | SPECTER2 / arXiv download hangs (Korean network) | huggingface LFS / arXiv blocked | Use the S3 mirror command in "Korean-network workarounds" below |
 | `[COLLECTION_ERROR]` | Wrong Zotero collection name | Pick the correct name from the listed available collections, then re-run |
 | Search index builds with empty embeddings | `GOOGLE_API_KEY` not set | `export GOOGLE_API_KEY=...`, then re-run — search embeddings use Google `gemini-embedding-001` |
@@ -375,15 +375,38 @@ The cat diagram at the top is the bird's-eye view. `run_full.py` runs the Core s
 | | Description |
 |---|---|
 | **Input** | <ul><li>PDFs from Zotero collection</li><li>Optional: parallel search (arXiv / Semantic Scholar / OpenAlex) + auto-registration to Zotero</li></ul> |
-| **Processing** | <ul><li>PyMuPDF extracts text</li><li>Figure rendering (3× zoom, up to 5 per paper)</li><li>Gemini validates figure quality</li></ul> |
-| **Output** | <ul><li><code>papers/{slug}/text.md</code></li><li><code>papers/{slug}/figures/*.webp</code></li></ul> |
+| **Processing** | OpenDataLoader extracts the text, with PyMuPDF as a fallback. Local Python code finds figure boundaries and crops the images. |
+| **Output** | <ul><li><code>papers/{slug}/text.md</code></li><li><code>papers/{slug}/figures/figN.png</code></li></ul> |
+
+#### Recrop figures in one review
+
+PyMuPDF and Pillow scan the first 30 PDF pages. If they find fewer than 20 distinct figure numbers, they keep scanning until they find 20 or reach page 60. If an appendix reuses a figure number, the extractor keeps the figure from the first 30 pages. Crops keep axis labels, ticks and legends while excluding captions, page headers, labels from adjacent columns and outer whitespace. The extractor joins a framed figure across pages only when the open edges clearly align and the frame styles match.
+
+The extractor saves up to 20 images in `figures/` and passes the numbers and captions of up to five primary candidates to the review model. The default Python cropper uses deterministic rules. Extraction and recropping incur no API fees. The selected provider handles the review and Data Artifacts in separate calls.
+
+Replace `001_Example` with the full directory name under `docs/papers/` and supply the absolute path to the matching PDF. Omit `--figures` to select all existing figures.
+
+```bash
+# Keep the preview in a new directory outside the repository.
+python pipeline/recrop_review.py --slug 001_Example --pdf "/absolute/paper.pdf" \
+  --figures 1,5,6 --preview-dir /tmp/pc-001-preview
+
+# Check the preview, then apply the same selection.
+python pipeline/recrop_review.py --slug 001_Example --pdf "/absolute/paper.pdf" \
+  --figures 1,5,6 --apply
+```
+
+`--apply` updates only existing PNG or WebP images and the HTML export payload `_figs_inline.js`. The review text and source PDF stay unchanged. The command rejects web pages saved with a `.pdf` extension.
+
+- By default, the command backs up files that will change under `.cache/review-recrop/<slug>/`. Use `--apply --no-backup` to skip saving a separate backup.
+- If extraction misses a requested figure, the command stops by default. Add `--partial` to keep those files unchanged and update the rest. The `missing` field lists the files that could not be extracted.
 
 ### 2. Structured Review
 
 | | Description |
 |---|---|
-| **Input** | Extracted text + figures |
-| **Processing** | <ul><li>Claude Sonnet 5.5 writes 7-section Korean reviews (Essence · Motivation · Achievement · How · Originality · Limitation & Further Study + Data Artifacts · Evaluation)</li><li>Technical jargon kept verbatim</li><li>Concurrent workers (default 16)</li></ul> |
+| **Input** | Paper excerpts plus the numbers and captions of up to five candidate figures |
+| **Processing** | <ul><li>Claude Sonnet 5.5 writes six sections in Korean, from Essence through Limitation & Further Study. A separate call to the same provider adds Data Artifacts under Limitation.</li><li>Technical jargon kept verbatim</li><li>Concurrent workers (default 16)</li></ul> |
 | **Output** | <ul><li><code>papers/{slug}/review.md</code></li><li><code>papers/{slug}/index.html</code></li></ul> |
 | **Usage** | Browse reviews in browser with inline figures and auto-linked related papers |
 
@@ -585,7 +608,7 @@ Safety flags: `--strict-pdf` (block fuzzy PDF match), `--slugs A,B,C`, `--dry-ru
 
 ### Concurrency Tuning by Anthropic Tier
 
-`--concurrency N` in the review step controls a paper-level `ThreadPoolExecutor`. Work is I/O bound (Anthropic + Gemini APIs), so the ceiling is **Anthropic's rate limits (RPM / ITPM)**, not the machine. Assume ~30–50K input tokens, ~5–10K output, ~60 s per paper:
+`--concurrency N` in the review step controls a paper-level `ThreadPoolExecutor`. With the default review provider, **Anthropic's rate limits (RPM / ITPM)** typically constrain throughput. Assume ~30–50K input tokens, ~5–10K output, ~60 s per paper:
 
 | Tier | Sonnet RPM (approx) | ITPM (approx) | Recommended `--concurrency` | Notes |
 |------|---------------------|---------------|-----------------------------|-------|
@@ -667,9 +690,9 @@ For calling parts of the pipeline from other code or tuning performance.
 
 **Tool-use schema enforcement** — LLM responses go through Anthropic tool-use schemas (`emit_review`, `emit_insights` Sonnet) so JSON parse jitter is zero and post-hoc fixers were deleted; Sonnet 5.5 and Opus 5.5 reject a forced tool choice and get the same schema through structured outputs (`output_config.format`). Sonnet 5 did sometimes invoke `emit_review` and put the whole XML-tagged review into one field instead of filling the schema; `_review_response_is_complete` keeps such a reply out of the cache and `_salvage_review_data` reparses it (`salvage_reviews.py` repairs files written before that guard existed).
 
-**Figure pre-validator — `api/extract.pre_validate_figure`** — cheap heuristics (file < 4 KB, dimension < 100 px, grayscale variance < 30) skip ~30% of Gemini figure-validation calls, returning Gemini's response shape so callers don't branch.
+**Optional figure validation** — Figure extraction has no API cost by default. Only `extract_figures(..., validate_with_gemini=True)` with a Google key enables paid Gemini checks. The local `pre_validate_figure` screen can reject tiny or nearly blank crops first. Gemini receives the candidate image and caption for any checks sent to it.
 
-**Schema v1 frontmatter** — every `docs/papers/{slug}/review.md` carries v1 YAML frontmatter (generated by `inject_frontmatter.py` from `_papers_index.json`): `title, authors, date, doi, primary_topic, primary_category, all_categories, sub_categories, scores, essence, tags, schema_version`. All readers take the frontmatter fast path, falling back to legacy body-regex.
+**Schema v1 frontmatter** — every `docs/papers/{slug}/review.md` carries v1 YAML frontmatter (generated by `inject_frontmatter.py` from `_papers_index.json`): `title, authors, date, doi, primary_topic, primary_category, all_categories, sub_categories, essence, tags, schema_version`. All readers take the frontmatter fast path, falling back to legacy body-regex.
 
 ## Comparison with Karpathy's LLM Wiki
 

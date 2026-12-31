@@ -189,6 +189,52 @@ class TopicViewVisibilityTests(unittest.TestCase):
 
         self.assertIn(self._link("001_keyless"), self._groups(html)["Other"])
 
+    def test_first_linked_figure_and_shared_caption_stay_out_of_essence(self):
+        slug = "003_group"
+        self._add_paper(slug, license="cc-by")
+        paper = self.papers / slug
+        figures = paper / "figures"
+        figures.mkdir()
+        for name in ("fig1.webp", "fig3.webp", "fig4.webp"):
+            (figures / name).touch()
+        (paper / "review.md").write_text(
+            "# Review\n\n## Essence\n"
+            "![Figure 2](figures/fig2.webp)\n*Unavailable*\n\n"
+            "![Figure 3](figures/fig3.webp) ![Figure 4](figures/fig4.webp)\n\n"
+            "*Shared & verified*\n\nActual summary.\n\n## How\n"
+            "![Figure 1](figures/fig1.webp)\n*Legacy figure*\n", encoding="utf-8")
+        local = self._groups(self._build())["Other"].split("<script", 1)[0]
+        self.assertIn('figures/fig3.webp" alt="Figure 3"', local)
+        self.assertEqual(local.count("Shared &amp; verified"), 1)
+        self.assertIn("<p>Actual summary.</p>", local)
+        for omitted in ("fig1.webp", "fig2.webp", "fig4.webp", "Unavailable", "![", "Legacy figure"):
+            self.assertNotIn(omitted, local)
+        public = self._groups(self._build(public=True))["Other"].split("<script", 1)[0]
+        self.assertIn("figures/fig1.webp", public)
+        self.assertIn("Legacy figure", public)
+        self.assertNotIn("Shared", public)
+        self.assertNotIn("fig3.webp", public)
+        self.records[0]["license"] = "publisher"
+        restricted = self._groups(self._build(public=True))["Other"].split("<script", 1)[0]
+        self.assertIn('class="fig-gated"', restricted)
+        self.assertNotIn("figures/", restricted)
+
+    def test_card_uses_custom_assets_and_never_substitutes_unlinked_fig1(self):
+        paper = self.papers / "002_example"
+        figures = paper / "figures"
+        figures.mkdir(parents=True)
+        (figures / "fig1.png").touch()
+        (figures / "link.webp").symlink_to(figures / "fig1.png")
+        with patch.dict(os.environ, PC_PUBLIC_BUILD="0"):
+            self.assertEqual(builder._card_figure(paper, "No figure")[0], "figures/fig1.png")
+            bad = ("![a](figures/../figures/fig1.png) ![b](figures/link.webp) "
+                   "![c](https://example.org/image.png) ![d](figures/missing.png)")
+            self.assertIsNone(builder._card_figure(paper, bad)[0])
+            for name, label in (("table3.webp", "Table 3"), ("review-chart.webp", "원문 4쪽 도표")):
+                (figures / name).touch()
+                text = f"{bad}\n*Wrong*\n\n![{label}](figures/{name}) *Right*"
+                self.assertEqual(builder._card_figure(paper, text), (f"figures/{name}", label, "Right"))
+
     def test_other_visibility_preserves_public_nd_suppression_and_local_review(self):
         slug = "001_nd_review"
         self._add_paper(slug, license="cc-by-nd")
@@ -202,7 +248,22 @@ class TopicViewVisibilityTests(unittest.TestCase):
         self.assertNotIn(f"ESSENCE-{slug}", public_html)
         self.assertNotIn(f"VERDICT-{slug}", public_html)
         self.assertIn(f"ESSENCE-{slug}", local_html)
-        self.assertIn(f"VERDICT-{slug}", local_html)
+        self.assertNotIn(f"VERDICT-{slug}", local_html)
+
+    def test_legacy_ratings_and_verdict_never_reappear_in_topic_cards(self):
+        self._add_paper("001_legacy")
+        self.records[0]["score"] = 5
+        for public in (False, True):
+            with self.subTest(public=public):
+                html = self._build(public=public)
+                for marker in ("VERDICT-", "data-score", "paper-score", "score-badge",
+                               "dataset.score", ">Evaluation</div>", "평점"):
+                    self.assertNotIn(marker, html)
+                self.assertIn("ESSENCE-001_legacy", html)
+                self.assertIn("data-date=", html)
+                self.assertIn("sortCards('asc'", html)
+                self.assertIn("sortCards('desc'", html)
+                self.assertIn("bm25Score(", html)
 
     def test_local_model_checkbox_exists_only_in_the_local_render(self):
         self._add_paper("001_local_model")

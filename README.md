@@ -293,7 +293,7 @@ ingest하며, `--changed-only --skip-zotero --offline --no-email`로 외부 동�
 | 리뷰 기본 제공자 | `claude-sonnet-5-5` | $2 / $10 |
 | 인사이트 | `claude-sonnet-5` | $2 / $10 |
 | 같이 보면 좋은 논문 | 후보: SPECTER2 + BM25/RRF · 설명: `claude-sonnet-5` | 후보 검색은 로컬 · 설명 캐시 미스 시 위 Sonnet 요율로 과금 |
-| Figure 검증 (vision judge) | `claude-haiku-4-5` | $1 / $5 |
+| PDF 그림 추출·재추출 | 로컬 PyMuPDF + Pillow | **API 호출 0회 → $0** |
 | 타임라인 내러티브 | `claude-opus-5` (5) | $5 / $25 |
 | 타임라인 그림 (PaperBanana) | 플래너·크리틱: `gemini-3.1-pro-preview` · 이미지: `gemini-nano-banana-3` | Gemini 3.1 Pro $2 / $12 (20만 토큰 초과 입력은 $4) + Nano Banana 이미지 요율. 그림 1장당 플래너 입력 ≈ 8.8만 토큰(참조 다이어그램 10개 포함) + 크리틱 ≤3회(각 ≈ 1만) + 이미지 ≤3장. 참조 다이어그램 선택은 로컬 BM25(`lib/paperbanana.rank_references`)라 과금이 없습니다 — 2026-12-25 이전에는 PaperBanana Retriever가 장당 81만 토큰을 Gemini에 보내 장당 약 $3.3가 추가로 들었습니다 |
 | 분류 | — (HDBSCAN + UMAP) | **LLM 호출 0회 → $0** |
@@ -302,7 +302,8 @@ ingest하며, `--changed-only --skip-zotero --offline --no-email`로 외부 동�
 **편당 리뷰 대략치** — 리뷰 1편은 논문 본문 발췌 + 프롬프트를 입력, 6섹션 한국어 리뷰를 출력합니다. 대략 입력 ~15k · 출력 ~4k 토큰으로 잡으면:
 
 - `15k × $2/1M + 4k × $10/1M ≈ $0.03 + $0.04 = ~$0.07` (2026-12 실측 8편 평균: 입력 20.4k · 출력 2.8k 토큰, $0.069)
-- 관련 논문 설명 비용은 별도입니다. Sonnet 5 요율을 적용하되, 쌍당 입력은 두 논문 요약 수준(약 2k 토큰)이라 논문 쌍 수·설명 캐시 적중률에 따라 달라지며 위 편당 리뷰 추정치를 그대로 적용할 수 없습니다. 유효한 설명 캐시를 재사용하면 해당 쌍의 LLM 재호출은 없습니다. Figure 검증(Haiku) 비용도 별도입니다.
+- 관련 논문 설명 비용은 별도입니다. Sonnet 5 요율을 적용하되, 쌍당 입력은 두 논문 요약 수준(약 2k 토큰)이라 논문 쌍 수·설명 캐시 적중률에 따라 달라지며 위 편당 리뷰 추정치를 그대로 적용할 수 없습니다. 유효한 설명 캐시를 재사용하면 해당 쌍의 LLM 재호출은 없습니다.
+- Data Artifacts는 같은 제공자에 별도로 요청합니다. 그림 검증은 Python에서 `extract_figures(..., validate_with_gemini=True)`로 켜고 Google 키가 있으면 Gemini에 그림과 캡션을 보낼 수 있으며 검증 비용이 추가됩니다.
 
 **월간 리뷰·타임라인 대략치** — 주간 ~20편(월 ~80편) 사이클 기준, 관련 논문 설명 비용 제외:
 
@@ -320,7 +321,7 @@ ingest하며, `--changed-only --skip-zotero --offline --no-email`로 외부 동�
 | 경로 | 기능 (ID) | 설명 |
 |------|-----------|------|
 | Read | 열람 · `institution-export` · `extract` | 생성된 리뷰·검색·타임라인 열람(키 없음), 공개 기관표 내보내기, 로컬 PDF 텍스트·그림 추출 |
-| AI | **구조화 리뷰** `review` | `local_review.py`: PDF에서 텍스트/Figure 추출 → 선택한 제공자가 7개 섹션(Essence·Motivation·Achievement·How·Originality·Limitation & Further Study·Evaluation) 한국어 리뷰 작성. Limitation 아래 Data Artifacts는 [데이터 인위성 지도](https://app.jehyunlee.dev/dataartifact/) 기준으로 논문이 범할 수 있는 오류를 짚음(새로 생성·재생성되는 리뷰에만 포함, 기존 리뷰에 일괄 보강하지 않음) → HTML + 서지 사이드카. Curio Review 생성은 등록과 관련 논문 연결도 수행 |
+| AI | **구조화 리뷰** `review` | `local_review.py`가 PDF에서 본문과 그림을 추출하고 선택한 제공자가 한국어 리뷰 6개 섹션(Essence·Motivation·Achievement·How·Originality·Limitation & Further Study)을 작성합니다. 새로 쓰거나 다시 쓴 리뷰에는 마지막 섹션 아래 [Data Artifacts](https://app.jehyunlee.dev/dataartifact/) 분석이 들어갑니다. 평점과 총평은 생성하지 않습니다. HTML과 서지 사이드카를 만들고 Curio에서는 등록과 관련 논문 연결도 수행합니다. |
 | AI | `summary` · `chat` · `comparison` | 선택한 PDF 본문만 근거로 **원문 인용이 붙은 주장**을 생성. 인용을 찾을 수 없는 답변은 거부. 요약·질의는 로컬 oMLX 모델 가능 |
 | AI | **AI Chat / Citedby** | PDF와 멀티턴 대화, 인용 계보 분석 — Zotero 플러그인의 기존 기능 |
 | Collection | `keyword-search` · `semantic-search` | BM25 색인·조회(키 없음) / Gemini 임베딩 hybrid 색인·조회(Google 키) |
@@ -373,6 +374,29 @@ Review 생성은 등록된 리뷰의 관련 논문 연결만 수행하며, 나�
 
 **브라우저 안에서**: Deep Research(키 자동 감지)와 Audio Overview(Gemini TTS → MP3)가 동작합니다.
 **Option 분기**: `--insights`(크로스카테고리 인사이트 + 네트워크) · `--mode deploy`(Cloudflare + gh-pages).
+
+### 리뷰 한 편의 그림 다시 자르기
+
+PyMuPDF와 Pillow가 PDF의 첫 30쪽을 살펴보고, 서로 다른 그림 번호가 20개 미만이면 60쪽을 한도로 탐색을 이어갑니다. 이후 부록에서 번호가 겹치면 첫 30쪽에서 찾은 그림을 유지합니다. 축 이름·눈금·범례는 남기고 캡션·머리글·옆 단의 표기와 바깥 여백은 제외합니다. 여러 쪽에 걸친 그림은 쪽 경계에서 열린 테두리의 위치와 서식이 명확히 일치할 때만 이어 붙입니다.
+
+`figures/`에 최대 20장을 저장하고, 본문 그림 후보 최대 5장의 번호와 캡션을 리뷰 모델에 전달합니다. 기본 그림 추출과 재추출은 로컬 Python에서 같은 규칙으로 실행되며 API 비용이 없습니다.
+
+`001_Example`은 `docs/papers/` 아래의 전체 폴더명으로, PDF 경로는 해당 논문의 원본 절대 경로로 바꾸세요. `--figures`를 생략하면 기존 그림 전체가 대상입니다.
+
+```bash
+# 1·5·6번을 저장소 밖의 새 폴더에 미리보기로 저장
+python pipeline/recrop_review.py --slug 001_Example --pdf "/absolute/paper.pdf" \
+  --figures 1,5,6 --preview-dir /tmp/pc-001-preview
+
+# 미리보기를 확인한 뒤 같은 그림에 적용
+python pipeline/recrop_review.py --slug 001_Example --pdf "/absolute/paper.pdf" \
+  --figures 1,5,6 --apply
+```
+
+`--apply`는 기존 PNG·WebP와 HTML 내보내기용 `_figs_inline.js`만 갱신합니다. 리뷰 본문과 원본 PDF는 그대로 둡니다. 파일명이 `.pdf`로 끝나더라도 실제 내용이 웹페이지이면 재추출을 중단합니다.
+
+- 기본적으로 바뀔 파일을 `.cache/review-recrop/<slug>/`에 백업합니다. `--apply --no-backup`을 쓰면 별도 백업을 남기지 않습니다.
+- 선택한 그림 중 추출되지 않은 번호가 있으면 기본적으로 적용을 중단합니다. `--partial`을 추가하면 해당 번호의 기존 파일을 유지하고 나머지 그림만 갱신합니다. 추출하지 못한 파일은 실행 결과의 `missing`에 표시됩니다.
 
 ## Citedby — 한 논문에서 시작하는 인용 계보 분석
 

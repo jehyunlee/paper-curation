@@ -42,6 +42,7 @@ PIPELINE_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(PIPELINE_DIR))
 from config_loader import DOCS_DIR, PAPERS_DIR, get_google_key, get_topic_dir, get_papers_index_path
 from lib import license_util
+from lib.review_sections import without_evaluation
 
 BUILD_MODES = {"hybrid", "bm25"}
 
@@ -114,21 +115,35 @@ def _znorm(s):
     return re.sub(r"[^a-z0-9]", "", (s or "").lower())
 
 
+def _normalized_arxiv_id(value):
+    """Keep explicit versions and legacy archive names when unwrapping links."""
+    value = (value or "").strip()
+    url = re.fullmatch(r"https?://arxiv\.org/(?:abs|pdf)/([^?#]+)(?:[?#].*)?", value, re.I)
+    if url:
+        value = url.group(1).rstrip("/").removesuffix(".pdf")
+    else:
+        value = re.sub(r"^(?:arxiv:\s*|(?:https?://doi\.org/)?10\.48550/arxiv\.)",
+                       "", value, flags=re.I)
+    if re.fullmatch(r"(?:\d{4}\.\d{4,5}|[a-z][a-z.-]*/\d{7})(?:v[1-9]\d*)?", value, re.I):
+        return value
+    return ""
+
+
 def _resolve_external(title, doi, arxiv):
     """(clean_doi, clean_arxiv, external_url): prefer a valid 10.x DOI, then an
     arXiv id (incl. one mislabeled into the doi field), then a Zotero URL."""
     doi = (doi or "").strip()
-    arxiv = (arxiv or "").strip()
-    if not arxiv and re.search(r"ar[xX]iv", doi):
-        m = re.search(r"(\d{4}\.\d{4,5})", doi)
-        if m:
-            arxiv = m.group(1)
-    if not re.match(r"^10\.\d{3,}/", doi):
+    doi_arxiv = _normalized_arxiv_id(doi) if "arxiv" in doi.lower() else ""
+    arxiv = _normalized_arxiv_id(arxiv) or doi_arxiv
+    if not re.match(r"^10\.\d{3,}/", doi) or (
+            doi.lower().startswith("10.48550/arxiv.") and not doi_arxiv):
         doi = ""  # drop placeholders / mislabeled ids
     z = _zotero_meta().get(_znorm(title)) or {}
     if not doi:
         zd = (z.get("doi") or "").strip()
-        if re.match(r"^10\.\d{3,}/", zd):
+        # A title match alone cannot override the review's arXiv identity.
+        if re.match(r"^10\.\d{3,}/", zd) and (
+                not arxiv or zd.casefold() == f"10.48550/arxiv.{arxiv}".casefold()):
             doi = zd
     zurl = (z.get("url") or "").strip()
     if doi:
@@ -150,29 +165,14 @@ def _resolve_google_key() -> str:
 # retrieved first when there is a tie). "How" carries method details,
 # "Achievement" carries results, "Originality" carries novelty framing.
 #
-# Limitation/Evaluation 은 모든 review.md 에 100% 존재하지만 누락돼 있었음:
-#   - Limitation: 약점·미해결 과제 검색 ("이 분야 한계는?")
-#   - Evaluation: 벤치마크·메트릭 검색 ("X benchmark 성능 비교")
-# extract_sections() 가 'Limitation & Further Study' → 'Limitation' 키로
-# 정규화하므로 짧은 이름으로 매칭 가능.
+# Keep scientific Evaluation sections (benchmarks, metrics). parse_review
+# removes the old subjective rubric before splitting sections.
 #
 # Related Papers 는 cross-citation noise (다른 논문 제목/저자 leak) 우려로 보류.
 SECTIONS_TO_INDEX = [
     "Essence", "Motivation", "How", "Achievement", "Originality",
     "Limitation", "Evaluation",
 ]
-
-# Evaluation 섹션의 점수 루브릭 줄("- Novelty: 4/5" 등)은 거의 모든
-# 논문에서 동일한 scaffolding 이라, 그대로 임베딩하면 ~2362 개의 사실상
-# 중복 벡터가 생겨 top-k 검색을 오염시킨다. chunking 전에 이 점수 줄만
-# 제거하고 paper-specific 한 **총평** 산문만 남긴다. (점수만 있고 산문이
-# 없으면 MIN_CHUNK_CHARS 미달로 자연히 chunk 가 빠진다.) Limitation 은
-# 진짜 산문이므로 그대로 둔다.
-EVAL_RUBRIC_LINE_RE = re.compile(
-    r"(?im)^[ \t]*[-*]?\s*"
-    r"(?:Novelty|Technical\s+Soundness|Significance|Clarity|Overall)"
-    r"\s*[:：]\s*\d+(?:\.\d+)?\s*/\s*\d+(?:\.\d+)?\s*$\n?"  # 4/5 또는 4.5/5
-)
 
 H2_RE = re.compile(r"^##\s+(.+?)\s*$", re.MULTILINE)
 FIGURE_RE = re.compile(
@@ -235,14 +235,13 @@ def _captions_from_text(text_md: str) -> dict:
 
 
 def extract_figures(md_text: str, slug: str, *, include_source_text: bool = True) -> list:
-    """Return every figure that physically exists on disk for this paper.
+    """Return on-disk figures, including those not cited in review.md.
 
-    PyMuPDF extracts up to 5 figures per paper, but the Claude-written
-    review.md typically only cites 1-3 of them in fig_essence /
-    fig_achievement / fig_how. The rest sit on disk unused.
+    A figure may have both an intermediate PNG and its published WebP.
+    Index the version linked from the review, or prefer WebP for extras.
 
     Caption resolution priority for each on-disk file:
-      1. The italic caption authored by Claude in review.md (Korean)
+      1. Descriptive alt text or a matching standalone review.md caption
       2. The original "Figure N: ..." sentence pulled from text.md
          (English, PyMuPDF extraction of the PDF body)
       3. A numeric "Figure N" placeholder
@@ -251,11 +250,46 @@ def extract_figures(md_text: str, slug: str, *, include_source_text: bool = True
     Public indexes use review-authored captions or the numeric fallback so
     no excerpt from text.md is copied into a deployed artifact.
     """
-    # 1) Captions Claude wrote in review.md (Korean alt text on the image)
+    # 1) Only pair a single image with an explicitly labelled italic line.
+    label = re.compile(
+        r"(?<!\w)(?:(Figure|Fig\.?|그림|Table|표)[ \t]*(\d+|[IVX]+\b)|기사 수치로 재구성)",
+        re.IGNORECASE,
+    )
+    italic_line = re.compile(r"[ \t]*(?:\r?\n[ \t]*)+\*([^*\r\n]+)\*[ \t]*\r?$", re.M)
+
+    def label_key(match):
+        if not match[1]:
+            return "기사 수치로 재구성"
+        kind = "table" if match[1].lower() in ("table", "표") else "figure"
+        return kind, match[2].upper()
+
+    def review_caption(image, alt, path):
+        expected = label.fullmatch(alt or Path(path).stem)
+        line_start = md_text.rfind("\n", 0, image.start()) + 1
+        if not expected or md_text[line_start:image.start()].strip():
+            return alt
+        italic = italic_line.match(md_text, image.end())
+        if not italic:
+            return alt
+        caption = italic[1].strip()
+        actual = label.match(caption)
+        if not actual or label_key(actual) != label_key(expected):
+            return alt
+        tail = caption[actual.end():]
+        if not re.match(r"[.:：][ \t]+\S", tail) or label.search(tail):
+            return alt
+        return caption
+
     caption_by_path: dict = {}
+    linked = set()
+    previous_end = None
     for m in FIGURE_RE.finditer(md_text):
         cap = m.group(1).strip()
         path = m.group(2)  # "figures/fig1.webp"
+        linked.add(path)
+        if previous_end is None or md_text[previous_end:m.start()].strip():
+            cap = review_caption(m, cap, path)
+        previous_end = m.end()
         if cap and path not in caption_by_path:
             caption_by_path[path] = cap
 
@@ -279,8 +313,36 @@ def extract_figures(md_text: str, slug: str, *, include_source_text: bool = True
         if f.suffix.lower() in (".webp", ".png", ".jpg", ".jpeg")
     )
 
+    # Only group our own numbered files. Keep explicitly linked variants,
+    # different crops, manually named panels and unrecognised formats intact.
+    variants = set(files)
+    skip = set()
+    for name in files:
+        if not re.fullmatch(r"fig\d+\.png", name):
+            continue
+        webp = Path(name).with_suffix(".webp").name
+        if webp not in variants:
+            continue
+        png_linked = f"figures/{name}" in linked
+        if png_linked and f"figures/{webp}" in linked:
+            continue
+        try:
+            from PIL import Image, ImageChops
+            with Image.open(fig_dir / name) as a, Image.open(fig_dir / webp) as b:
+                if a.size == b.size:
+                    # A lossy WebP can differ slightly from its PNG. Compare
+                    # reduced colours, not just dimensions or the file name.
+                    a.thumbnail((64, 64))
+                    b.thumbnail((64, 64))
+                    difference = ImageChops.difference(a.convert("RGBA"), b.convert("RGBA"))
+                    if all(high <= 12 for low, high in difference.getextrema()):
+                        skip.add(webp if png_linked else name)
+        except (ImportError, OSError, ValueError):
+            continue
     figures = []
     for fname in files:
+        if fname in skip:
+            continue
         rel = f"figures/{fname}"
         # Prefer the human-written Korean caption from review.md.
         cap = caption_by_path.get(rel, "")
@@ -322,7 +384,7 @@ def parse_review(md_path: Path, slug: str, *, include_source_text: bool = True,
     regex parsing for any review.md not yet migrated.
     """
     try:
-        text = md_path.read_text(encoding="utf-8")
+        text = without_evaluation(md_path.read_text(encoding="utf-8"))
     except Exception as e:
         print(f"  WARN: {slug}: cannot read review.md ({e})")
         return None
@@ -342,7 +404,7 @@ def parse_review(md_path: Path, slug: str, *, include_source_text: bool = True,
                 if isinstance(fm.get("authors"), list):
                     authors = [str(a).strip() for a in fm["authors"] if str(a).strip()]
                 doi = str(fm.get("doi") or "").strip()
-                arxiv = str(fm.get("arxiv") or "").strip()
+                arxiv = _normalized_arxiv_id(str(fm.get("arxiv") or ""))
                 journal = str(fm.get("journal") or "").strip()
             except Exception:
                 pass
@@ -357,14 +419,18 @@ def parse_review(md_path: Path, slug: str, *, include_source_text: bool = True,
         body_authors = [a.strip() for a in am.group(1).split(",") if a.strip()]
         if len(body_authors) > len(authors):
             authors = body_authors
+    # Later sections may cite a different paper's identifiers.
+    header = H2_RE.split(body, maxsplit=1)[0]
     if not doi:
-        dm = re.search(r"\*\*DOI\*\*:\s*\[?([^\]\s\)]+)", body)
+        dm = re.search(r"\*\*DOI\*\*:\s*\[?([^\]\s\)]+)", header)
         if dm:
             doi = dm.group(1).strip()
     if not arxiv:
-        xm = re.search(r"arxiv\.org/abs/([0-9.]+)", body)
-        if xm:
-            arxiv = xm.group(1).strip()
+        for link in re.finditer(r"""https?://arxiv\.org/(?:abs|pdf)/[^\s<>\[\]()|"']+""",
+                                header, re.I):
+            arxiv = _normalized_arxiv_id(link.group().rstrip(".,;"))
+            if arxiv:
+                break
 
     first_author = authors[0] if authors else ""
 
@@ -385,12 +451,7 @@ def parse_review(md_path: Path, slug: str, *, include_source_text: bool = True,
     for sec_name in SECTIONS_TO_INDEX:
         if sec_name not in sections:
             continue
-        raw = sections[sec_name]
-        # Evaluation 은 점수 루브릭 줄을 떼어내 중복 벡터 오염을 막는다.
-        # (총평 산문만 남으면 paper-specific, 점수만 있으면 MIN 미달로 drop)
-        if sec_name == "Evaluation":
-            raw = EVAL_RUBRIC_LINE_RE.sub("", raw)
-        cleaned = clean_chunk_text(raw)
+        cleaned = clean_chunk_text(sections[sec_name])
         if len(cleaned) < MIN_CHUNK_CHARS:
             continue
         if len(cleaned) > MAX_CHUNK_CHARS:

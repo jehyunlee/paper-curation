@@ -469,6 +469,11 @@ def register(papers_dir: str | Path, slug: str, token: str, entry: dict[str, Any
                     merged[key] = value
                 else:
                     merged.setdefault(key, value)
+        # Older Curio clients and previous index rows can still carry the
+        # retired review rubric. Remove only its top-level metadata; nested
+        # research metrics and connection/search scores remain untouched.
+        for key in ("score", "scores", "verdict"):
+            merged.pop(key, None)
         if "key" in merged and "zotero_item_key" not in merged:
             merged["zotero_item_key"] = merged["key"]
         from lib.doi_status import classify_doi

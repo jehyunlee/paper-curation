@@ -427,7 +427,7 @@ def _sync_review_metadata(papers: Path, slug: str) -> None:
     parsed = parse_review(slug)
     if not isinstance(parsed, dict):
         raise ValueError("review metadata could not be parsed")
-    fields = ("essence", "score", "has_figures", "text_md_sha256")
+    fields = ("essence", "has_figures", "text_md_sha256")
     metadata = {name: parsed[name] for name in fields}
     index = load_index_strict(papers)
     matches = [entry for entry in index if entry.get("slug") == slug]
@@ -438,8 +438,12 @@ def _sync_review_metadata(papers: Path, slug: str) -> None:
         from lib.doi_status import classify_doi
         status = classify_doi(entry.get("doi"), papers / slug)
         metadata.update(doi_status=status, doi_verified=status == "verified")
-    if any(entry.get(name) != value for name, value in metadata.items()):
-        entry.update(metadata)
+    previous = entry.copy()
+    entry.update(metadata)
+    # Match the full index rebuild without touching nested connection scores.
+    for key in ("score", "scores", "verdict"):
+        entry.pop(key, None)
+    if entry != previous:
         atomic_write_json(papers / "_papers_index.json", index)
 
 

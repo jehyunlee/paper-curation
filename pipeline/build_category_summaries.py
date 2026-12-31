@@ -101,7 +101,7 @@ def generate_description_ko(cat_name, papers, sub_themes, client, topic="ai4s"):
     invariant gate (length, korean ratio, [NNN] residue, terminal punct)
     위반 시 1회 자동 재호출.
     """
-    top = sorted(papers, key=lambda x: -x.get("score", 0))[:20]
+    top = papers[:20]
     refs = "\n".join(f"[{p['slug'].split('_')[0]}] {p['title'][:60]}" for p in top)
     sub_names = ", ".join(st["name"] for st in sub_themes)
 
@@ -131,7 +131,7 @@ Sub-themes: {sub_names}
 def generate_sub_theme_ko(cat_name, st_name, st_desc, papers, client):
     """Sub-theme 한글 설명 생성 ([NNN] 마커). invariant gate 적용."""
     refs = "\n".join(f"[{p['slug'].split('_')[0]}] {p['title'][:60]}"
-                     for p in sorted(papers, key=lambda x: -x.get('score', 0))[:8])
+                     for p in papers[:8])
     if not refs:
         return st_desc
 
@@ -242,17 +242,23 @@ def _run_category_summary(topic="ai4s", *, regen_ko=False, categories=None):
             else:
                 sub_themes = []
 
-            top = sorted(plist, key=lambda x: -x.get("score", 0))[:20]
+            top = plist[:20]
 
             summaries.append({
                 "category": cat_name,
                 "description": f"AI for Science category: {cat_name}",
                 "count": len(plist),
-                "avg_score": round(sum(p.get("score", 0) for p in plist) / max(1, len(plist)), 2),
                 "sub_themes": sub_themes,
                 "papers": [{"slug": p["slug"], "dir": p["slug"], "title": p["title"],
-                            "score": p.get("score", 0), "date": p.get("date", "")} for p in top],
+                            "date": p.get("date", "")} for p in top],
             })
+
+    # Selective updates and --regen-ko may reuse summaries from older builds.
+    for summary in summaries:
+        summary.pop("avg_score", None)
+        for paper in summary.get("papers") or []:
+            if isinstance(paper, dict):
+                paper.pop("score", None)
 
     print("\nGenerating Korean descriptions (parallel per-category)...")
     issues = []

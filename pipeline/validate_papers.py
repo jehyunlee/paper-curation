@@ -23,6 +23,7 @@ from pathlib import Path
 
 from config_loader import PAPERS_DIR as _PAPERS_DIR, DOCS_DIR, get_topic_dir
 from lib import interaction_map
+from lib.review_sections import without_evaluation
 PAPERS_DIR = str(_PAPERS_DIR)
 
 try:
@@ -74,18 +75,16 @@ def check_truncated_sections(review_path):
     한국어 문장 끝은 매우 다양하므로, 확실한 경우만:
     1. 닫히지 않은 마크다운 bold (**가 홀수 개)
     2. 본문 섹션이 비어있음 (## 제목만 있고 내용 없음)
-    3. 본문이 극히 짧음 (50자 미만, Evaluation 제외)
+    3. 본문이 극히 짧음 (50자 미만)
     """
     issues = []
     with open(review_path, "r", encoding="utf-8") as f:
-        content = f.read()
+        content = without_evaluation(f.read())
 
     sections = re.split(r'^## ', content, flags=re.MULTILINE)
     for sec in sections[1:]:
         lines = sec.strip().split("\n")
         sec_name = lines[0].strip()
-        if sec_name in ("Evaluation",):
-            continue
         body_lines = [l.strip() for l in lines[1:] if l.strip()
                       and not l.strip().startswith("#")
                       and not l.strip().startswith("![")

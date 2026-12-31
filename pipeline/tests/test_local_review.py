@@ -58,16 +58,6 @@ REVIEW = """# Contract Paper
 ## Limitation & Further Study
 
 근거와 일반화 범위의 한계를 설명합니다.
-
-## Evaluation
-
-- **Novelty**: 4/5
-- **Technical Soundness**: 4/5
-- **Significance**: 4/5
-- **Clarity**: 4/5
-- **Overall**: 4/5
-
-**총평**: 검증 가능한 결론입니다.
 """
 HTML = (
     "<!DOCTYPE html><html lang=\"ko\"><head><title>Contract Paper</title></head>"
@@ -1003,15 +993,9 @@ class LocalReviewContractTests(unittest.TestCase):
             "how": "방법 " + section,
             "originality": "독창성 " + section,
             "limitation": "한계 " + section,
-            "verdict": "판정",
             "fig_essence": 0,
             "fig_achievement": 0,
             "fig_how": 0,
-            "novelty": 4,
-            "technical": 4,
-            "significance": 4,
-            "clarity": 4,
-            "overall": 4,
         }
         fake_anthropic = SimpleNamespace(Anthropic=lambda **_kwargs: object())
         with (
@@ -1072,6 +1056,15 @@ class LocalReviewContractTests(unittest.TestCase):
 
 
 class RealPrimitiveIntegrationTests(unittest.TestCase):
+    def test_unrated_review_still_requires_limitation_text(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "review.md"
+            path.write_text(REVIEW, encoding="utf-8")
+            self.assertTrue(local._valid_review(path))
+            path.write_text(REVIEW.rsplit("근거와", 1)[0] + "### Data Artifacts\n- evidence\n",
+                            encoding="utf-8")
+            self.assertFalse(local._valid_review(path))
+
     def test_real_pdf_review_renderer_and_sidecar_with_only_provider_mocked(self):
         import fitz
         import run_update_force as engine
@@ -1083,7 +1076,7 @@ class RealPrimitiveIntegrationTests(unittest.TestCase):
         ]
         properties = engine.REVIEW_TOOL_SCHEMA["input_schema"]["properties"]
         payload = {
-            name: (0 if name.startswith("fig_") else 3)
+            name: 0
             if spec["type"] == "integer"
             else ("검증용 논문의 동작과 근거를 설명하는 테스트 리뷰 문장입니다. "
                   "섹션을 채우는 필드는 작성기의 최소 길이 튋을 넘어야 하므로 두 문장으로 썼다.")
@@ -1160,6 +1153,8 @@ class RealPrimitiveIntegrationTests(unittest.TestCase):
             sidecar = json.loads((output / "bibliography.json").read_text(encoding="utf-8"))
             self.assertIn(title, html)
             self.assertIn("Research Consortium", review)
+            self.assertNotIn("## Evaluation", review)
+            self.assertNotIn("eval-badge", html)
             self.assertIn("### Data Artifacts\n\n- **선택 편향** (Selection bias) · 2 포착·표본 · ●●○", review)
             self.assertEqual(sidecar["creators"], creators)
             self.assertEqual(sidecar["review"]["model"], "claude-sonnet-5-5")

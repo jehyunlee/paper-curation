@@ -580,15 +580,35 @@ class ReviewKGIntegrationTests(unittest.TestCase):
 
 
 class ReviewMetadataSyncTests(unittest.TestCase):
+    def test_refresh_parsed_review_without_ratings(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            papers = Path(temporary)
+            slug = "042_Contract"
+            directory = papers / slug
+            (directory / "figures").mkdir(parents=True)
+            (directory / "figures" / "fig1.webp").touch()
+            (directory / "review.md").write_text("# Example\n## Essence\nFresh summary.\n", encoding="utf-8")
+            path = papers / "_papers_index.json"
+            path.write_text(json.dumps([{"slug": slug, "has_figures": False}]), encoding="utf-8")
+            with patch("build_papers_index.PAPERS_DIR", str(papers)):
+                views._sync_review_metadata(papers, slug)
+                with patch("lib.atomic_io.atomic_write_json") as write:
+                    views._sync_review_metadata(papers, slug)
+                    write.assert_not_called()
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8")), [
+                {"slug": slug, "essence": "Fresh summary.", "has_figures": True, "text_md_sha256": ""}
+            ])
+
     def test_review_metadata_updates_without_replacing_corpus_owned_fields(self):
         with tempfile.TemporaryDirectory() as temporary:
             papers = Path(temporary)
-            original = {"slug": "042_Contract", "topics": ["demo"], "score": 1,
-                        "connections": [{"slug": "043_Neighbor"}],
+            original = {"slug": "042_Contract", "topics": ["demo"],
+                        "connections": [{"slug": "043_Neighbor", "score": 0.8}],
                         "classifications": {"demo": {"primary_category": "Existing"}}, "tags": ["keep"]}
             path = papers / "_papers_index.json"
-            path.write_text(json.dumps([original]), encoding="utf-8")
-            metadata = {"essence": "Fresh review essence", "score": 4,
+            stale = {**original, "score": 1, "scores": {}, "verdict": "obsolete"}
+            path.write_text(json.dumps([stale]), encoding="utf-8")
+            metadata = {"essence": "Fresh review essence",
                         "has_figures": True, "text_md_sha256": "new-hash"}
             with patch("build_papers_index.parse_review", return_value=metadata) as parse:
                 views._sync_review_metadata(papers, original["slug"])

@@ -25,10 +25,13 @@ VALID = {
     "known": "기존 연구입니다.", "gap": "해결할 간극입니다.", "why": "중요한 이유입니다.",
     "approach": "제안 방법입니다.", "achievement": "검증된 성과입니다. " + _SECTION, "fig_achievement": 0,
     "how": "실험 방법입니다. " + _SECTION, "fig_how": 0, "originality": "독창성입니다. " + _SECTION,
-    "limitation": "한계입니다. " + _SECTION, "novelty": 4, "technical": 4, "significance": 4,
-    "clarity": 4, "overall": 4, "verdict": "신뢰할 수 있는 결론입니다.",
+    "limitation": "한계입니다. " + _SECTION,
 }
 
+LEGACY_RATINGS = {
+    "novelty": 4, "technical": 2, "significance": 3, "clarity": 4, "overall": 4,
+    "verdict": "RETIRED-VERDICT",
+}
 
 ARTIFACTS = [{"id": "streetlight", "rel": 2, "evidence": "공개 데이터셋만 썼다.",
               "note": "빠진 대상을 확인해야 한다."}]
@@ -57,7 +60,7 @@ class ReviewCompletenessGateTests(unittest.TestCase):
         self.assertFalse(engine._review_response_is_complete({**VALID, "achievement": "검증된 성과를 스무 글자로 다 채운다."}))
 
     def test_short_non_section_fields_stay_allowed(self):
-        self.assertTrue(engine._review_response_is_complete({**VALID, "known": "짧은 문장.", "verdict": "짧은 총평."}))
+        self.assertTrue(engine._review_response_is_complete({**VALID, "known": "짧은 문장."}))
 
 
 def _xml_dump(fields: dict, open_tag=lambda t: f"<{t}>", close=True) -> str:
@@ -80,7 +83,13 @@ class MalformedTagSalvageTests(unittest.TestCase):
     def test_open_tag_with_an_attribute(self):
         dump = _xml_dump(VALID).replace("<achievement>", '<achievement fig="0">')
         fixed = self.assert_recovers({"essence": dump}, "achievement")
-        self.assertEqual(fixed["overall"], 4)
+        self.assertEqual(fixed["fig_how"], VALID["fig_how"])
+
+    def test_old_unclosed_xml_scores_do_not_spill_into_limitation(self):
+        dump = _xml_dump({**VALID, **LEGACY_RATINGS}, close=False)
+        fixed = self.assert_recovers({"essence": dump}, "limitation")
+        self.assertTrue(LEGACY_RATINGS.keys().isdisjoint(fixed))
+        self.assertNotIn("RETIRED-VERDICT", str(fixed))
 
     def test_open_tag_with_a_stray_quote(self):
         dump = _xml_dump(VALID).replace("<originality>", '<originality">')
@@ -186,8 +195,13 @@ class ReviewProviderIntegrationTests(unittest.TestCase):
             self.assertEqual(artifact_call.args[:2], (provider, model))
             review = (self.dir / "review.md").read_text(encoding="utf-8")
             self.assertIn("## Essence", review)
-            self.assertIn("## Evaluation", review)
-            limitation = review.split("## Limitation & Further Study", 1)[1].split("## Evaluation", 1)[0]
+            self.assertNotIn("## Evaluation", review)
+            self.assertNotIn("**총평**", review)
+            self.assertNotIn("/5", review)
+            self.assertEqual(set(review_call.args[4]["properties"]), set(VALID))
+            self.assertEqual(set(review_call.args[4]["required"]), set(VALID))
+            self.assertEqual(engine.validate_review_format(str(self.dir)), [])
+            limitation = review.split("## Limitation & Further Study", 1)[1]
             self.assertIn("### Data Artifacts", limitation)
             self.assertIn("- **가로등 효과** (Streetlight effect) · 1 지표 설계 · ●●○", limitation)
             self.assertIn("  - 근거: 공개 데이터셋만 썼다.", limitation)
@@ -195,6 +209,39 @@ class ReviewProviderIntegrationTests(unittest.TestCase):
             self.assertIn("streetlight | 가로등 효과 | design |", artifact_call.args[2])
             self.assertIn("source evidence", artifact_call.args[3])
             self.assertNotIn("data_artifacts", review_call.args[4]["properties"])
+
+    def test_legacy_cache_reuses_science_without_regenerating_ratings(self):
+        import lib.text_providers as providers
+        from audit_reviews import audit_one
+
+        cache = self.dir / "cache"
+        evidence = {}
+        with patch.object(providers, "generate_structured", side_effect=_by_capability):
+            self.assertTrue(engine.write_review(self.item, str(self.dir), [], cache_dir=cache,
+                                                cache_evidence=evidence))
+        path = Path(evidence["path"])
+        original = json.loads(path.read_text(encoding="utf-8"))
+        legacy = {**VALID, **LEGACY_RATINGS}
+        embedded = {**VALID, "limitation": VALID["limitation"] +
+                    "\n\n## Evaluation\n\n- Overall: 3/5\n**총평**: RETIRED-VERDICT"}
+        for kind, result in (("fields", legacy), ("XML", {"essence": _xml_dump(legacy)}),
+                             ("Markdown", embedded)):
+            with self.subTest(kind=kind):
+                path.write_text(json.dumps({**original, "result": result}), encoding="utf-8")
+                before = path.read_bytes()
+                evidence = {}
+                with patch.object(providers, "generate_structured", side_effect=AssertionError) as call:
+                    self.assertTrue(engine.write_review(self.item, str(self.dir), [], cache_dir=cache,
+                                                        cache_evidence=evidence))
+                    call.assert_not_called()
+                self.assertTrue(evidence["verified"])
+                self.assertEqual(path.read_bytes(), before)
+                review = (self.dir / "review.md").read_text(encoding="utf-8")
+                self.assertIn(VALID["limitation"].strip(), review)
+                self.assertIn("### Data Artifacts", review)
+                self.assertNotIn("RETIRED-VERDICT", review)
+                self.assertNotIn("## Evaluation", review)
+                self.assertIsNone(audit_one(str(self.dir)))
 
     def test_malformed_provider_data_is_not_published_or_cached_complete(self):
         import lib.text_providers as providers

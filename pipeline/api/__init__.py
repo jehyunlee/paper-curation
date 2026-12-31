@@ -91,10 +91,10 @@ def extract_text(pdf_path, slug_dir):
     return _impl(pdf_path, slug_dir)
 
 
-def extract_figures(pdf_path, slug_dir):
-    """Render Figures from a PDF into ``slug_dir/figures/``."""
+def extract_figures(pdf_path, slug_dir, *, validate_with_gemini=False):
+    """Crop PDF figures locally. Sending images to Gemini requires explicit opt-in."""
     from run_update_force import extract_figures as _impl
-    return _impl(pdf_path, slug_dir)
+    return _impl(pdf_path, slug_dir, validate_with_gemini=validate_with_gemini)
 
 
 def write_review(item, slug_dir, figures):

@@ -22,6 +22,7 @@ PAPERS_DIR = str(_PAPERS_DIR)
 from lib.dateutil import normalize_date as normalize_date_to_yyyymm
 from lib.doi import clean_doi
 from lib.doi_status import classify_doi
+from lib.review_sections import without_evaluation
 
 
 _CITATION_KEYS = ("citation_count", "citations_source", "citations_asof",
@@ -73,7 +74,7 @@ def _text_md_sha256(slug):
 
 
 def parse_review(slug):
-    """review.md에서 메타데이터와 평가 점수를 추출.
+    """review.md에서 서지 메타데이터와 핵심 요약을 추출.
 
     Phase 3: prefer YAML frontmatter (schema v1) when present; fall back
     to legacy body-regex parsing for review.md files that have not been
@@ -84,7 +85,7 @@ def parse_review(slug):
         return None
 
     with open(review_path, "r", encoding="utf-8") as f:
-        content = f.read()
+        content = without_evaluation(f.read())
 
     # Try frontmatter first — single source of truth post-migration.
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -95,7 +96,6 @@ def parse_review(slug):
         fm, body = {}, content
 
     if fm.get("schema_version") == "v1":
-        scores_dict = fm.get("scores") or {}
         doi = clean_doi(str(fm.get("doi") or ""))
         doi_status = classify_doi(doi, Path(PAPERS_DIR) / slug)
         return {
@@ -110,10 +110,8 @@ def parse_review(slug):
             "doi": doi,
             "license": str(fm.get("license") or ""),
             "essence": str(fm.get("essence") or "")[:500],
-            "score": float(scores_dict.get("overall", fm.get("score", 0)) or 0),
             "has_pdf": os.path.exists(os.path.join(PAPERS_DIR, slug, "text.md")),
             "has_figures": _slug_has_figures(slug),
-            "verdict": "",
             "text_md_sha256": _text_md_sha256(slug),
             "doi_status": doi_status,
             "doi_verified": doi_status == "verified",
@@ -140,16 +138,6 @@ def parse_review(slug):
                  if l.strip() and not l.strip().startswith('![') and not l.strip().startswith('*')]
         essence = " ".join(lines)[:300]
 
-    scores = {}
-    for label, key in [("Novelty", "novelty"), ("Technical Soundness", "tech"),
-                        ("Significance", "sig"), ("Clarity", "clarity"), ("Overall", "overall")]:
-        m = re.search(rf'{label}\D*(\d+(?:\.\d+)?)\s*/\s*5', body)
-        if m:
-            scores[key] = float(m.group(1))
-
-    verdict_m = re.search(r'\*\*총평\*\*[:\s]*(.+?)(?:\n|$)', body)
-    verdict = verdict_m.group(1).strip() if verdict_m else ""
-
     # Figures
     fig_dir = os.path.join(PAPERS_DIR, slug, "figures")
     has_figs = os.path.isdir(fig_dir) and any(f.endswith(('.png', '.webp')) for f in os.listdir(fig_dir))
@@ -174,10 +162,8 @@ def parse_review(slug):
         "date": date,
         "doi": doi,
         "essence": essence,
-        "score": scores.get("overall", 0),
         "has_pdf": has_pdf,
         "has_figures": has_figs,
-        "verdict": verdict,
         "text_md_sha256": text_md_sha256,
         "doi_status": doi_status,
         "doi_verified": doi_status == "verified",
@@ -204,7 +190,8 @@ def _build_index_locked(topic="ai4s"):
             # final register call. Keep an existing row unchanged, but do not
             # manufacture a row for an unfinished new directory.
             if slug_is_reserved(PAPERS_DIR, slug) and slug in existing:
-                index.append(existing[slug])
+                index.append({key: value for key, value in existing[slug].items()
+                              if key not in {"score", "scores", "verdict"}})
             continue
 
         prev = existing.get(slug, {})
@@ -230,7 +217,6 @@ def _build_index_locked(topic="ai4s"):
             "topics": prev.get("topics", [topic]),
             "primary_topic": prev.get("primary_topic", topic),
             "classifications": classifications,
-            "score": parsed["score"],
             "essence": parsed["essence"],
             "has_pdf": parsed["has_pdf"],
             "has_figures": parsed["has_figures"],
@@ -244,7 +230,8 @@ def _build_index_locked(topic="ai4s"):
         # Rebuilding parses review-owned fields, but must not erase metadata
         # maintained by classification, bibliography, or other corpus passes.
         for key, value in prev.items():
-            entry.setdefault(key, value)
+            if key not in {"score", "scores", "verdict"}:
+                entry.setdefault(key, value)
         # 피인용수 캐시는 citations.md 에서 되읽는다.
         #
         # entry 를 화이트리스트로 새로 만들기 때문에, prev 에서 옮기지 않으면
@@ -258,10 +245,8 @@ def _build_index_locked(topic="ai4s"):
     from lib.atomic_io import atomic_write_json
     atomic_write_json(index_path, index)
 
-    with_scores = sum(1 for p in index if p.get("score", 0) > 0)
     with_cats = sum(1 for p in index if p.get("classifications"))
     print(f"Generated _papers_index.json: {len(index)} papers")
-    print(f"  With scores: {with_scores}")
     print(f"  With category: {with_cats}")
     print(f"  With essence: {sum(1 for p in index if p.get('essence'))}")
     return index

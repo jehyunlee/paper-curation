@@ -10,15 +10,15 @@
 | | 설명 |
 |---|---|
 | **입력** | <ul><li>Zotero 컬렉션의 PDF</li><li>선택: arXiv / Semantic Scholar / OpenAlex 병렬 검색 + Zotero 자동 등록</li></ul> |
-| **처리** | <ul><li>PyMuPDF로 텍스트 추출</li><li>Figure 렌더링 (3× zoom, 최대 5장)</li><li>Gemini가 Figure 품질 검증</li></ul> |
-| **출력** | <ul><li><code>papers/{slug}/text.md</code></li><li><code>papers/{slug}/figures/*.webp</code></li></ul> |
+| **처리** | OpenDataLoader로 본문을 추출하고 실패하면 PyMuPDF를 사용합니다. 그림은 로컬 Python에서 PyMuPDF와 Pillow로 자릅니다. |
+| **출력** | <ul><li><code>papers/{slug}/text.md</code></li><li><code>papers/{slug}/figures/figN.png</code></li></ul> |
 
 ### 2. 구조화 리뷰
 
 | | 설명 |
 |---|---|
-| **입력** | 추출된 텍스트 + Figure |
-| **처리** | <ul><li>기본 Anthropic Claude Sonnet 5.5가 한국어 리뷰 7개 섹션 작성 (Essence · Motivation · Achievement · How · Originality · Limitation & Further Study · Evaluation). Limitation 아래 <code>### Data Artifacts</code>는 <a href="https://app.jehyunlee.dev/dataartifact/">데이터 인위성 지도</a>의 효과 목록(<code>pipeline/lib/data_artifacts.json</code>)으로 논문이 범할 수 있는 오류를 단계·관련도·근거·설명으로 적음(리뷰 호출과 별도인 같은 제공자의 구조화 호출, 실패 시 리뷰도 실패. 새로 생성·재생성되는 리뷰에만 들어가며 기존 리뷰는 일괄 보강하지 않음); OpenAI와 Google은 명시적 provider 선택이며 자동 fallback이 아님</li><li>기술 용어는 원문 그대로 유지</li><li>동시 처리 (기본 16, Tier 4)</li></ul> |
+| **입력** | 논문 본문 발췌와 그림 후보 최대 5장의 번호·캡션 |
+| **처리** | 기본 모델은 Anthropic Claude Sonnet 5.5입니다. OpenAI·Google은 명시적으로 선택할 때만 사용합니다. 한국어 리뷰 6개 섹션(Essence · Motivation · Achievement · How · Originality · Limitation & Further Study)을 작성하고 기술 용어는 원문 그대로 유지합니다. 평점과 총평은 생성하지 않습니다. 새 리뷰와 재생성한 리뷰의 마지막 섹션에는 [데이터 인위성 지도](https://app.jehyunlee.dev/dataartifact/)의 효과 목록(`pipeline/lib/data_artifacts.json`)에 따라 오류 가능성을 단계·관련도·근거·설명으로 정리한 Data Artifacts가 들어갑니다. 같은 제공자의 별도 호출로 분석하며 실패하면 리뷰 생성도 중단됩니다. 동시 처리 기본값은 16입니다(Tier 4). |
 | **출력** | <ul><li><code>papers/{slug}/review.md</code></li><li><code>papers/{slug}/index.html</code></li></ul> |
 | **활용** | 브라우저에서 리뷰 열람, Figure 인라인 표시, Related Papers 자동 연결 |
 
@@ -176,24 +176,24 @@ Tier 1~3 에서는 worker 수를 낮춰 ITPM cap 을 피해야 합니다.
 
 ### 4. Tool-use schema 강제 — Anthropic structured output
 
-LLM 응답의 JSON 파싱 흔들림을 0 으로 만들기 위해 Anthropic tool-use schema 를 강제합니다. SDK 가 schema mismatch 시 자동 재시도하므로 post-hoc fixer (구 `fix_python_list_literals` / `fix_figure_paths` / `fix_evaluation_format`) 가 모두 폐기됐습니다.
+리뷰와 인사이트는 구조화된 응답을 받습니다. 리뷰 스키마에는 서술 필드와 그림 번호만 둡니다.
 
-단, **스키마 강제가 모델이 그 스키마를 채운다는 보장은 아닙니다.** `claude-sonnet-5` 는 `emit_review` 를 호출하면서 XML 태그 리뷰를 한 필드에 통째로 밀어넣는 경우가 있고, 그러면 나머지 섹션이 비고 점수가 기본값 3/3/3/3/3 이 됩니다. 이 모델로 전환한 뒤 실제로 review.md 509 편이 그렇게 깨졌습니다. 그래서 두 겹을 둡니다 — `_review_response_is_complete` 가 부분 응답을 **캐시에 넣지 않고**(넣으면 review.md 를 지워도 같은 캐시가 재생됩니다), `_salvage_review_data` 가 tool-parameter 문법을 정규화해 필드를 되찾습니다. 가드 도입 전에 기록된 파일은 `salvage_reviews.py` 가 `.llm_cache` 원본에서 복구합니다.
+`claude-sonnet-5`가 XML 태그가 섞인 리뷰 전체를 한 필드에 넣는 경우가 있었습니다. `_salvage_review_data`가 이 응답을 필드별로 복구하고 과거 평점·총평을 버립니다. `_review_response_is_complete`가 본문이 불완전한 응답의 캐시 저장을 막습니다. `salvage_reviews.py`는 기존 `.llm_cache`에서 손상된 리뷰를 복구합니다.
 
 | 호출처 | tool 이름 | 모델 |
 |---|---|---|
 | `write_review` (논문 1편 리뷰 JSON) | `emit_review` (Sonnet 5.5·Opus 5.5 는 강제 tool 호출을 거부하므로 같은 스키마를 structured outputs `output_config.format` 으로 받음) | Sonnet 5.5 |
 | `extract_insights.extract_cross_category_insights` | `emit_insights` | Sonnet (+ OpenAI/Gemini fallback) |
 
-### 5. Figure pre-validator — `api/extract.pre_validate_figure`
+### 5. PDF 그림 추출과 선택적 검증
 
-Gemini 의 figure 검증 호출 전 cheap heuristic check:
+`extract_figures`는 PDF 첫 30쪽에서 찾은 그림 번호가 중복을 제외하고 20개 미만이면 최대 60쪽까지 탐색합니다. 추가 탐색 중 번호가 겹치면 첫 30쪽에서 찾은 그림을 유지합니다. 최대 20장을 저장하고 보조 후보를 제외한 최대 5장을 리뷰에 제안합니다.
 
-1. 파일 크기 < 4 KB → clipped
-2. dimension < 100 px → clipped
-3. 그레이스케일 픽셀 variance < 30 → near-uniform (clipped)
+`pipeline/lib/figure_crop.py`는 회전을 보정한 페이지에서 그림·벡터·텍스트 위치와 픽셀을 분석합니다. 축 이름·눈금·범례는 남기고 캡션·머리글·옆 단의 표기와 바깥 여백은 제외합니다. `figure_continuation.py`는 앞 페이지 하단과 다음 페이지 상단에서 열린 테두리의 위치·너비·색상·두께가 일치하고 연결 대상이 명확할 때만 하나의 그림으로 합칩니다.
 
-각 케이스에서 Gemini 의 응답 shape 와 동일한 dict 를 반환하므로 caller 분기 변경 없이 ~30 % 의 LLM 호출이 절감됩니다.
+기본 추출은 로컬 Python에서 고정된 규칙을 적용하며 API 비용이 없습니다. `extract_figures(..., validate_with_gemini=True)`로 명시하고 Google 키가 있을 때만 Gemini에 그림과 캡션을 보내 검증할 수 있습니다. 이 호출은 별도 과금 대상입니다. `api.extract.pre_validate_figure`가 너무 작거나 거의 빈 그림을 먼저 거릅니다.
+
+기존 리뷰 한 편은 [`pipeline/recrop_review.py`](../pipeline/recrop_review.py)로 [미리보기와 적용](../README.md#리뷰-한-편의-그림-다시-자르기)을 분리합니다. 이 명령은 로컬에서 실제 PDF 여부와 논문 일치 여부를 확인합니다. `--partial`로 추출에 실패한 번호의 기존 그림을 보존할 수 있습니다. `--no-backup`은 별도 백업 생성을 생략합니다. 적용 도중 쓰기 오류가 발생하면 메모리에 남겨 둔 원본으로 변경한 파일을 복구합니다.
 
 ### 6. Schema v1 frontmatter — Obsidian Properties 호환
 
@@ -209,8 +209,6 @@ primary_topic: ai4s
 primary_category: "..."
 all_categories: [...]
 sub_categories: {"Category": "Sub-category", ...}
-scores: {novelty: 5, technical: 5, significance: 5, clarity: 4, overall: 5}
-score: 5            # top-level (Obsidian sort)
 essence: "..."
 tags: [paper, ai4s, "ai4s/category-slug/sub-slug", ...]
 schema_version: v1
@@ -229,7 +227,7 @@ schema_version: v1
 |---|---|---|
 | **핵심 개념** | LLM이 정보를 정리하고 사람이 큐레이션 | 동일 + 자동 파이프라인 |
 | **입력** | 자유 형식 텍스트, 웹 페이지 등 | Zotero PDF (학술 논문 특화) |
-| **구조화** | 사용자가 직접 마크다운 작성 | 6개 섹션 자동 생성 (Essence~Evaluation) |
+| **구조화** | 사용자가 직접 마크다운 작성 | 6개 섹션 자동 생성 (Essence~Limitation & Further Study) |
 | **분류** | 수동 태깅/폴더 | Bottom-up 자동 분류 (HDBSCAN + UMAP) |
 | **검색** | 키워드/전문 검색 | 임베딩 RAG + 자연어 질의 + Claude 답변 |
 | **Figure** | 지원하지 않음 | PDF에서 자동 추출 + 인라인 표시 |

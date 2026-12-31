@@ -168,6 +168,16 @@ class NetworkMembershipTests(unittest.TestCase):
         self.assertEqual(self.index_path.read_bytes(), before_papers)
         self.assertEqual(self.cross_index.read_bytes(), before_search)
 
+    def test_legacy_rating_absent_from_network_nodes_and_tooltips(self):
+        self.alpha.update(score=5, essence="Evaluation accuracy 91%")
+        self._write_json(self.index_path, [self.alpha])
+        html = Path(builder._run_network("alpha")).read_text(encoding="utf-8")
+        node, = self._html_data(html, "nodesRaw")
+        self.assertNotIn("score", node)
+        self.assertEqual(node["essence"], "Evaluation accuracy 91%")
+        self.assertNotIn("score:", html)
+        self.assertNotIn(".score", html)
+
     def test_network_rejects_equal_size_but_different_list_before_replacing(self):
         out = self.docs / "beta" / "network.html"
         out.write_text("previous graph", encoding="utf-8")

@@ -13,6 +13,7 @@ from html import escape as esc
 from urllib.parse import quote as _urlquote, unquote as _urlunquote
 
 from config_loader import PAPERS_DIR as _PAPERS_DIR
+from lib.review_sections import without_evaluation
 from lib.audio_overview import (
     get_audio_css as _audio_css_lib,
     audio_modal_html as _audio_modal_lib,
@@ -399,8 +400,6 @@ th, td {{ border: 1px solid #e0e0e0; padding: 6px 12px; text-align: left; }}
 th {{ background: {t['accent']}; color: white; font-weight: 600; font-size: 0.82rem; }}
 tr:nth-child(even) {{ background: #f8f9fa; }}
 td:last-child {{ text-align: center; font-weight: 600; color: {t['accent']}; }}
-.eval-badges {{ display: flex; flex-wrap: wrap; gap: 0.4rem; margin: 0.6rem 0; }}
-.eval-badge {{ background: {t['accent_bg']}; color: {t['accent_dark']}; padding: 0.2rem 0.7rem; border-radius: 14px; font-size: 0.8rem; font-weight: 600; }}
 .dl-bar {{ margin: 0.5rem 0; }}
 .dl-btn {{ background: {t['accent']}; color: #fff; border: none; border-radius: 8px; padding: 0.45rem 0.9rem; font-size: 0.85rem; cursor: pointer; font-family: inherit; }}
 .dl-btn:hover {{ background: {t['accent_dark']}; }}
@@ -485,22 +484,6 @@ def audio_script_block(ctx):
     return _audio_script_lib("", mode="paper", ctx=ctx, local_emails=[])
 
 
-def parse_scores(md):
-    """Extract evaluation scores from markdown table or list format."""
-    scores = {}
-    for label, key in [("Novelty", "novelty"), ("Technical Soundness", "tech"),
-                        ("Significance", "sig"), ("Clarity", "clarity"), ("Overall", "overall")]:
-        # Table: | Label | X/5 |
-        m = re.search(rf'\|\s*{label}\s*\|\s*(\d+(?:\.\d+)?)\s*/\s*5\s*\|', md)
-        if not m:
-            # List: - Label: X/5  (tolerate **bold**/*italic* and a "(한글)"
-            # gloss after the label, e.g. "- **Novelty (독창성)**: 4/5")
-            m = re.search(rf'-\s*\**\s*{label}\s*(?:\([^)]*\))?\s*\**\s*:\s*(\d+(?:\.\d+)?)\s*/\s*5', md)
-        if m:
-            scores[key] = m.group(1)
-    return scores
-
-
 def _get_indent(line):
     """Return indent level (number of leading spaces / 2)."""
     stripped = line.lstrip()
@@ -521,6 +504,9 @@ def _list_content(s):
     if _is_ol(s):
         return re.sub(r'^\d+\.\s*', '', s)
     return s
+
+
+_REVIEW_IMAGE = re.compile(r'!\[([^\]]*)\]\(([^)]+)\)\s*')
 
 
 def md_section_to_html(text, slug_dir=None):
@@ -640,22 +626,19 @@ def md_section_to_html(text, slug_dir=None):
         if list_stack:
             close_all_lists()
 
-        # Image + optional inline caption: ![alt](src) *caption*
-        img_m = re.match(r'!\[([^\]]*)\]\(([^)]+)\)\s*(.*)', s)
+        # Adjacent images share one caption, inline or on the next line.
+        img_m = _REVIEW_IMAGE.match(s)
         if img_m:
-            alt, src, rest = img_m.group(1), img_m.group(2), img_m.group(3).strip()
-            # Defensive: drop the reference entirely if the figure file is
-            # missing on disk. Some older reviews reference figures that
-            # were never extracted or were pruned later; rendering them
-            # as-is produces broken <img> tags on the published page.
-            # We also peek ahead to eat any adjacent italic-only caption
-            # line so it does not end up orphaned after the drop.
-            file_ok = True
-            if slug_dir and not src.startswith(('http://', 'https://', 'data:')):
-                abs_path = os.path.join(slug_dir, src)
-                if not os.path.exists(abs_path):
-                    file_ok = False
-            if not file_ok:
+            images = []
+            while img_m:
+                alt, src = img_m.groups()
+                if (not slug_dir or src.startswith(('http://', 'https://', 'data:'))
+                        or os.path.isfile(os.path.join(slug_dir, src))):
+                    images.append(f'<img src="{esc(src)}" alt="{esc(alt)}">')
+                end = img_m.end()
+                img_m = _REVIEW_IMAGE.match(s, end)
+            if not images:
+                # Drop the adjacent caption only if no image survived.
                 i += 1
                 while i < len(lines) and not lines[i].strip():
                     i += 1
@@ -665,7 +648,8 @@ def md_section_to_html(text, slug_dir=None):
                             and not nxt_line.startswith('**')):
                         i += 1
                 continue
-            out.append(f'<div class="review-fig"><img src="{esc(src)}" alt="{esc(alt)}">')
+            out.append('<div class="review-fig">' + ' '.join(images))
+            rest = s[end:]
             # Inline caption on same line
             if rest and rest.startswith('*') and rest.endswith('*'):
                 out.append(f'<p class="fig-caption">{_inline(rest)}</p></div>')
@@ -984,7 +968,7 @@ def convert_review(md_path, topic, slug_dir, *, keyless=False, public_license=No
     suitable for standalone public artifacts.
     """
     with open(md_path, 'r', encoding='utf-8') as f:
-        md = f.read()
+        md = without_evaluation(f.read())
 
     # Public staging supplies the same normalized license used by the asset plan.
     _slug = os.path.basename(slug_dir)
@@ -1056,9 +1040,6 @@ def convert_review(md_path, topic, slug_dir, *, keyless=False, public_license=No
     mode_m = re.search(r'^>\s*\*\*리뷰 모드\*\*:\s*(.+)', md, re.MULTILINE)
     mode = mode_m.group(1).strip() if mode_m else ""
 
-    # Extract scores
-    scores = parse_scores(md)
-
     # Split into sections by ## headers
     sections = re.split(r'^##\s+', md, flags=re.MULTILINE)
     # First section is everything before first ##
@@ -1115,14 +1096,14 @@ def convert_review(md_path, topic, slug_dir, *, keyless=False, public_license=No
         '<div class="ai-notice" style="margin:0.6rem 0;padding:0.55rem 0.85rem;'
         'background:#fff8e1;border:1px solid #ffe0a3;border-radius:8px;'
         'font-size:0.82rem;color:#7a5b00;line-height:1.55;">'
-        '&#9888;&#65039; 이 페이지의 요약&middot;평가&middot;해설은 <strong>생성형 AI(Claude)</strong>가 '
+        '&#9888;&#65039; 이 페이지의 요약&middot;해설은 <strong>생성형 AI(Claude)</strong>가 '
         '자동 생성한 2차적 분석물입니다. 논문 원문의 저작권은 <strong>원저작자</strong>에게 있으며, '
         '정확한 내용은 원문(위 DOI&middot;arXiv 등 출처)을 확인하세요.</div>')
     body_parts.append(
         f'<p style="font-size:0.8rem;color:#777;margin:0.2rem 0 0;">'
         f'라이선스: <strong>{esc(_lic.label(_lic_cls))}</strong></p>')
 
-    # Sections (eval badges moved INTO Evaluation section)
+    # Sections
     for sec_title, sec_body in parsed_sections:
         sec_html = md_section_to_html(sec_body, slug_dir)
 
@@ -1130,20 +1111,6 @@ def convert_review(md_path, topic, slug_dir, *, keyless=False, public_license=No
             if not sec_html.strip():
                 continue
             body_parts.append(f'<div class="essence-box"><h2>Essence</h2>\n{sec_html}</div>')
-        elif (sec_title.startswith('평가') or sec_title.lower().startswith('eval')) and '<해당 내용 없음>' not in sec_body:
-            # Evaluation section — render as badges (not table)
-            badges = []
-            for label, key in [("Novelty", "novelty"), ("Technical Soundness", "tech"),
-                               ("Significance", "sig"), ("Clarity", "clarity"), ("Overall", "overall")]:
-                if key in scores:
-                    badges.append(f'<span class="eval-badge">{label}: {scores[key]}/5</span>')
-            badges_html = f'<div class="eval-badges">{" ".join(badges)}</div>' if badges else ""
-            # Extract 총평 from section body
-            verdict_html = ""
-            vm = re.search(r'\*\*총평\*\*:\s*([\s\S]+?)(?:\Z)', sec_body)
-            if vm:
-                verdict_html = f'<p><strong>총평</strong>: {_inline(vm.group(1).strip())}</p>'
-            body_parts.append(f'<div class="section-box"><h2>Evaluation</h2>\n{badges_html}\n{verdict_html}</div>')
         else:
             body_parts.append(f'<div class="section-box"><h2>{esc(sec_title)}</h2>\n{sec_html}</div>')
 
@@ -1378,7 +1345,7 @@ def convert_review(md_path, topic, slug_dir, *, keyless=False, public_license=No
         body_html = "\n".join(body_parts)
         if not _allow_figs:
             body_html = re.sub(
-                r'(<div class="review-fig">)<img[^>]*>',
+                r'(<div class="review-fig">)(?:<img[^>]*> *)+',
                 (r'\1<div class="fig-gated" style="padding:1.2rem;color:#999;'
                  r'font-size:0.85rem;line-height:1.5;">'
                  '&#128274; 원문 도표는 라이선스(위 표시)상 여기서 재현하지 않습니다 &mdash; 원문에서 확인하세요.'

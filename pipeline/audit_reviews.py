@@ -10,8 +10,7 @@ claude-sonnet-5 incident and downstream fixes:
   stray-tags    : other non-whitelisted <tag> tokens that render invisibly
                   (e.g. ML tokens <EOS>, or leaked field tags)
   empty-section : a narrative section (Known/Gap/Why/Approach/Achievement/How/
-                  Originality/Limitation) or 총평 rendered empty
-  default-scores: Evaluation all 3/5 (sonnet-5 empty-tool fallback signature)
+                  Originality/Limitation) rendered empty
   missing-figure: ![..](figures/figN.ext) whose file is absent on disk
 
 For each affected paper it notes whether the content is RECOVERABLE from the
@@ -30,8 +29,6 @@ from collections import Counter
 HERE = os.path.dirname(os.path.abspath(__file__))
 PAPERS = os.path.join(os.path.dirname(HERE), "docs", "papers")
 
-NARR = ["known", "gap", "why", "approach", "achievement", "how",
-        "originality", "limitation", "verdict"]
 LEAK_RE = re.compile(
     r'</(?:essence|known|gap|why|approach|achievement|how|originality|'
     r'limitation|verdict)>|<parameter name=|</invoke>')
@@ -130,15 +127,8 @@ def audit_one(slug_dir):
         b = re.sub(r'\*[^*]+\*', '', b).strip()          # drop italic captions
         if len(b) < 10:
             empty.append(sec.split(" ")[0])
-    vm = re.search(r'\*\*총평\*\*\s*:\s*(.*)', body)
-    if not (vm and vm.group(1).strip()):
-        empty.append("총평")
     if empty:
         issues["empty-section"] = empty
-
-    sc = re.findall(r'(?:Novelty|Technical Soundness|Significance|Clarity|Overall)\s*:\s*(\d)/5', body)
-    if len(sc) >= 5 and all(x == "3" for x in sc):
-        issues["default-scores"] = True
 
     refs = re.findall(r'!\[[^\]]*\]\((figures/[^)]+)\)', body)
     missing = [r for r in refs if not os.path.exists(os.path.join(slug_dir, r))]

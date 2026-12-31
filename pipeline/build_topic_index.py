@@ -244,6 +244,58 @@ def _is_deploy_topic(topic):
         pass
     return True
 
+_CARD_IMAGE = re.compile(r'!\[([^\]\n]*)\]\(([^)\n]+)\)')
+_CARD_GROUP = re.compile(
+    rf'^[ \t]*(?P<images>(?:{_CARD_IMAGE.pattern}[ \t]*)+)'
+    r'(?:(?:\n[ \t]*)*\*(?!\*)(?P<caption>[^\n]+?)\*[ \t]*$)?', re.M)
+_CARD_PATH = re.compile(r'figures/[a-z0-9][a-z0-9_.-]*\.(?:png|webp|jpe?g)', re.I)
+
+
+def _card_figure(paper, text):
+    """Return the first linked local image, keeping grouped captions together."""
+    figures = paper / "figures"
+    if paper.is_symlink() or figures.is_symlink():
+        return None, "", ""
+    # Deployment plans and remaps its own fig1 assets. Do not add local paths there.
+    if os.environ.get("PC_PUBLIC_BUILD") != "1":
+        linked = False
+        for group in _CARD_GROUP.finditer(text):
+            linked = True
+            for alt, src in _CARD_IMAGE.findall(group["images"]):
+                if not _CARD_PATH.fullmatch(src):
+                    continue
+                path = paper / src
+                if path.is_symlink() or not path.is_file():
+                    continue
+                caption = (group["caption"] or "").strip()
+                return src, alt or path.stem, caption or alt
+        if linked:
+            return None, "", ""
+
+    # Legacy reviews without image blocks and public builds retain the fig1 policy.
+    for name in ("fig1.webp", "fig1.png"):
+        if (figures / name).is_file() and not (figures / name).is_symlink():
+            break
+    else:
+        return None, "", ""
+    caption = ""
+    try:
+        meta = next((figures / "pdffigures2").glob("*.json"), None)
+        if meta:
+            records = json.loads(meta.read_text(encoding="utf-8"))
+            if records and isinstance(records, list):
+                caption = records[0].get("caption", "")
+    except (OSError, ValueError, AttributeError) as exc:
+        print(f"WARNING: pdffigures2 parse failed for {paper.name}: {exc}")
+    if not caption:
+        for group in _CARD_GROUP.finditer(text):
+            if any(src in ("figures/fig1.webp", "figures/fig1.png")
+                   for _, src in _CARD_IMAGE.findall(group["images"])):
+                caption = (group["caption"] or "").strip()
+                break
+    return "figures/" + name, "Figure", caption
+
+
 def get_topic():
     if len(sys.argv) > 1:
         return sys.argv[1]
@@ -425,7 +477,7 @@ def _run_topic_index(topic=None, cross=None, *, output_docs=None):
             return {}, dir_name
         with open(md_path, encoding="utf-8") as f:
             text = f.read()
-        result = {}
+        result = {"figure": _card_figure(Path(PAPERS_DIR) / dir_name, text)}
         m = re.search(r"^#\s+(.+)", text, re.MULTILINE)
         if m: result["title"] = m.group(1).strip()
         hm = re.search(r"^>\s*\*\*저자\*\*:\s*(.+)", text, re.MULTILINE)
@@ -442,22 +494,6 @@ def _run_topic_index(topic=None, cross=None, *, output_docs=None):
             if ax_m: result["arxiv"] = ax_m.group(1).strip()
         em = re.search(r"## (?:Essence|한줄 요약)[^\n]*\s*\n+([\s\S]+?)(?=\n## |\Z)", text)
         if em: result["essence"] = em.group(1).strip()
-        # Parse scores from table format OR list format
-        for label, key in [("Novelty", "novelty"), ("Technical Soundness", "technical_soundness"),
-                            ("Significance", "significance"), ("Clarity", "clarity"), ("Overall", "overall_score")]:
-            # Table: | Label | X/5 |
-            sm = re.search(rf"\|\s*{label}\s*\|\s*(\d+(?:\.\d+)?)\s*/\s*5\s*\|", text)
-            if not sm:
-                # List: - Label: X/5
-                sm = re.search(rf"-\s*{label}\s*:\s*(\d+(?:\.\d+)?)\s*/\s*5", text)
-            if sm:
-                val = float(sm.group(1))
-                if key == "overall_score":
-                    result[key] = val
-                else:
-                    result[key] = int(val)
-        vm = re.search(r"\*\*총평\*\*:\s*([\s\S]+?)(?=\n##|\Z)", text)
-        if vm: result["verdict"] = vm.group(1).strip()
         return result, dir_name
 
     from lib.dateutil import normalize_date
@@ -492,45 +528,16 @@ def _run_topic_index(topic=None, cross=None, *, output_docs=None):
         journal = review.get("journal", "")
         doi = review.get("doi") or p_idx.get("doi", "")
         arxiv = review.get("arxiv", "")
-        essence = review.get("essence") or p_idx.get("essence", "")
-        overall_score = review.get("overall_score") or p_idx.get("score") or 0
-        has_fig = (os.path.exists(os.path.join(PAPERS_DIR, dir_name, "figures", "fig1.webp"))
-                   or os.path.exists(os.path.join(PAPERS_DIR, dir_name, "figures", "fig1.png")))
-        # Extract fig1 caption from pdffigures2 JSON or review.md
-        fig_caption = ""
-        pf2_dir = os.path.join(PAPERS_DIR, dir_name, "figures", "pdffigures2")
-        pf2_json = None
-        if os.path.isdir(pf2_dir):
-            pf2_jsons = [f for f in os.listdir(pf2_dir) if f.endswith(".json")]
-            if pf2_jsons:
-                pf2_json = os.path.join(pf2_dir, pf2_jsons[0])
-        if pf2_json and pf2_json.endswith(".json"):
-            try:
-                with open(pf2_json, "r", encoding="utf-8") as _f:
-                    figs_meta = json.load(_f)
-                if figs_meta and isinstance(figs_meta, list):
-                    fig_caption = figs_meta[0].get("caption", "")
-            except Exception as e:
-                print(f"WARNING: pdffigures2 parse failed for {dir_name}: {e}")
-        if not fig_caption:
-            # Fallback: extract from review.md (line after ![Figure 1])
-            md_path = os.path.join(PAPERS_DIR, dir_name, "review.md")
-            if os.path.exists(md_path):
-                with open(md_path, "r", encoding="utf-8") as _f:
-                    md_text = _f.read()
-                cap_m = re.search(r'!\[.*?\]\(figures/fig1.*?\)\s*\n+\*(.+?)\*', md_text)
-                if cap_m:
-                    fig_caption = cap_m.group(1).strip()
+        essence = review.get("essence") or p_idx.get("essence") or ""
+        essence = _CARD_IMAGE.sub("", _CARD_GROUP.sub("", essence)).strip()
+        fig_src, fig_alt, fig_caption = review.get("figure") or _card_figure(Path(PAPERS_DIR) / dir_name, "")
         paper_data = {
             "dir": dir_name, "slug": slug, "title": title, "authors": authors,
             "date": date_fmt, "journal": journal, "doi": doi, "arxiv": arxiv,
-            "essence": essence, "overall_score": float(overall_score) if overall_score else 0,
-            "novelty": review.get("novelty"), "technical_soundness": review.get("technical_soundness"),
-            "significance": review.get("significance"), "clarity": review.get("clarity"),
-            "verdict": review.get("verdict", ""),
-            "has_fig": has_fig,
-            "fig_src": (f"../papers/{dir_name}/figures/fig1.webp" if os.path.exists(os.path.join(PAPERS_DIR, dir_name, "figures", "fig1.webp"))
-                        else f"../papers/{dir_name}/figures/fig1.png") if has_fig else None,
+            "essence": essence,
+            "has_fig": bool(fig_src),
+            "fig_src": f"../papers/{dir_name}/{fig_src}" if fig_src else None,
+            "fig_alt": fig_alt,
             "fig_caption": fig_caption,
             "license": p_idx.get("license", ""),
         }
@@ -546,8 +553,6 @@ def _run_topic_index(topic=None, cross=None, *, output_docs=None):
 
     if unmatched:
         print(f"WARNING unmatched: {unmatched}")
-    for cat in cat_papers:
-        cat_papers[cat].sort(key=lambda p: p["overall_score"], reverse=True)
     total_cards = sum(len(v) for v in cat_papers.values())
     unique_papers = len(topic_papers)
     if cross:
@@ -599,9 +604,6 @@ def _run_topic_index(topic=None, cross=None, *, output_docs=None):
     _fig_strict = os.environ.get("PC_FIGURE_POLICY", "") == "strict"
     _nd_suppress = os.environ.get("PC_ND_POLICY", "suppress") != "show"
     def render_paper_card(paper, num, cat_slug):
-        score = paper["overall_score"]
-        score_disp = f"{int(score)}/5" if score and score > 0 else "N/A"
-        score_val = score if score else 0
         meta_parts = []
         if paper["authors"]: meta_parts.append(f'<strong>\uc800\uc790</strong>: {esc(paper["authors"])}')
         if paper["date"]: meta_parts.append(f'<strong>\ub0a0\uc9dc</strong>: {esc(paper["date"])}')
@@ -611,13 +613,6 @@ def _run_topic_index(topic=None, cross=None, *, output_docs=None):
         _cls = _lic.normalize(paper.get("license", ""))
         meta_parts.append(f'<strong>License</strong>: {esc(_lic.label(_cls))}')
         meta_html = " | ".join(meta_parts)
-        badges = []
-        for label, key in [("Novelty", "novelty"), ("Technical Soundness", "technical_soundness"),
-                            ("Significance", "significance"), ("Clarity", "clarity")]:
-            val = paper.get(key)
-            if val is not None: badges.append(f'<span class="score-badge">{label}: {val}</span>')
-        if score and score > 0: badges.append(f'<span class="score-badge">Overall: {int(score)}</span>')
-        badges_html = " ".join(badges)
         _nd_public = _is_deploy and _lic.is_nd(_cls) and _nd_suppress
         fig_html = ""
         if paper["has_fig"]:
@@ -633,11 +628,10 @@ def _run_topic_index(topic=None, cross=None, *, output_docs=None):
             else:
                 fig_html = (
                     '\n          <div class="paper-fig">'
-                    f'<img data-src="{esc(paper["fig_src"])}" alt="Figure" class="lazy">'
+                    f'<img data-src="{esc(paper["fig_src"])}" alt="{esc(paper["fig_alt"])}" class="lazy">'
                     f'{cap_html}</div>'
                 )
         essence_html = ""
-        eval_html = ""
         if _nd_public:
             essence_html = (
                 '\n          <div class="section">'
@@ -653,29 +647,18 @@ def _run_topic_index(topic=None, cross=None, *, output_docs=None):
                     f'\n            <p>{esc(paper["essence"])}</p>'
                     '\n          </div>'
                 )
-            if badges or paper["verdict"]:
-                inner = ""
-                if badges_html: inner += f'<div class="scores">{badges_html}</div>\n            '
-                if paper["verdict"]: inner += f'<p class="verdict">{esc(paper["verdict"])}</p>'
-                eval_html = (
-                    '\n          <div class="section">'
-                    '\n            <div class="section-label">Evaluation</div>'
-                    f'\n            {inner}'
-                    '\n          </div>'
-                )
         # Link to ../papers/{slug}/index.html
         link_href = f"../papers/{esc(paper['dir'])}/index.html"
         return (
             f'        <div class="paper-card" data-date="{esc(paper["date"])}"'
-            f' data-score="{score_val}" data-topic="{esc(cat_slug)}">\n'
+            f' data-topic="{esc(cat_slug)}">\n'
             f'          <div class="paper-header">\n'
             f'            <span class="paper-num">#{num}</span>\n'
             f'            <span class="paper-date">{esc(paper["date"])}</span>\n'
-            f'            <span class="paper-score">{score_disp}</span>\n'
             f'          </div>\n'
             f'          <h3><a href="{link_href}">{esc(paper["title"])}</a></h3>\n'
             f'          <p class="meta">{meta_html}</p>'
-            f'{fig_html}{essence_html}{eval_html}\n'
+            f'{fig_html}{essence_html}\n'
             f'        </div>'
         )
 
@@ -688,7 +671,7 @@ def _run_topic_index(topic=None, cross=None, *, output_docs=None):
             overlap = len(keywords & title_words)
             if overlap >= 2:
                 scored.append((overlap, p))
-        scored.sort(key=lambda x: (-x[0], -x[1].get("score", 0)))
+        scored.sort(key=lambda x: x[0], reverse=True)
         return [s[1] for s in scored[:4]]  # max 4 papers per sub-theme
 
 
@@ -830,7 +813,6 @@ def _run_topic_index(topic=None, cross=None, *, output_docs=None):
     .paper-card:hover {{ transform: translateY(-2px); box-shadow: 0 4px 16px rgba(0,0,0,0.1); }}
     .paper-header {{ display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.5rem; }}
     .paper-num {{ font-size: 0.85rem; color: #888; font-weight: 600; }}
-    .paper-score {{ background: {accent}; color: white; padding: 0.2rem 0.7rem; border-radius: 20px; font-weight: 700; font-size: 0.9rem; }}
     .paper-card h3 {{ font-size: 1.05rem; color: #1a1a2e; margin-bottom: 0.3rem; }}
     .paper-card h3 a {{ color: #1a1a2e; text-decoration: none; }}
     .paper-card h3 a:hover {{ color: {accent}; }}
@@ -838,9 +820,6 @@ def _run_topic_index(topic=None, cross=None, *, output_docs=None):
     .section {{ margin-top: 0.8rem; }}
     .section-label {{ font-weight: 700; font-size: 0.85rem; color: {accent}; text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 0.3rem; border-bottom: 1px solid #e8edf3; padding-bottom: 0.2rem; }}
     .section p {{ font-size: 0.92rem; color: #444; }}
-    .scores {{ display: flex; flex-wrap: wrap; gap: 0.4rem; margin-bottom: 0.4rem; }}
-    .score-badge {{ background: #e8edf3; color: {accent_dark}; padding: 0.15rem 0.6rem; border-radius: 12px; font-size: 0.78rem; font-weight: 600; }}
-    .verdict {{ font-style: normal; color: #444; font-size: 0.9rem; }}
     .paper-fig {{ margin: 0.8rem 0; text-align: center; }}
     .paper-fig img {{ max-width: min(100%, 600px); border: 1px solid #e0e0e0; border-radius: 8px; box-shadow: 0 1px 4px rgba(0,0,0,0.08); }}
     .paper-fig .fig-caption {{ font-size: 0.78rem; color: #888; margin-top: 0.3rem; font-style: italic; line-height: 1.4; }}
@@ -1032,20 +1011,18 @@ def _run_topic_index(topic=None, cross=None, *, output_docs=None):
       if (toggle) toggle.textContent = collapsed ? '\\u25B6' : '\\u25BC';
       if (header) header.classList.toggle('open', !collapsed);
     }
-    function sortCards(key, order) {
+    function sortCards(order, button) {
       document.querySelectorAll('.topic-body').forEach(body => {
         const cards = [...body.querySelectorAll('.paper-card')];
         cards.sort((a, b) => {
-          let va, vb;
-          if (key === 'date') { va = a.dataset.date || ''; vb = b.dataset.date || ''; }
-          else { va = parseFloat(a.dataset.score) || 0; vb = parseFloat(b.dataset.score) || 0; }
+          const va = a.dataset.date || '', vb = b.dataset.date || '';
           if (order === 'asc') return va > vb ? 1 : va < vb ? -1 : 0;
           return va < vb ? 1 : va > vb ? -1 : 0;
         });
         cards.forEach(c => body.appendChild(c));
       });
       document.querySelectorAll('.sort-btn').forEach(b => b.classList.remove('active'));
-      event.target.classList.add('active');
+      button.classList.add('active');
       setTimeout(lazyLoad, 100);
     }
     function lazyLoad() {
@@ -4560,10 +4537,8 @@ def _run_topic_index(topic=None, cross=None, *, output_docs=None):
         '    </div>\n'
         '  </div>\n\n'
         + '  <div class="sort-bar">\n'
-        '    <button class="sort-btn" onclick="sortCards(\'date\',\'asc\')">\ucd9c\ud310\uc77c &#x25B2;</button>\n'
-        '    <button class="sort-btn" onclick="sortCards(\'date\',\'desc\')">\ucd9c\ud310\uc77c &#x25BC;</button>\n'
-        '    <button class="sort-btn" onclick="sortCards(\'score\',\'asc\')">\ud3c9\uc810 &#x25B2;</button>\n'
-        '    <button class="sort-btn" onclick="sortCards(\'score\',\'desc\')">\ud3c9\uc810 &#x25BC;</button>\n'
+        '    <button class="sort-btn" onclick="sortCards(\'asc\',this)">\ucd9c\ud310\uc77c &#x25B2;</button>\n'
+        '    <button class="sort-btn" onclick="sortCards(\'desc\',this)">\ucd9c\ud310\uc77c &#x25BC;</button>\n'
         '  </div>\n\n'
         '  <div id="cards">\n\n'
         + "\n\n".join(topic_groups_parts) + "\n\n"

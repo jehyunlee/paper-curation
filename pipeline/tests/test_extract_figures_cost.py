@@ -25,7 +25,22 @@ def _synthetic_pdf(path: Path) -> None:
 
 
 class FigureValidationCostTests(unittest.TestCase):
-    def _run(self, verdict):
+    def test_non_pdf_skips_cropping_and_credentials_even_when_opted_in(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf = Path(tmp) / "source.pdf"
+            out = Path(tmp) / "slug"
+            for source in ("<!DOCTYPE html><html><body>Menu<p>Figure 1. Example</p></body></html>",
+                           "invalid document", ""):
+                pdf.write_text(source, encoding="utf-8")
+                with self.subTest(source=source), patch.object(engine, "log") as log, \
+                     patch.object(engine, "get_google_key", side_effect=AssertionError("key lookup")), \
+                     patch.dict(os.environ, {"PAPER_CURATION_NO_GEMINI": ""}):
+                    self.assertEqual(engine.extract_figures(pdf, out, validate_with_gemini=True), [])
+                    self.assertFalse(out.exists())
+                    log.assert_called_once()
+                    self.assertRegex(log.call_args.args[0], r"WARN.*PDF")
+
+    def _run(self, verdict, **options):
         calls = []
 
         class Models:
@@ -56,19 +71,26 @@ class FigureValidationCostTests(unittest.TestCase):
                  patch.dict(os.environ, {}, clear=False), \
                  patch("api.extract.pre_validate_figure", return_value=None):
                 os.environ.pop("PAPER_CURATION_NO_GEMINI", None)
-                figures = engine.extract_figures(str(pdf), str(out))
+                figures = engine.extract_figures(str(pdf), str(out), **options)
             return figures, calls
+
+    def test_default_does_not_call_google_even_with_a_configured_key(self):
+        figures, calls = self._run('{"status":"ok"}')
+        self.assertEqual(len(figures), 1)
+        self.assertEqual(calls, [])
 
     def test_expand_verdict_on_full_box_costs_one_call(self):
         figures, calls = self._run(
-            '{"status":"clipped","issues":"top","adjust_pt":{"top":40,"bottom":40,"left":0,"right":0}}')
+            '{"status":"clipped","issues":"top","adjust_pt":{"top":40,"bottom":40,"left":0,"right":0}}',
+            validate_with_gemini=True)
         self.assertEqual(len(figures), 1)
         self.assertEqual(calls, ["gemini-3.1-pro-preview"],
                          "a clamped no-op adjustment must not re-send the identical crop")
 
     def test_shrink_verdict_still_gets_one_refinement_round(self):
         figures, calls = self._run(
-            '{"status":"oversized","issues":"text","adjust_pt":{"top":0,"bottom":-20,"left":0,"right":0}}')
+            '{"status":"oversized","issues":"text","adjust_pt":{"top":0,"bottom":-20,"left":0,"right":0}}',
+            validate_with_gemini=True)
         self.assertEqual(len(figures), 1)
         self.assertEqual(len(calls), 2)
 

@@ -362,7 +362,7 @@ def make_ref(paper, link_base):
 
 def pick_papers(papers, tools, keywords, link_base, limit=4, since=2025):
     """대표 논문 선정. (1) 2025년 이후 우선 (2) 대표 도구·키워드가 제목에 있는 것
-    (3) 피인용수 (4) 리뷰 점수 (5) 최신순."""
+    (3) 피인용수 (4) 최신순."""
     probes = [t.lower() for t in tools if len(t) >= 4]
     probes += [w.lower() for w in keywords if len(w) >= 5]
 
@@ -370,8 +370,7 @@ def pick_papers(papers, tools, keywords, link_base, limit=4, since=2025):
         title = (p.get("title") or "").lower()
         hit = sum(1 for probe in probes if probe in title)
         y = year_of(p.get("date"))
-        return (0 if y >= since else 1, -min(hit, 3), -(p.get("citation_count") or 0),
-                -(p.get("score") or 0), -y)
+        return (0 if y >= since else 1, -min(hit, 3), -(p.get("citation_count") or 0), -y)
 
     out, seen = [], set()
     for p in sorted(papers, key=key):

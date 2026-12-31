@@ -111,9 +111,8 @@ def _count_tokens(client, text, model="claude-sonnet-5"):
 def _build_cat_block(cat_name, papers, essence_chars=None):
     """Render one category's block as plain text. essence_chars truncates
     each paper's essence if set."""
-    sorted_papers = sorted(papers, key=lambda x: -x.get("score", 0))
     lines = []
-    for p in sorted_papers:
+    for p in papers:
         num = p["slug"].split("_")[0]
         essence = p.get("essence", "") or ""
         if essence_chars is not None:

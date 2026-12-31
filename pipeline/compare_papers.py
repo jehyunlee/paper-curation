@@ -37,7 +37,7 @@ MAX_PAPERS = 6
 
 # review.md 섹션 중 비교 프롬프트에 넣는 것 (Related Papers 등은 제외)
 _SECTIONS = ["Essence", "Motivation", "Achievement", "How", "Originality",
-             "Limitation & Further Study", "Evaluation"]
+             "Limitation & Further Study"]
 
 # 고정 비교 축 — 프롬프트와 스키마 설명에 함께 명시
 _AXES = ["문제 설정과 관점", "방법론", "Originality", "결과와 성과", "한계와 리스크",
@@ -246,21 +246,11 @@ _TOOL = {
 }
 
 
-def _section_text(p, name):
-    """Section text for the prompt. Evaluation 은 점수 표(| 로 시작하는 행)를
-    걷어내고 총평 서술만 남긴다 — 점수 비교는 하지 않는다."""
-    text = p["sections"].get(name, "")
-    if name == "Evaluation":
-        text = "\n".join(ln for ln in text.splitlines()
-                         if not ln.lstrip().startswith("|"))
-    return text.strip()[:2000]
-
-
 def _build_prompt(papers):
     blocks = []
     for i, p in enumerate(papers, 1):
         sec_txt = "\n".join(
-            f"### {name}\n{_section_text(p, name)}"
+            f"### {name}\n{p['sections'][name].strip()[:2000]}"
             for name in _SECTIONS if p["sections"].get(name))
         authors = ", ".join(p["authors"][:6])
         conn_txt = "\n".join(
@@ -286,7 +276,7 @@ def _build_prompt(papers):
         "**굵게** 표시하고, 없으면 어떤 cell 도 굵게 하지 말 것\n"
         "- 한국어 서술, 전문용어·모델명은 영어 유지. 근거 없는 우열 판정 금지 — "
         "리뷰에 있는 내용만 사용\n"
-        "- 점수(숫자 평점)는 언급·비교하지 말 것\n"
+        "- 논문에 주관적인 평점을 매기지 말 것. 실험 지표는 평가 조건과 함께 비교할 것\n"
         "- 서로 다른 관점(문제를 보는 시각), originality 의 결, 결과의 성격 차이를 "
         "드러내는 데 집중\n"
         "- diagram_spec_en 은 친근한 비교 일러스트로 그려진다: 논문들(또는 핵심 "
@@ -716,8 +706,7 @@ _CMP_CSS = """
 .cmp-gray { color: #999; font-weight: 600; }
 .cmp-hero { margin: 1.2rem 0; }
 .cmp-hero img { width: 100%; border: 1px solid #e0e0e8; border-radius: 10px; }
-/* review 페이지 CSS의 점수열 규칙(td:last-child = bold accent) 무효화 —
-   비교표의 마지막 열은 점수가 아니라 마지막 논문이다. 강조는 <strong>으로만. */
+/* 비교표에서는 모든 논문 열을 같은 방식으로 표시하고 <strong>으로만 강조한다. */
 td:last-child { text-align: left; font-weight: inherit; color: inherit; }
 #cmp-graph { width: 100%; height: 540px; border: 1px solid #e0e0e8; border-radius: 10px; background: #fafbfc; margin: 0.6rem 0 0.4rem; position: relative; }
 .cmp-tip { position: absolute; max-width: 320px; background: rgba(26,26,46,0.94); color: #fff; font-size: 0.78rem; line-height: 1.5; padding: 0.5rem 0.75rem; border-radius: 8px; pointer-events: none; opacity: 0; transition: opacity 0.15s; z-index: 10; }

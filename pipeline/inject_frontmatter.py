@@ -2,7 +2,7 @@
 review.md에 YAML frontmatter 삽입/업데이트 + Related Papers 섹션 생성.
 
 데이터 소스:
-  - _papers_index.json: title, authors, date, journal, doi, arxiv, score, essence, topics, classifications
+  - _papers_index.json: title, authors, date, journal, doi, arxiv, essence, topics, classifications
   - _paper_connections.json: related papers (per topic)
   - Zotero API: PDF 파일 경로
 
@@ -30,6 +30,7 @@ from config_loader import (
     PAPERS_DIR as _PAPERS_DIR, get_topic_dir, _ssl_ctx,
     get_zotero_api_key, get_zotero_user_id, get_zotero_dir,
 )
+from lib.review_sections import without_evaluation
 
 PAPERS_DIR = str(_PAPERS_DIR)
 
@@ -170,8 +171,6 @@ def find_pdf_path(paper_title, pdf_map, pdf_dir):
 # - `primary_category`, `all_categories`, `sub_categories` are first-class
 #   fields so build_papers_index / build_topic_index can read them without
 #   re-parsing classifications from _papers_index.json.
-# - `scores` is a nested dict (novelty/technical/significance/clarity/overall)
-#   for Obsidian Bases + Dataview queries.
 # - `tags` are nested in the form `topic/category-slug/sub-slug` so Obsidian's
 #   tag tree groups them automatically.
 # - `schema_version: v1` lets future migrations check shape.
@@ -188,7 +187,7 @@ def _slugify_tag(s):
 
 
 def _read_review_body_signals(md_path):
-    """Best-effort extract scores + essence from existing review.md body
+    """Best-effort extract essence from existing review.md body
     (for use during migration when _papers_index.json is missing values).
 
     Returns dict with whichever fields could be parsed; keys absent when
@@ -204,13 +203,6 @@ def _read_review_body_signals(md_path):
         if end != -1:
             content = content[end + 4:]
     out = {}
-    # Scores: "- Novelty: 4/5"
-    for label, key in [("Novelty", "novelty"), ("Technical Soundness", "technical"),
-                       ("Significance", "significance"), ("Clarity", "clarity"),
-                       ("Overall", "overall")]:
-        m = re.search(rf"{label}\D*(\d+(?:\.\d+)?)\s*/\s*5", content)
-        if m:
-            out[key] = float(m.group(1))
     # Essence: first non-figure line under "## Essence"
     m = re.search(r"##\s*Essence\s*\n(.+?)(?=\n##|\Z)", content, re.DOTALL)
     if m:
@@ -230,10 +222,7 @@ def build_frontmatter(paper, connections, pdf_path, topic):
     are emitted for EVERY topic the paper belongs to, so Obsidian's tag
     tree shows it under each.
 
-    Body signals are read as fallback when the index lacks scores
-    (older entries). Once tool-use migration is run, scores will always
-    come from the index, but the fallback keeps migration of legacy
-    review.md files lossless.
+    The body supplies the essence when it is absent from the index.
     """
     slug = paper.get("slug", "")
     md_path = os.path.join(PAPERS_DIR, slug, "review.md")
@@ -275,17 +264,6 @@ def build_frontmatter(paper, connections, pdf_path, topic):
     # Dedup preserving order
     seen = set(); tags = [x for x in tags if not (x in seen or seen.add(x))]
 
-    # Scores: prefer index (if scores object present), fall back to body signals
-    idx_scores = paper.get("scores") or {}
-    scores = {
-        "novelty":      idx_scores.get("novelty",      body_signals.get("novelty",      0)),
-        "technical":    idx_scores.get("technical",    body_signals.get("technical",    0)),
-        "significance": idx_scores.get("significance", body_signals.get("significance", 0)),
-        "clarity":      idx_scores.get("clarity",      body_signals.get("clarity",      0)),
-        "overall":      idx_scores.get("overall",      body_signals.get("overall",
-                                                      paper.get("score", 0))),
-    }
-
     title = paper.get("title", "") or slug
     essence = paper.get("essence", "") or body_signals.get("essence", "")
 
@@ -301,8 +279,6 @@ def build_frontmatter(paper, connections, pdf_path, topic):
         "all_categories": all_cats,
         "sub_categories": sub_categories,
         "sub_category": sub_cat,
-        "scores": scores,
-        "score": scores["overall"],
         "essence": essence,
         "tags": tags,
         "schema_version": SCHEMA_VERSION,
@@ -364,10 +340,11 @@ def _yaml_value(val, indent=0):
 
 
 def frontmatter_to_yaml(fm):
-    """Dict → YAML string. Supports nested dicts/lists (used for
-    ``sub_categories`` and ``scores``)."""
+    """Dict → review YAML, excluding retired subjective rating fields."""
     lines = ["---"]
     for key, val in fm.items():
+        if key in {"score", "scores", "verdict"}:
+            continue
         if isinstance(val, (dict, list)):
             if val:
                 lines.append(f"{key}:")
@@ -565,6 +542,7 @@ def inject_into_review(md_path, frontmatter_yaml, related_section):
     result = frontmatter_yaml + "\n\n" + content.strip()
     if related_section:
         result += "\n" + related_section
+    result = without_evaluation(result)
     if result == original:
         return False
     with open(md_path, "w", encoding="utf-8") as f:

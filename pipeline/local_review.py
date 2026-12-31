@@ -83,7 +83,6 @@ _REVIEW_SECTIONS = (
     "How",
     "Originality",
     "Limitation & Further Study",
-    "Evaluation",
 )
 
 # ``run_update_force`` uses script-style imports (``from config_loader ...``).
@@ -525,10 +524,12 @@ def _valid_review(path: Path) -> bool:
         return False
     if len(text) < 200 or not re.search(r"(?m)^#\s+\S", text):
         return False
+    # The last required section now carries the final narrative. A bare
+    # heading followed by Data Artifacts or another section is incomplete.
     return all(
-        re.search(rf"(?m)^##\s+{re.escape(name)}\s*$", text)
+        re.search(rf"(?m)^##[ \t]+{re.escape(name)}[ \t]*\n\s*(?!##? |### Data Artifacts)\S", text)
         for name in _REVIEW_SECTIONS
-    ) and bool(re.search(r"(?m)^\*\*총평\*\*:\s*\S", text))
+    )
 
 
 def _valid_html(path: Path) -> bool:

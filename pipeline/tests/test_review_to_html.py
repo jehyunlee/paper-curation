@@ -120,7 +120,8 @@ def main():
         os.makedirs(paper_dir)
         review = os.path.join(paper_dir, "review.md")
         with open(review, "w", encoding="utf-8") as f:
-            f.write("# Public review\n\n> **저자**: Public Author\n\n## Essence\n\nSafe text.\n")
+            f.write("# Public review\n\n> **저자**: Public Author\n\n## Essence\n\nSafe text.\n"
+                    "\n## Evaluation\n\n- Overall: 4/5\n\n**총평**: OLD-OPINION\n")
         old_key = os.environ.get("GEMINI_API_KEY")
         old_emails = os.environ.get("PAPER_CURATION_LOCAL_EMAILS")
         try:
@@ -130,7 +131,11 @@ def main():
             check("operator key is absent", "AIzaOperatorSecret" not in html)
             check("operator email is absent", "operator@example.com" not in html)
             check("BYOK audio remains available", "Audio Overview" in html
-                  and 'window._GEMINI_KEY = "";' in html)
+                  and any(f"window._GEMINI_KEY = {empty};" in html for empty in ("''", '""')))
+            audio = _json.loads(html.split("window._AUDIO = ", 1)[1].split(";\n", 1)[0])
+            check("audio and HTML omit retired review ratings",
+                  "Safe text." in audio["review"] and "## Evaluation" not in audio["review"]
+                  and "OLD-OPINION" not in html and "eval-badge" not in html)
         finally:
             if old_key is None:
                 os.environ.pop("GEMINI_API_KEY", None)

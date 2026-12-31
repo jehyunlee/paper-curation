@@ -36,11 +36,11 @@ class ChooseKeepTests(unittest.TestCase):
                                         _row("200_b", title="Forecasting the Future of AI!")],
                                        self.item), "200_b")
 
-    def test_ties_prefer_more_topics_then_score_then_lower_prefix(self):
+    def test_ties_prefer_more_topics_then_lower_prefix_ignoring_legacy_score(self):
         self.assertEqual(M.choose_keep([_row("300_a"), _row("200_b", topics=["ai4s", "scisci"])],
                                        {"key": "", "DOI": "", "title": ""}), "200_b")
         self.assertEqual(M.choose_keep([_row("300_a", score=5.0), _row("200_b")],
-                                       {"key": "", "DOI": "", "title": ""}), "300_a")
+                                       {"key": "", "DOI": "", "title": ""}), "200_b")
         self.assertEqual(M.choose_keep([_row("300_a"), _row("200_b")],
                                        {"key": "", "DOI": "", "title": ""}), "200_b")
 

@@ -2,7 +2,7 @@
 D3.js force-directed network visualization.
 
 _paper_connections.json + _papers_index.json → network.html
-- Category colors, score-based node size, hover (essence), click (review link)
+- Category colors, hover (essence), click (review link)
 - Category toggle, relation type filter, search, ego network
 
 Usage:
@@ -186,7 +186,6 @@ def build_network_data(topic):
         cls = classifications[slug]
         cat = cls.get("primary_category", "Other")
         sub = cls.get("sub_category", "")
-        score = p.get("score", 0) or 0
         year = str(p.get("date", ""))[:4]
         num = slug.split("_")[0] if "_" in slug else ""
         all_cats = cls.get("all_categories", [cat])
@@ -195,7 +194,7 @@ def build_network_data(topic):
         nodes.append({
             "id": slug, "num": num, "title": p.get("title", ""),
             "category": cat, "all_categories": all_cats,
-            "sub_category": sub, "score": score,
+            "sub_category": sub,
             "year": year, "essence": "" if slug in restricted else (p.get("essence", "") or "")[:200],
             "color": cat_colors.get(cat, "#999999"),
             "shape": cat_shapes.get(cat, "circle"),
@@ -466,7 +465,7 @@ svg {{ width:100vw;height:100vh; }}
 }}
 #tooltip .tt-title {{ font-weight:600;margin-bottom:0.2rem; }}
 #tooltip .tt-essence {{ color:var(--text-dim);font-size:0.74rem;margin-top:0.2rem; }}
-#tooltip .tt-score {{ display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:0.3rem;vertical-align:middle; }}
+#tooltip .tt-swatch {{ display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:0.3rem;vertical-align:middle; }}
 .link-tooltip {{
   position:fixed;background:var(--panel);color:var(--text);
   padding:0.35rem 0.7rem;border-radius:6px;font-size:0.75rem;
@@ -756,8 +755,8 @@ function render(){{
       tooltip.style.top=(e.clientY-10)+"px";
       const cats = d.all_categories ? d.all_categories.join(" \\u00B7 ") : d.category;
       const essenceSnip = d.essence?(d.essence.slice(0,100)+(d.essence.length>100?"...":"")):"";
-      tooltip.innerHTML = '<div class="tt-title"><span class="tt-score" style="background:'+d.color+'"></span>['+d.num+'] '+d.title+'</div>'
-        +'<div style="font-size:0.72rem;color:var(--text-muted);margin-bottom:0.15rem">'+cats+' \\u00B7 '+d.year+' \\u00B7 score:'+d.score+'</div>'
+      tooltip.innerHTML = '<div class="tt-title"><span class="tt-swatch" style="background:'+d.color+'"></span>['+d.num+'] '+d.title+'</div>'
+        +'<div style="font-size:0.72rem;color:var(--text-muted);margin-bottom:0.15rem">'+cats+' \\u00B7 '+d.year+'</div>'
         +(essenceSnip?'<div class="tt-essence">'+essenceSnip+'</div>':'');
     }})
     .on("mouseout",(e,d)=>{{d3.select(e.currentTarget).attr("filter",null);tooltip.style.display="none";}})
@@ -855,7 +854,7 @@ function showInfo(d){{
   const infoCats = d.all_categories ? d.all_categories.join(" &middot; ") : d.category;
   let html = '<button id="info-close" title="Close" onclick="closeInfo()">&times;</button>';
   html += "<h3>["+esc(d.num)+"] "+esc(d.title)+"</h3>";
-  html += '<div class="info-meta"><span style="color:'+d.color+'">\u25CF</span> '+esc(infoCats)+"<br>"+d.year+" &middot; score:"+d.score+" &middot; "+nc.length+" connections</div>";
+  html += '<div class="info-meta"><span style="color:'+d.color+'">\u25CF</span> '+esc(infoCats)+"<br>"+d.year+" &middot; "+nc.length+" connections</div>";
   html += '<div class="info-essence">'+esc(d.essence)+"</div>";
   html += '<div class="info-actions">';
   html += '<a class="review-btn" href="../papers/'+d.id+'/index.html" target="_blank">\\u2192 Review</a> ';
@@ -1351,8 +1350,8 @@ function on3DMouseMove(e){{
       tooltip.style.display="block";
       const cats=n.all_categories?n.all_categories.join(" \\u00B7 "):n.category;
       const ess=n.essence?(n.essence.slice(0,100)+(n.essence.length>100?"...":"")):"";
-      tooltip.innerHTML='<div class="tt-title"><span class="tt-score" style="background:'+n.color+'"></span>['+n.num+'] '+n.title+'</div>'
-        +'<div style="font-size:0.72rem;color:var(--text-muted);margin-bottom:0.15rem">'+cats+' \\u00B7 '+n.year+' \\u00B7 score:'+n.score+'</div>'
+      tooltip.innerHTML='<div class="tt-title"><span class="tt-swatch" style="background:'+n.color+'"></span>['+n.num+'] '+n.title+'</div>'
+        +'<div style="font-size:0.72rem;color:var(--text-muted);margin-bottom:0.15rem">'+cats+' \\u00B7 '+n.year+'</div>'
         +(ess?'<div class="tt-essence">'+ess+'</div>':'');
     }}
     tooltip.style.left=(e.clientX+12)+"px";

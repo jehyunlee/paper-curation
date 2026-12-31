@@ -81,6 +81,14 @@ class ReferenceSelectionTests(unittest.TestCase):
                              limit=4, since=2025)
         self.assertEqual([r["slug"] for r in refs], ["2_new", "1_old"])
 
+    def test_legacy_rating_cannot_outrank_recency_or_citations(self):
+        papers = [dict(self.PAPERS[0], date="2025", citation_count=0), self.PAPERS[1]]
+        refs = B.pick_papers(papers, tools=[], keywords=[], link_base="X", limit=1, since=2025)
+        self.assertEqual(refs[0]["slug"], "2_new")
+        papers[0].update(citation_count=7, score=1)
+        refs = B.pick_papers(papers, tools=[], keywords=[], link_base="X", limit=1, since=2025)
+        self.assertEqual(refs[0]["slug"], "1_old")
+
     def test_link_points_at_review_document(self):
         refs = B.pick_papers(self.PAPERS, tools=[], keywords=[],
                              link_base="../../docs/papers", limit=1, since=2025)

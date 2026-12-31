@@ -38,7 +38,6 @@ def _paper_row(p):
         "slug": p.get("slug"),
         "title": B.clean_title(p.get("title", "")),
         "date": p.get("date"),
-        "score": p.get("score"),
         "citations": p.get("citation_count") or 0,
         "essence": (p.get("essence") or "")[:260],
     }
@@ -56,8 +55,7 @@ def _rank_papers(pool, since, limit):
     """덱의 레퍼런스 선정과 같은 우선순위: since 이후 → 피인용 → 최신."""
     ordered = sorted(pool, key=lambda p: (0 if B.year_of(p.get("date")) >= since else 1,
                                           -(int(p.get("citation_count") or 0)),
-                                          -B.year_of(p.get("date")),
-                                          -float(p.get("score") or 0)))
+                                          -B.year_of(p.get("date"))))
     return [_paper_row(p) for p in ordered[:limit]]
 
 
@@ -121,7 +119,6 @@ def build_dossier(topic, per_category=5, since=2025, papers_per_sub=16):
             "card_count": c.get("card_count", 0),
             "share_pct": round(c.get("count", 0) / max(1, total) * 100),
             "description_ko": c.get("description_ko") or c.get("description", ""),
-            "avg_score": c.get("avg_score"),
             "n_subs": len(subs_sorted),
             "top_cover_pct": round(covered / max(1, c.get("count", 1)) * 100),
             "all_subs": [{"name": s["name"], "count": s.get("count", 0)} for s in subs_sorted],

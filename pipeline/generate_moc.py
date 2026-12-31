@@ -149,14 +149,13 @@ def generate_moc_categories(topic, topic_dir):
     ]
 
     for cat_name in sorted(cat_papers.keys()):
-        papers = sorted(cat_papers[cat_name], key=lambda x: -x.get("score", 0))
+        papers = cat_papers[cat_name]
         lines.append(f"## {cat_name} ({len(papers)}편)")
         lines.append("")
         for p in papers:
             slug = p.get("slug", "")
             title = p.get("title", slug)[:80]
-            score = p.get("score", 0)
-            lines.append(f"- [[papers/{slug}/review|{title}]] — score: {score}")
+            lines.append(f"- [[papers/{slug}/review|{title}]]")
         lines.append("")
 
     moc_path = os.path.join(topic_dir, "MOC_Categories.md")

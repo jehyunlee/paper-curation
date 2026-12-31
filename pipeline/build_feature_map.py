@@ -38,12 +38,12 @@ PATHS_EN = {
 }
 
 DETAILS_EN = {
-    "review": "Extract text and figures from a PDF, then have the selected provider write a seven-section Korean review (Essence, Motivation, Achievement, How, Originality, Limitation & Further Study with Data Artifacts, Evaluation).",
+    "review": "The selected provider writes six sections in Korean (Essence, Motivation, Achievement, How, Originality, Limitation & Further Study). Data Artifacts appears under the last section. Reviews omit subjective ratings and verdicts.",
     "related-papers": "Classify with the stored topic model and select neighbours locally with SPECTER2/BM25. Send short summaries of both papers to Anthropic claude-sonnet-5 for paid relationship explanations.",
     "summary": "Create a summary with verbatim quotations using only the selected PDF text. Claims without a located quotation are rejected.",
     "chat": "Question and answer grounded in the PDF text, with source quotations in every answer.",
     "comparison": "Compare papers on the same criteria and attach source quotations to every claim.",
-    "extract": "Extract text and figures from a local PDF: OpenDataLoader for text (PyMuPDF with a warning when unavailable) and PyMuPDF geometric crops for figures.",
+    "extract": "Extract text with OpenDataLoader or fall back to PyMuPDF. Local Python code uses PyMuPDF and Pillow to keep axis labels and legends and remove captions. Save up to 20 figures and offer up to five for review. No API key is needed.",
     "keyword-search": "Build and query a BM25 keyword index. No API key is required.",
     "semantic-search": "Build and query a hybrid index that combines Gemini embeddings and BM25 with RRF.",
     "metrics": "Accumulate citation history and references from Crossref, OpenAlex, and Scopus (30-day incremental by default).",
@@ -69,12 +69,12 @@ OUTPUTS_EN = {
 }
 
 DETAILS = {
-    "review": "PDF에서 텍스트·그림을 추출하고 선택한 제공자가 7개 섹션 한국어 리뷰(Essence·Motivation·Achievement·How·Originality·Limitation & Further Study(Data Artifacts 포함)·Evaluation)를 씁니다.",
+    "review": "선택한 제공자가 한국어 리뷰 6개 섹션(Essence·Motivation·Achievement·How·Originality·Limitation & Further Study)을 씁니다. 마지막 섹션에 Data Artifacts 분석을 넣습니다. 평점과 총평은 생성하지 않습니다.",
     "related-papers": "저장된 토픽 모델로 분류하고 SPECTER2/BM25로 이웃 후보를 로컬에서 고릅니다. 두 논문의 요약(제목·분류·리뷰 핵심·독창성 요약)을 Anthropic claude-sonnet-5에 전송해 관계 설명을 유료로 생성합니다.",
     "summary": "선택한 PDF 본문만 근거로 원문 인용이 붙은 요약을 만듭니다. 인용을 찾지 못한 주장은 거부합니다.",
     "chat": "PDF 본문에 근거한 질의응답. 답마다 원문 인용을 붙입니다.",
     "comparison": "여러 논문을 같은 기준으로 비교하고 각 주장에 원문 인용을 붙입니다.",
-    "extract": "로컬 PDF에서 본문과 그림을 추출합니다. 본문은 OpenDataLoader(없으면 경고 후 PyMuPDF), 그림은 PyMuPDF 기하 크롭.",
+    "extract": "본문은 OpenDataLoader로 추출하고 실패하면 PyMuPDF를 씁니다. 로컬 Python에서 PyMuPDF와 Pillow로 축 이름과 범례는 남기고 캡션을 잘라냅니다. 그림을 최대 20장 저장하고 최대 5장을 리뷰 후보로 씁니다. API 키는 필요 없습니다.",
     "keyword-search": "BM25 키워드 색인을 만들고 조회합니다. API 키가 필요 없습니다.",
     "semantic-search": "Gemini 임베딩과 BM25를 RRF로 결합한 hybrid 색인·조회.",
     "metrics": "Crossref·OpenAlex·Scopus에서 피인용 이력과 레퍼런스를 누적합니다(기본 30일 증분).",
@@ -131,7 +131,7 @@ EN_PIPELINE = {
     "dedup": ("Deduplicate", "Find duplicate Zotero entries for the same paper. Report-only (dry-run) by default."),
     "pdf-audit": ("Audit PDF links", "Check that bibliographic metadata matches PDF content and list suspect entries."),
     "review": ("Review", "Extract text and create a structured review for every paper."),
-    "extract": ("Extract text and figures", "Extract body text with OpenDataLoader and figures with PyMuPDF. Warn and use PyMuPDF for text if OpenDataLoader is unavailable."),
+    "extract": ("Extract text and figures", DETAILS_EN["extract"]),
     "sanity": ("Validate bibliography–PDF match", "Do not review when the Zotero title or DOI differs from the PDF content."),
     "structured-review": ("Structured review", "Claude Sonnet writes a six-section Korean review."),
     "metrics": ("Citations and references", "Accumulate citation history and references. The pipeline continues if an external API fails."),
@@ -249,6 +249,8 @@ def pipeline_branch(pmap, links, english=False):
             if step.get("model"):
                 facts.append(["Model" if english else "모델", step["model"]])
             label, desc = EN_PIPELINE.get(step["id"], (step["label"], step["desc"])) if english else (step["label"], step["desc"])
+            if not english and step["id"] == "extract":
+                desc = DETAILS["extract"]
             steps.append(node(
                 f"{si}-{ti} {label}", desc, key=f"step:{step['id']}", tags=tags, facts=facts,
                 consumes=" · ".join(EN_VALUE.get(v, v) if english else v for v in step.get("inputs", [])), produces=" · ".join(EN_VALUE.get(v, v) if english else v for v in step.get("outputs", [])),

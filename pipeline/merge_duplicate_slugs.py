@@ -26,7 +26,7 @@ Canonical choice (`choose_keep`) is deterministic and identity-based, not
 quality-based: the slug Zotero's `extra` papercurio marker names, else the
 slug whose index key is the item key, else the slug whose DOI is the item's
 DOI, else the slug whose title matches the Zotero title, else more topics,
-else higher score, else the lower prefix.
+else the lower prefix.
 
 Usage:
   python pipeline/merge_duplicate_slugs.py --pairs 10911:10910,1005:9060
@@ -76,7 +76,6 @@ def choose_keep(members, item):
             bool(doi) and clean_doi(p.get("doi") or "").lower() == doi,
             bool(title) and _norm(p.get("title"))[:40] == title,
             len(p.get("topics") or []),
-            float(p.get("score") or 0),
             -int(re.match(r"(\d+)_", p["slug"]).group(1)),
         )
     return max(members, key=rank)["slug"]

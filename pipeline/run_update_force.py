@@ -10,7 +10,7 @@ Paper-Curation --local --update-force 배치 실행 스크립트.
   1. Zotero 컬렉션에서 전체 논문 fetch
   2. 기존 review.md, text.md, figures/ 삭제
   3. PDF 파싱 → text.md
-  4. Figure 추출 + Gemini Flash 검증 (5라운드, 감쇠)
+  4. PDF 그림·축 라벨 추출 및 캡션·여백 제거 (로컬)
   5. review.md 작성 (Claude Haiku)
   6. index.html 변환 (review_to_html.py)
   7. 진행 상황을 checkpoint.json에 저장 (중단 후 재개 가능)
@@ -1043,122 +1043,17 @@ def extract_text(pdf_path, slug_dir):
     return False
 
 
-# ── Phase 3: Extract figures + Gemini validation ──
+# ── Phase 3: Local PDF figure extraction ──
 
-# Figure crop is LOCALIZED FROM THE PDF'S OWN GEOMETRY before any LLM call.
-# The previous design seeded every crop as the full page and relied on Gemini
-# point-offsets to shrink it; a Gemini failure or an "ok" on round 0 left the
-# ENTIRE PAGE as the figure. We now build the crop box from the union of the
-# graphic rects (raster image blocks + get_image_rects + area-filtered
-# get_drawings) that are adjacent to the caption, render THAT box first, and
-# only then optionally let Gemini nudge it within bounds. Gemini can never
-# enlarge the box back to a full page, and a Gemini error keeps the geometric
-# box instead of falsely accepting "ok".
-
-
-def _union_rects(rects):
-    """Union a list of (x0,y0,x1,y1) tuples into one bounding box, or None."""
-    if not rects:
-        return None
-    x0 = min(r[0] for r in rects)
-    y0 = min(r[1] for r in rects)
-    x1 = max(r[2] for r in rects)
-    y1 = max(r[3] for r in rects)
-    return [x0, y0, x1, y1]
-
-
-def _collect_graphic_rects(page, pw, ph):
-    """Gather candidate graphic rects on a page from three sources:
-      1. raster image blocks (text_dict type==1)
-      2. page.get_image_rects() for every embedded image xref
-      3. page.get_drawings() vector paths (area-filtered, capped per page)
-    Returns list of (x0,y0,x1,y1). Tiny rects (axis-tick fragments, hairlines)
-    are dropped so a vector-heavy page doesn't explode the union.
-    """
-    MIN_W, MIN_H = 40, 40  # ignore sub-glyph fragments
-    rects = []
-
-    # Source 1: raster image blocks
-    try:
-        td = page.get_text("dict")
-        for b in td["blocks"]:
-            if b.get("type") == 1:
-                bb = b["bbox"]
-                if (bb[2] - bb[0]) > MIN_W and (bb[3] - bb[1]) > MIN_H:
-                    rects.append((bb[0], bb[1], bb[2], bb[3]))
-    except Exception:
-        pass
-
-    # Source 2: get_image_rects() — embedded raster placement (handles repeats)
-    try:
-        for img in page.get_images(full=True):
-            xref = img[0]
-            try:
-                for r in page.get_image_rects(xref):
-                    if (r.x1 - r.x0) > MIN_W and (r.y1 - r.y0) > MIN_H:
-                        rects.append((r.x0, r.y0, r.x1, r.y1))
-            except Exception:
-                continue
-    except Exception:
-        pass
-
-    # Source 3: get_drawings() — vector plots/schematics have no raster block.
-    # This can return thousands of tiny paths; filter by area and cap work.
-    try:
-        drawings = page.get_drawings()
-        page_area = max(1.0, pw * ph)
-        count = 0
-        for d in drawings:
-            count += 1
-            if count > 4000:  # hard cap so vector-dense pages stay fast
-                break
-            r = d.get("rect")
-            if r is None:
-                continue
-            w = r.x1 - r.x0
-            h = r.y1 - r.y0
-            if w <= MIN_W or h <= MIN_H:
-                continue
-            # Drop near-page-spanning full-bleed background rects (a single
-            # path covering >95% of the page is a page border, not a figure).
-            if (w * h) / page_area > 0.95:
-                continue
-            rects.append((r.x0, r.y0, r.x1, r.y1))
-    except Exception:
-        pass
-
-    return rects
-
-
-def extract_figures(pdf_path, slug_dir, *, validate_with_gemini=True):
-    fig_dir = os.path.join(slug_dir, "figures")
-    os.makedirs(fig_dir, exist_ok=True)
-
+def extract_figures(pdf_path, slug_dir, *, validate_with_gemini=False):
+    """Save up to 20 figures. Only the first five detected figures guide the review."""
     try:
         import fitz
-    except ImportError:
-        log("  PyMuPDF not available")
+        from lib import figure_crop
+    except ImportError as exc:
+        log(f"  PDF figure extraction unavailable ({exc.name})")
         return []
 
-    doc = fitz.open(pdf_path)
-    MARGIN = 30
-    MAX_ROUNDS = 2  # geometric box is the prior; Gemini only refines
-
-    # Phase 4 B2: cheap pre-validator runs first. When the heuristic is
-    # confident the figure is invalid (tiny/blank/near-uniform), we skip
-    # the Gemini round trip entirely. Empirically saves ~30% of calls.
-    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    from api.extract import pre_validate_figure
-
-    # 키 해석: env(GOOGLE_API_KEY/GEMINI_API_KEY) → config.json. Focused callers
-    # use ``validate_with_gemini=False`` so this expression short-circuits
-    # before any unrelated provider configuration is read. The legacy
-    # re-extraction tool also retains its process-wide opt-out.
-    have_gemini = (validate_with_gemini
-                   and not os.environ.get("PAPER_CURATION_NO_GEMINI")
-                   and bool(get_google_key().strip()))
-    # Log a degraded-Gemini warning at most once per run instead of silently
-    # accepting full pages when the validator throws.
     _gemini_warned = {"done": False}
 
     def validate(img_path, caption):
@@ -1171,9 +1066,6 @@ def extract_figures(pdf_path, slug_dir, *, validate_with_gemini=True):
         pre = pre_validate_figure(img_path)
         if pre is not None:
             return pre
-        if not have_gemini:
-            # No key → skip the round-trip entirely, rely on geometry.
-            return {"status": "error", "adjust_pt": {}}
         try:
             from google import genai
             from google.genai import types
@@ -1201,325 +1093,77 @@ def extract_figures(pdf_path, slug_dir, *, validate_with_gemini=True):
                 _gemini_warned["done"] = True
             return {"status": "error", "adjust_pt": {}}
 
-    # Collect caption candidates across all pages first, so we can dedup a
-    # fig_num globally by ADJACENT-GRAPHIC AREA (prefer the real caption over a
-    # body-text mention on another page) and cap EMITTED figures by area.
-    candidates = []  # each: dict(fig_num, page, caption, box, hull, graphic_area)
-    orphan_caps = []  # 캡션은 있는데 소유 그래픽이 없는 경우 — 페이지 영역 폴백 후보
-
-    for pn in range(min(30, len(doc))):
-        page = doc[pn]
-        pw, ph = page.rect.width, page.rect.height
-        # Page rotation: get_text bboxes and get_pixmap clip both operate in
-        # the rotated coordinate space PyMuPDF reports via page.rect, so no
-        # manual rotation maths is needed — page.rect already reflects it.
-        text_dict = page.get_text("dict")
-        txt_blocks = [b for b in text_dict["blocks"] if b["type"] == 0]
-
-        graphic_rects = _collect_graphic_rects(page, pw, ph)
-
-        # Scanned-PDF guard: a single image covering >90% of the page IS the
-        # figure — keep the whole page in that legitimate case.
-        full_page_image = None
-        for r in graphic_rects:
-            if ((r[2] - r[0]) * (r[3] - r[1])) / max(1.0, pw * ph) > 0.90:
-                full_page_image = r
+    def refine(crop, page, out):
+        # Optional legacy QA can only shrink the local, caption-free box.
+        bounds = box = crop.box
+        for damping in (.8, .6):
+            answer = validate(out, crop.caption)
+            if answer.get("status") not in {"clipped", "oversized", "both"}:
                 break
-
-        # Pass 1: collect EVERY caption line on the page first, so each
-        # graphic rect can be assigned to the caption it actually belongs to.
-        # A caption is the first line of a text block that STARTS with
-        # "Figure/Fig/FIG N". Scan all lines of the block (Nature/Science merge
-        # a trailing fragment above the caption into one block, so it may be
-        # line #1+). Case-insensitive for physics/PRL "FIG. 1.".
-        caps = []  # each: dict(fig_num, caption, x0, top, x1, bottom)
-        for tb in txt_blocks:
-            for ln in tb["lines"]:
-                lt = "".join(s["text"] for s in ln["spans"]).strip()
-                m = re.match(r"(?:Figure|Fig\.?)\s*([0-9]+)", lt, re.I)
-                if m:
-                    lb = ln["bbox"]
-                    caps.append({
-                        "fig_num": int(m.group(1)), "caption": lt[:120],
-                        "x0": lb[0], "top": lb[1], "x1": lb[2],
-                        "bottom": max(lb[3], tb["bbox"][3]),
-                        # 캡션다움: 번호 뒤 구두점("Figure 1." / "Fig. 1:" 등).
-                        # 본문 언급("Fig. 1 shows …")과 구분하는 신호 — dedup에서
-                        # 진짜 캡션이 본문 언급에게 밀리지 않게 한다.
-                        "caplike": bool(re.match(
-                            r"(?:Figure|Fig\.?)\s*[0-9]+\s*[.:|)\]—–-]", lt, re.I)),
-                    })
-                    break
-        if not caps:
-            continue
-
-        # Figures sit ABOVE their caption (dominant convention), so a tall
-        # figure's TOP panels can be far above the caption — allow a generous
-        # gap there. The figure-BELOW-caption case is rare; keep its gap tight
-        # so the block of body text under a caption isn't vacuumed into the crop.
-        gap_above = ph * 0.6
-        gap_below = ph * 0.12
-
-        # Pass 2: assign each graphic rect to its OWNING caption. The figure
-        # width is derived from the rects themselves, NEVER from the caption's
-        # column — a single-column caption legitimately owns a full-width
-        # figure's far panels (common in Nature/Science). Ranking, best first:
-        #   (1) caption BELOW the rect (figure-above-caption, the dominant
-        #       convention) beats a caption above it;
-        #   (2) a caption that horizontally OVERLAPS the rect beats one that
-        #       does not — this keeps SIDE-BY-SIDE figures separate;
-        #   (3) nearest vertical gap.
-        assigned = {id(c): [] for c in caps}
-        if full_page_image is not None:
-            assigned[id(caps[0])].append(full_page_image)
-        else:
-            for r in graphic_rects:
-                rx0, ry0, rx1, ry1 = r
-                best_key = None
-                best_cap = None
-                for c in caps:
-                    if c["top"] >= ry1 - 2 and (c["top"] - ry1) <= gap_above:
-                        direction, vgap = 0, c["top"] - ry1   # figure above caption
-                    elif c["bottom"] <= ry0 + 2 and (ry0 - c["bottom"]) <= gap_below:
-                        direction, vgap = 1, ry0 - c["bottom"]  # figure below caption
-                    else:
-                        continue
-                    overlap = not (rx1 <= c["x0"] or rx0 >= c["x1"])
-                    key = (direction, 0 if overlap else 1, vgap)
-                    if best_key is None or key < best_key:
-                        best_key, best_cap = key, c
-                if best_cap is not None:
-                    assigned[id(best_cap)].append(r)
-
-        for c in caps:
-            adj_rects = assigned[id(c)]
-            if not adj_rects:
-                # No graphic content owned by this caption → body-text mention
-                # or un-extractable figure. 과거엔 DROP했지만, 등록 시 '모든
-                # 그림' 보장을 위해 페이지 영역 폴백 후보로 보관한다 (최종
-                # 렌더는 함수 끝의 완성 단계).
-                above = [cc["bottom"] for cc in caps if cc["bottom"] < c["top"] - 4]
-                below = [cc["top"] for cc in caps if cc["top"] > c["bottom"] + 4]
-                orphan_caps.append({
-                    "fig_num": c["fig_num"], "page": pn, "caption": c["caption"],
-                    "top": c["top"], "bottom": c["bottom"],
-                    "caplike": c["caplike"],
-                    "floor": (max(above) + 4) if above else 0.0,
-                    "ceil": (min(below) - 4) if below else ph,
-                    "pw": pw, "ph": ph,
-                })
-                continue
-            hull = _union_rects(adj_rects)
-            graphic_area = sum((r[2] - r[0]) * (r[3] - r[1]) for r in adj_rects)
-            # Crop box = union of owned rects + MARGIN. No caption-column clip.
-            bx0 = max(0, hull[0] - MARGIN)
-            by0 = max(0, hull[1] - MARGIN)
-            bx1 = min(pw, hull[2] + MARGIN)
-            by1 = min(ph, hull[3] + MARGIN)
-            # Extend the crop toward the caption so TEXT-rendered figure content
-            # (panel labels, chemical-formula lists, axis labels) between the
-            # last graphic rect and the caption is not clipped. The caption is
-            # the figure's hard boundary, so this can never reach body text.
-            n_above = sum(1 for r in adj_rects if r[3] <= c["top"] + 2)
-            if n_above * 2 >= len(adj_rects):     # figure above its caption
-                by1 = min(ph, max(by1, c["top"] - 2))
-            else:                                 # figure below its caption (rare)
-                by0 = max(0, min(by0, c["bottom"] + 2))
-            candidates.append({
-                "fig_num": c["fig_num"], "page": pn, "caption": c["caption"],
-                "caplike": c["caplike"],
-                "box": [bx0, by0, bx1, by1],
-                "hull": hull, "graphic_area": graphic_area,
-                "pw": pw, "ph": ph,
-            })
-
-    # Page-scoped dedup: when the same fig_num appears on multiple pages,
-    # prefer the candidate with the LARGEST adjacent graphic area (the real
-    # caption, not a bare mention). Then cap EMITTED figures to top-5 by area.
-    best_by_num = {}
-    for c in candidates:
-        prev = best_by_num.get(c["fig_num"])
-        if prev is None or (
-            (c.get("caplike", False), c["graphic_area"])
-            > (prev.get("caplike", False), prev["graphic_area"])
-        ):
-            best_by_num[c["fig_num"]] = c
-    # Cap emitted figures to the LOWEST 5 figure numbers. Main-body figures
-    # (1-5) come before appendix figures, and in some papers (e.g. NLP papers
-    # with many "Prompt for ..." boxes in the appendix) the appendix figures
-    # have far larger area and would crowd out the real figures under an
-    # area-based cap. Figure number is the more reliable importance signal.
-    all_nums = sorted(best_by_num.values(), key=lambda c: c["fig_num"])
-    # review 임베드 후보는 기존과 동일하게 top-5. 6번 이후는 아래 완성 단계에서
-    # geometric-only로 저장만 한다 (등록 시 '모든 그림' 보관 — 채팅 인라인 그림용).
-    chosen = all_nums[:5]
-    extras = all_nums[5:20]
-
-    figures = []
-    for c in chosen:
-        fig_num = c["fig_num"]
-        pn = c["page"]
-        caption = c["caption"]
-        page = doc[pn]
-        pw, ph = c["pw"], c["ph"]
-        hull = c["hull"]
-        x0, y0, x1, y1 = c["box"]
-        out = os.path.join(fig_dir, f"fig{fig_num}.png")
-
-        # Clamp bounds = the geometric box itself (owned-rect hull + MARGIN,
-        # already extended toward the caption to capture text-rendered figure
-        # content). Gemini may nudge WITHIN this box but never expand past it —
-        # the geometric crop is the prior; the LLM only refines inside it, so it
-        # can neither escape to a full page nor re-clip the caption extension.
-        hx0, hy0, hx1, hy1 = c["box"]
-
-        rendered_ok = False
-        for rnd in range(MAX_ROUNDS + 1):
-            # Inverted-box guard: revert to the geometric box.
-            if x1 <= x0 or y1 <= y0:
-                x0, y0, x1, y1 = c["box"]
-
-            rendered = False
-            for scale in [3, 2, 1]:
-                try:
-                    pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale),
-                                          clip=fitz.Rect(x0, y0, x1, y1))
-                    pix.save(out)
-                    rendered = True
-                    break
-                except Exception:
-                    continue
-            if not rendered:
-                break  # skip this figure entirely
-            rendered_ok = True
-
-            if rnd == MAX_ROUNDS:
-                break
-
-            result = validate(out, caption)
-            status = result.get("status")
-            if status == "ok":
-                break
-            if status == "error":
-                # Validator unavailable → keep the geometric box, do not
-                # expand, break. Never treat as 'ok'.
-                break
-
-            # 'clipped' / 'oversized' / 'both': nudge within the hull ± MARGIN.
-            damping = [0.8, 0.6][min(rnd, 1)]
-            adj = result.get("adjust_pt", {})
-            ny0 = y0 - adj.get("top", 0) * damping
-            ny1 = y1 + adj.get("bottom", 0) * damping
-            nx0 = x0 - adj.get("left", 0) * damping
-            nx1 = x1 + adj.get("right", 0) * damping
-            # Clamp to the rect hull (± MARGIN) — the box can never escape the
-            # detected graphic region back to a full page.
-            previous_box = (x0, y0, x1, y1)
-            x0 = min(max(nx0, hx0), hx1)
-            y0 = min(max(ny0, hy0), hy1)
-            x1 = min(max(nx1, hx0), hx1)
-            y1 = min(max(ny1, hy0), hy1)
-            # The first box already spans the clamp bounds, so an "expand"
-            # verdict clamps back onto the identical box. Re-rendering and
-            # re-validating that identical PNG was a second paid vision call
-            # with no possible effect; keep the render and stop here.
-            if all(abs(a - b) < 0.5 for a, b in zip(previous_box, (x0, y0, x1, y1))):
-                break
-
-        if not rendered_ok:
-            continue
-
-        # Plausibility floor: if the final box is implausibly small vs the
-        # union of detected rects, expand to the hull + MARGIN (a tight figure
-        # box — NEVER the whole page). No full-page re-render fallback.
-        hull_area = (hull[2] - hull[0]) * (hull[3] - hull[1])
-        box_area = (x1 - x0) * (y1 - y0)
-        if hull_area > 0 and box_area < hull_area * 0.5:
-            x0, y0, x1, y1 = hx0, hy0, hx1, hy1
-            for scale in [3, 2, 1]:
-                try:
-                    pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale),
-                                          clip=fitz.Rect(x0, y0, x1, y1))
-                    pix.save(out)
-                    break
-                except Exception:
-                    continue
-
-        figures.append({"name": str(fig_num), "page": pn, "caption": caption})
-
-    # ── 등록 시 '모든 그림' 보장 (채팅 인라인 그림 완전성) ──────────────
-    # (a) 6번 이후 그림: geometric-only 저장 (Gemini 라운드 없음 — 비용 억제).
-    #     review 반환(figures)에는 넣지 않아 기존 임베드 동작 불변.
-    for c in extras:
-        out = os.path.join(fig_dir, f"fig{c['fig_num']}.png")
-        page = doc[c["page"]]
-        x0, y0, x1, y1 = c["box"]
-        for scale in [3, 2, 1]:
+            adj = answer.get("adjust_pt") or {}
             try:
-                pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale),
-                                      clip=fitz.Rect(x0, y0, x1, y1))
-                pix.save(out)
+                proposed = (box + tuple(sign * damping * float(adj.get(key, 0)) for key, sign in
+                                        (("left", -1), ("top", -1), ("right", 1), ("bottom", 1)))) & bounds
+            except (ValueError, TypeError, AttributeError):
                 break
-            except Exception:
+            if (proposed.get_area() < bounds.get_area() * .5
+                    or all(abs(a-b) < .5 for a, b in zip(proposed, box))
+                    or not figure_crop.render(page, proposed, out)):
+                break
+            box = proposed
+
+    try:
+        doc = fitz.open(pdf_path)
+    except fitz.FileDataError:
+        log("  WARN Cannot read source as PDF. Skipping figure extraction.")
+        return []
+    with doc:
+        # MuPDF can open and paginate HTML even when it has a .pdf suffix.
+        if not doc.is_pdf:
+            log("  WARN Source is not a PDF. Skipping figure extraction.")
+            return []
+        fig_dir = Path(slug_dir) / "figures"
+        fig_dir.mkdir(parents=True, exist_ok=True)
+
+        # Only an explicit opt-in may read a Google credential or send a crop.
+        have_gemini = (validate_with_gemini
+                       and not os.environ.get("PAPER_CURATION_NO_GEMINI")
+                       and bool(get_google_key().strip()))
+        if have_gemini:
+            from api.extract import pre_validate_figure
+
+        best = {}
+        for pn in range(min(60, len(doc))):
+            if pn >= 30 and len(best) >= 20:
+                break
+            page = doc[pn]
+            # Text and drawings use unrotated coordinates, pixmap clips use
+            # rotated ones. Normalize this in-memory document only, never save it.
+            if page.rotation:
+                page.set_rotation(0)
+            for crop in figure_crop.candidates(page):
+                old = best.get(crop.number)
+                # Appendices sometimes restart numbering. The extra search
+                # should recover missing numbers without replacing main figures.
+                if pn >= 30 and old and old.page < 30:
+                    continue
+                if not old or crop.rank > old.rank:
+                    best[crop.number] = crop
+
+        figures = []
+        for number in sorted(best)[:20]:
+            crop = best[number]
+            page = doc[crop.page]
+            out = fig_dir / f"fig{number}.png"
+            if not figure_crop.render(page, crop.box, out, prior=crop.prior):
                 continue
-
-    # (b) 캡션은 있는데 산출물이 없는/깨진 그림: 캡션 기준 페이지 영역 크롭
-    #     폴백. figure-above-caption 관례(위 영역) 우선, 얕으면 아래 영역.
-    #     본문 일부가 섞일 수 있는 최후 폴백이지만 '그림이 아예 안 나오는'
-    #     상태를 없앤다 (예: 과거 9159 fig1 = 0-byte).
-    def _fig_ok(p):
-        return os.path.exists(p) and os.path.getsize(p) > 1024
-
-    have = set()
-    for c in all_nums:
-        if _fig_ok(os.path.join(fig_dir, f"fig{c['fig_num']}.png")):
-            have.add(c["fig_num"])
-    # 렌더 실패/0-byte로 끝난 검출 후보도 폴백 대상으로 승격
-    for c in all_nums:
-        if c["fig_num"] in have:
-            continue
-        orphan_caps.append({
-            "fig_num": c["fig_num"], "page": c["page"], "caption": c["caption"],
-            "caplike": c.get("caplike", False),
-            "top": min(c["ph"], c["box"][3] + 2),
-            "bottom": min(c["ph"], c["box"][3] + 14),
-            "floor": 0.0, "ceil": c["ph"], "pw": c["pw"], "ph": c["ph"],
-        })
-    done_orphans = set()
-    for o in sorted(orphan_caps, key=lambda o: (o["fig_num"], not o.get("caplike", False), o["page"], o["top"])):
-        num = o["fig_num"]
-        if num in have or num in done_orphans or num > 20:
-            continue
-        page = doc[o["page"]]
-        opw, oph = o["pw"], o["ph"]
-        y0a = max(0.0, o["top"] - 0.55 * oph, o["floor"])
-        y1a = max(0.0, o["top"] - 2)
-        y0b = min(oph, o["bottom"] + 2)
-        y1b = min(oph, o["bottom"] + 0.55 * oph, o["ceil"])
-        if y1a - y0a >= 60:
-            ry0, ry1 = y0a, y1a
-        elif y1b - y0b >= 60:
-            ry0, ry1 = y0b, y1b
-        else:
-            continue
-        out = os.path.join(fig_dir, f"fig{num}.png")
-        try:
-            pix = page.get_pixmap(matrix=fitz.Matrix(2, 2),
-                                  clip=fitz.Rect(12, ry0, opw - 12, ry1))
-            pix.save(out)
-        except Exception:
-            continue
-        if _fig_ok(out):
-            done_orphans.add(num)
-            log(f"  fig{num}: geometric 검출 실패 → 캡션 기준 페이지 영역 폴백")
-        else:
-            try:
-                os.remove(out)
-            except OSError:
-                pass
-
-    doc.close()
-    return figures
+            # Keep extras and low-confidence fallbacks on disk for the chat,
+            # without displacing primary figures in the review prompt.
+            if not crop.fallback and len(figures) < 5:
+                if have_gemini and not crop.prior:
+                    refine(crop, page, out)
+                figures.append({"name": str(number), "page": crop.page, "caption": crop.caption})
+        return figures
 
 
 # ── Phase 4: Write review.md (Claude Haiku → JSON → Template) ──
@@ -1561,16 +1205,6 @@ REVIEW_TEMPLATE = """# {title}
 {limitation}
 
 {data_artifacts}
-
-## Evaluation
-
-- Novelty: {novelty}/5
-- Technical Soundness: {tech}/5
-- Significance: {significance}/5
-- Clarity: {clarity}/5
-- Overall: {overall}/5
-
-**총평**: {verdict}
 """
 
 
@@ -1607,39 +1241,33 @@ REVIEW_TOOL_SCHEMA = {
                                 "description": "독창성 (마크다운 bullet 목록)."},
             "limitation":      {"type": "string", "minLength": 10,
                                 "description": "한계 + 후속연구 (마크다운 bullet 목록)."},
-            "novelty":         {"type": "integer", "minimum": 1, "maximum": 5},
-            "technical":       {"type": "integer", "minimum": 1, "maximum": 5,
-                                "description": "Technical soundness."},
-            "significance":    {"type": "integer", "minimum": 1, "maximum": 5},
-            "clarity":         {"type": "integer", "minimum": 1, "maximum": 5},
-            "overall":         {"type": "integer", "minimum": 1, "maximum": 5},
-            "verdict":         {"type": "string", "minLength": 10,
-                                "description": "총평 1-2문장."},
         },
         "required": ["essence", "fig_essence", "known", "gap", "why", "approach",
                      "achievement", "fig_achievement", "how", "fig_how",
-                     "originality", "limitation",
-                     "novelty", "technical", "significance", "clarity", "overall",
-                     "verdict"],
+                     "originality", "limitation"],
     },
 }
 
+# The narrative schema is a subset of v1. Reuse its answers without another
+# paid request and discard retired fields before rendering.
 WRITE_REVIEW_SCHEMA_VERSION = "v1"
 
 
 _REVIEW_STR_TAGS = ("essence", "known", "gap", "why", "approach", "achievement",
-                    "how", "originality", "limitation", "verdict")
-_REVIEW_INT_TAGS = ("fig_essence", "fig_achievement", "fig_how",
-                    "novelty", "technical", "significance", "clarity", "overall")
-_ALL_REVIEW_TAGS = _REVIEW_STR_TAGS + _REVIEW_INT_TAGS
+                    "how", "originality", "limitation")
+_REVIEW_INT_TAGS = ("fig_essence", "fig_achievement", "fig_how")
+# Boundaries in old malformed XML dumps, never requested or emitted.
+_RETIRED_REVIEW_TAGS = ("novelty", "technical", "tech", "significance",
+                        "clarity", "overall", "verdict")
+_ALL_REVIEW_TAGS = _REVIEW_STR_TAGS + _REVIEW_INT_TAGS + _RETIRED_REVIEW_TAGS
 # An open review tag with attributes or a stray quote: `<achievement fig="0">`,
 # `<originality">`.
 _OPEN_TAG = re.compile(r"<(%s)\b[^<>]*>" % "|".join(_ALL_REVIEW_TAGS))
 
 
 # Fields that fill a review.md section on their own. validate_papers reports
-# a section under 50 characters as SHORT_SECTION (Evaluation is exempt), so a
-# response below that floor is a partial answer and must not be cached.
+# a section under 50 characters as SHORT_SECTION, so a response below that
+# floor is a partial answer and must not be cached.
 _SECTION_FIELDS = ("essence", "achievement", "how", "originality", "limitation")
 _SECTION_MIN_CHARS = 50
 
@@ -1656,15 +1284,25 @@ def _review_response_is_complete(data):
     """
     if not isinstance(data, dict):
         return False
-    required = ("essence", "known", "gap", "why", "approach", "achievement",
-                "how", "originality", "limitation", "verdict")
-    if not all(str(data.get(field) or "").strip() for field in required):
+    if not all(str(data.get(field) or "").strip() for field in _REVIEW_STR_TAGS):
         return False
     return all(len(str(data.get(field) or "").strip()) >= _SECTION_MIN_CHARS
                for field in _SECTION_FIELDS)
 
 
 def _salvage_review_data(data):
+    """Filter legacy ratings before checking narrative lengths or adding artifacts."""
+    from lib.review_sections import without_evaluation
+
+    fixed = _unpack_review_data(data)
+    for field in _REVIEW_STR_TAGS:
+        text = fixed.get(field)
+        if isinstance(text, str) and "##" in text:
+            fixed[field] = without_evaluation(text)
+    return fixed
+
+
+def _unpack_review_data(data):
     """Recover a structured review when the model invoked `emit_review` but
     dumped the XML-tagged review into one field instead of filling the schema.
 
@@ -1674,8 +1312,8 @@ def _salvage_review_data(data):
          `originality` using antml `<parameter name="x">…</parameter>` syntax;
       C) clean fields plus a `<parameter name="x">…</parameter>` blob (for
          known/gap/why/approach) appended inside `essence`.
-    All render as empty sections + default 3/3/3/3/3 scores. Normalize the
-    tool-parameter syntax and re-parse every field. No-op for clean responses.
+    All render as empty sections. Normalize the tool-parameter syntax and
+    re-parse every field. No-op for clean responses.
 
     Inside those dumps the tags themselves come out malformed, and each shape
     cost a whole review (the RoRI "Seize the Meta-Moment" report failed three
@@ -1685,7 +1323,6 @@ def _salvage_review_data(data):
     unclosed field ends at the next field's open tag.
     """
     d = dict(data or {})
-    other = [t for t in _REVIEW_STR_TAGS if t != "essence"]
 
     def _norm(s):
         s = re.sub(r'<parameter name="([^"]+)">(.*?)</parameter>', r'<\1>\2</\1>',
@@ -1697,29 +1334,16 @@ def _salvage_review_data(data):
 
     normed = {k: _norm(v) for k, v in d.items() if isinstance(v, str)}
     combined = "\n".join(normed.values())
-    tagged = "</essence>" in combined or any(
-        ("<%s>" % t) in combined or ("</%s>" % t) in combined for t in other)
+    fixed = {k: v for k, v in d.items() if k not in _RETIRED_REVIEW_TAGS}
+    tagged = any(
+        ("<%s>" % t) in combined or ("</%s>" % t) in combined
+        for t in _ALL_REVIEW_TAGS)
     if not tagged:
-        return data  # well-formed
+        return fixed
 
-    strip_tags = re.compile(
-        r"</?(?:%s|fig_\w+|novelty|technical|significance|clarity|overall)>"
-        % "|".join(_REVIEW_STR_TAGS))
-    fixed = dict(d)
+    strip_tags = re.compile(r"</?(?:%s|fig_\w+)>" % "|".join(_ALL_REVIEW_TAGS))
 
-    er = normed.get("essence", "")
-    if "<essence>" in er:
-        m = re.search(r"<essence>(.*?)</essence>", er, re.S)
-        essence = m.group(1) if m else er
-    elif "</essence>" in er:
-        essence = er.split("</essence>", 1)[0]
-    else:
-        essence = re.split(r"<(?:%s|fig_\w+)>" % "|".join(other), er, 1)[0]
-    essence = strip_tags.sub("", essence).strip()
-    if essence:
-        fixed["essence"] = essence
-
-    for t in other:
+    for t in _REVIEW_STR_TAGS:
         # Each carrier field on its own: an unclosed tag ends with the field
         # that holds it, never in the next field's clean text.
         field = re.compile(r"<%s>(.*?)(?:</%s>|(?=<(?:%s)>)|\Z)"
@@ -1734,17 +1358,59 @@ def _salvage_review_data(data):
             # bare `</known>`, or a spilled `<gap>…` sequence).
             cur = normed.get(t, "")
             val = re.split(
-                r"<(?:/?)(?:parameter|%s|fig_\w+|novelty|technical|"
-                r"significance|clarity|overall)\b" % "|".join(_REVIEW_STR_TAGS),
+                r"</?(?:parameter|%s|fig_\w+)\b" % "|".join(_ALL_REVIEW_TAGS),
                 cur, 1, flags=re.S)[0]
         val = strip_tags.sub("", val).strip()
-        if val:
+        if val or t in normed:
             fixed[t] = val
     for t in _REVIEW_INT_TAGS:
         m = re.search(r"<%s>\s*(\d+)" % t, combined)
         if m:
             fixed[t] = int(m.group(1))
     return fixed
+
+
+def _cached_review_is_complete(data):
+    """Recover complete tagged legacy answers before deciding to call a model."""
+    return isinstance(data, dict) and _review_response_is_complete(_salvage_review_data(data))
+
+
+def _review_figure_blocks(slug_dir, figures, data):
+    """Resolve choices against this extraction, including on review cache hits."""
+    folder = Path(slug_dir) / "figures"
+    available = {}
+    # Never scan the directory: it may also contain low-confidence crops
+    # or images left over from a previous extraction.
+    for fig in figures:
+        number = str(fig["name"])
+        if fig.get("fallback") or not re.fullmatch(r"[1-9][0-9]{0,2}", number):
+            continue
+        caption = fig.get("caption") or f"Figure {number}"
+        label = re.match(r"(?:Figure|Fig\.?|그림)\s*(\d+)\b", caption, re.I)
+        if label and int(label[1]) != int(number):
+            continue
+        for ext in ("png", "webp"):
+            path = folder / f"fig{number}.{ext}"
+            if folder.is_symlink() or path.is_symlink() or not path.is_file():
+                continue
+            from PIL import Image
+            try:
+                # PNG verify checks chunk CRCs and closes the decoder.
+                # WebP verify alone accepts damaged frame data.
+                if ext == "png":
+                    with Image.open(path, formats=["PNG"]) as image:
+                        image.verify()
+                with Image.open(path, formats=[ext.upper()]) as image:
+                    image.load()
+            except (OSError, ValueError, SyntaxError, EOFError, Image.DecompressionBombError):
+                continue
+            available[number] = f"![Figure {number}](figures/{path.name})\n\n*{caption}*\n"
+            break
+
+    blocks = {tag: available.get(str(data.get(tag, 0)).strip(), "") for tag in _REVIEW_INT_TAGS}
+    if available and not any(blocks.values()):
+        blocks["fig_essence"] = available.get("1") or next(iter(available.values()))
+    return blocks
 
 
 def write_review(
@@ -1823,7 +1489,7 @@ def write_review(
         data = cached_call(
             selected_cache_dir, prompt, cache_model, _make_call,
             schema_version=WRITE_REVIEW_SCHEMA_VERSION,
-            is_complete=_review_response_is_complete,
+            is_complete=_cached_review_is_complete,
         )
         if cache_evidence is not None:
             verified_cache = False
@@ -1835,7 +1501,7 @@ def write_review(
                     and cached_payload.get("schema_version")
                     == WRITE_REVIEW_SCHEMA_VERSION
                     and cached_payload.get("result") == data
-                    and _review_response_is_complete(data)
+                    and _cached_review_is_complete(data)
                 )
             except Exception:
                 pass
@@ -1854,20 +1520,6 @@ def write_review(
             provider=provider, model=selected_model,
             credential_ref=credential_ref, cache_dir=selected_cache_dir)
 
-        # Build figure insertions
-        def fig_block(fig_num_str):
-            try:
-                n = int(fig_num_str)
-            except (ValueError, TypeError):
-                return ""
-            if n == 0:
-                return ""
-            fig = next((f for f in figures if int(f["name"]) == n), None)
-            if not fig:
-                return ""
-            cap = fig.get("caption", f"Figure {n}")
-            return f"![Figure {n}](figures/fig{n}.png)\n\n*{cap}*\n"
-
         # DOI vs URL
         url = item.get("url", "")
         if doi:
@@ -1884,26 +1536,16 @@ def write_review(
             title=title, authors=authors, date=date,
             ref_label=ref_label, ref_link=ref_link,
             essence=data.get("essence", ""),
-            fig_essence=fig_block(data.get("fig_essence", 0)),
             known=data.get("known", ""),
             gap=data.get("gap", ""),
             why=data.get("why", ""),
             approach=data.get("approach", ""),
             achievement=data.get("achievement", ""),
-            fig_achievement=fig_block(data.get("fig_achievement", 0)),
             how=data.get("how", ""),
-            fig_how=fig_block(data.get("fig_how", 0)),
             originality=data.get("originality", ""),
             limitation=data.get("limitation", ""),
             data_artifacts=data_artifacts.render(artifacts),
-            novelty=data.get("novelty", 3),
-            # Tool-use schema field is `technical`; legacy SDK responses
-            # used `tech` so we accept both during the migration window.
-            tech=data.get("technical", data.get("tech", 3)),
-            significance=data.get("significance", 3),
-            clarity=data.get("clarity", 3),
-            overall=data.get("overall", 3),
-            verdict=data.get("verdict", ""),
+            **_review_figure_blocks(slug_dir, figures, data),
         )
 
         review_path = os.path.join(slug_dir, "review.md")
@@ -1959,7 +1601,7 @@ def validate_review_format(slug_dir):
 
     # 1. 필수 섹션 존재 확인
     required = ["## Essence", "## Motivation", "## Achievement", "## How",
-                 "## Originality", "## Limitation", "## Evaluation"]
+                 "## Originality", "## Limitation"]
     for sec in required:
         if sec not in content:
             issues.append(f"Missing section: {sec}")
@@ -1968,17 +1610,11 @@ def validate_review_format(slug_dir):
     if re.search(r"^\['.{20,}", content, re.MULTILINE):
         issues.append("Python list literal remaining")
 
-    # 3. Evaluation 테이블 형식 잔류
-    if "## Evaluation" in content:
-        eval_part = content.split("## Evaluation")[-1][:500]
-        if "| " in eval_part and "---" in eval_part:
-            issues.append("Evaluation in table format")
-
-    # 4. 빈 DOI 링크
+    # 3. 빈 DOI 링크
     if "[](https://doi.org/)" in content:
         issues.append("Empty DOI link")
 
-    # 5. 제목이 파일명
+    # 4. 제목이 파일명
     title_m = re.search(r'^#\s+(.+)', content, re.MULTILINE)
     if title_m and ".pdf" in title_m.group(1):
         issues.append(f"Title contains filename: {title_m.group(1)[:40]}")
@@ -2087,36 +1723,6 @@ def fix_figure_paths(slug_dir):
             f.write(content)
         slug = os.path.basename(slug_dir)
         log(f"  {slug}: fixed figure paths")
-
-
-def fix_evaluation_format(slug_dir):
-    """Post-process: convert any remaining Evaluation tables to list format."""
-    review_path = os.path.join(slug_dir, "review.md")
-    if not os.path.exists(review_path):
-        return
-    with open(review_path, "r", encoding="utf-8") as f:
-        content = f.read()
-    # If Evaluation has table rows, convert
-    if "## Evaluation" in content and "| " in content.split("## Evaluation")[-1][:500]:
-        eval_section = content.split("## Evaluation")[-1]
-        scores = {}
-        for label in ["Novelty", "Technical Soundness", "Significance", "Clarity", "Overall"]:
-            m = re.search(rf'{label}[^\d\n]*(\d+(?:\.\d+)?)[ \t]*/[ \t]*5', eval_section)
-            if m:
-                scores[label] = m.group(1)
-        verdict_m = re.search(r'\*\*총평\*\*[:\s]*(.+?)(?:\n|$)', eval_section)
-        verdict = verdict_m.group(1).strip() if verdict_m else ""
-
-        new_eval = "\n## Evaluation\n\n"
-        for label in ["Novelty", "Technical Soundness", "Significance", "Clarity", "Overall"]:
-            value = f"{scores[label]}/5" if label in scores else "<해당 내용 없음>"
-            new_eval += f"- {label}: {value}\n"
-        new_eval += f"\n**총평**: {verdict or '<해당 내용 없음>'}\n"
-
-        before_eval = content.split("## Evaluation")[0]
-        content = before_eval + new_eval
-        with open(review_path, "w", encoding="utf-8") as f:
-            f.write(content)
 
 
 # ── Phase 5: Convert to HTML ──
@@ -2530,7 +2136,7 @@ def _do_process(item, slug, slug_dir, pdf_path):
         f"기관 {len(sidecar['affiliations'])}곳")
 
     # Phase 3: tool-use schema enforces structured output, so the
-    # post-hoc fixers (fix_python_list_literals / fix_evaluation_format /
+    # post-hoc fixers (fix_python_list_literals /
     # fix_figure_paths / validate_review_format) are obsolete. Definitions
     # are kept below for backward-compat tooling but no longer invoked.
 

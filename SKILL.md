@@ -9,7 +9,7 @@ description: "논문 읽기·리뷰·근거 기반 요약/대화·검색·서지
 
 - 작업 디렉터리는 설치된 paper-curation checkout이다. 기본 설치는 `python pipeline/setup.py`이며 키 입력·모델 실행·원격 동기화·배포를 시작하지 않는다.
 - 먼저 `python pipeline/run_feature.py --list`로 실제 지원 기능과 요구사항을 읽는다. 기능 ID·입력 스키마·전송 대상은 `pipeline/features.json`이 단일 출처다.
-- 사용자에게 요청받지 않은 모듈을 추가하지 않는다. 리뷰 하나를 요청받았으면 분류·의미 검색·오디오·그림·메일·배포를 연쇄 실행하지 않는다.
+- 사용자에게 요청받지 않은 모듈을 추가하지 않는다. 리뷰 하나를 요청받았으면 분류·의미 검색·오디오·타임라인 그림 생성·메일·배포를 연쇄 실행하지 않는다.
 - 요청은 JSON **파일**로 만든다. `--request`에 JSON 문자열이나 비밀값을 넘기지 않는다.
 - `python pipeline/run_feature.py --request feature-request.json`은 계획이다. 실행은 기능·대상·제공자·전송 대상·비용 계획을 확인한 뒤 `--execute`로 명시한다.
 - 실패를 성공으로 바꾸거나 다른 회사로 자동 재전송하지 않는다. 지원하지 않는 기능/런타임/권한, 자료 부족, 비용 상한 초과를 그대로 보고한다.
@@ -19,7 +19,8 @@ description: "논문 읽기·리뷰·근거 기반 요약/대화·검색·서지
 | 목적 | 경로 |
 |---|---|
 | 기존 문서 읽기 | 기존 HTML/PDF 열람. 키와 생성 작업 불필요 |
-| 로컬 PDF 리뷰 | `local_review.py --request review-request.json`, 확인 후 `--execute` |
+| 로컬 PDF 리뷰 | 6개 섹션, 평점·총평 없음. `local_review.py --request review-request.json`, 확인 후 `--execute` |
+| 기존 리뷰 한 편의 그림 다시 자르기 | `python pipeline/recrop_review.py --slug 001_Example --pdf /absolute/paper.pdf --figures 1,5,6 --preview-dir /tmp/pc-001-preview`로 저장소 밖 새 폴더에 미리보기. 적용 요청 시 `--preview-dir`과 경로를 빼고 `--apply`로 백업 후 적용 |
 | 요약·근거 기반 질의·비교 | `run_feature.py`의 `summary` / `chat` / `comparison` |
 | 키워드 색인·조회 | `keyword-search`, `params.operation`은 `build` 또는 `query` |
 | 의미 색인·조회 | `semantic-search`, Google 임베딩은 이 기능에서만 요구 |
@@ -28,6 +29,8 @@ description: "논문 읽기·리뷰·근거 기반 요약/대화·검색·서지
 | 오디오 | `audio`, 기존 리뷰/검증된 대본 → MP3, 메일 자동 발송 없음 |
 | 타임라인 | `timeline-text`와 `timeline-image`를 별도로 실행 |
 | 동기화·공개·이메일 | `zotero-sync`, `publish`, `email`을 각각 명시적으로 선택 |
+
+기본 그림 추출은 PyMuPDF와 Pillow가 로컬에서 실행한다. 축 이름과 범례를 살리고 캡션을 제외한다. 그림은 최대 20장을 저장하고 최대 5장을 리뷰 후보로 사용한다. 기본 추출과 재추출은 API 비용이 없다. 별도 유료 Gemini 검증은 자동으로 켜지 않는다.
 
 정확한 입력 예시와 생성된 기능표는 `docs/setup-guide.md`를 따른다. 없는 입력을 임의로 채우거나 빈 `params`를 완성된 요청으로 제시하지 않는다.
 

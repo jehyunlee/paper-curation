@@ -4,13 +4,12 @@
 Root cause: WRITE_REVIEW_MODEL was switched to `claude-sonnet-5`, which invokes
 the `emit_review` tool but crams the whole XML-tagged review into the single
 `essence` field (and leaks a trailing `</invoke>`), leaving every other schema
-field empty. write_review then renders essence=<blob>, empty Motivation/…/How,
-and default 3/3/3/3/3 scores.
+field empty. This produced a blob in Essence and empty narrative sections.
 
 The full, correct content survives in the paper's `.llm_cache/*.json` (the raw
 tool `result`). This script re-parses that blob (via run_update_force.
 _salvage_review_data) and rebuilds review.md — body sections + the frontmatter
-`essence`/`scores` — preserving the (correct) topic frontmatter and the
+`essence` — preserving the (correct) topic frontmatter and the
 `## Related Papers` block. Idempotent; backs the original up to
 `review.md.broken.bak` once.
 
@@ -28,6 +27,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from run_update_force import _salvage_review_data  # noqa: E402
+from lib.review_sections import without_evaluation  # noqa: E402
 
 PAPERS_DIR = os.path.join(os.path.dirname(HERE), "docs", "papers")
 
@@ -57,21 +57,11 @@ SECTIONS = """## Essence
 ## Limitation & Further Study
 
 {limitation}
-
-## Evaluation
-
-- Novelty: {novelty}/5
-- Technical Soundness: {technical}/5
-- Significance: {significance}/5
-- Clarity: {clarity}/5
-- Overall: {overall}/5
-
-**총평**: {verdict}
 """
 
 
 _NARR = ("known", "gap", "why", "approach", "achievement", "how",
-         "originality", "limitation", "verdict")
+         "originality", "limitation")
 
 
 def load_cache_data(slug_dir):
@@ -129,12 +119,6 @@ def build_body(data, slug_dir):
     def s(key):
         return (data.get(key) or "").strip()
 
-    def i(key):
-        try:
-            return int(data.get(key))
-        except (TypeError, ValueError):
-            return 3
-
     return SECTIONS.format(
         fig_essence=fig_block(data.get("fig_essence", 0), slug_dir, caps),
         essence=s("essence"),
@@ -143,27 +127,15 @@ def build_body(data, slug_dir):
         achievement=s("achievement"),
         fig_how=fig_block(data.get("fig_how", 0), slug_dir, caps),
         how=s("how"), originality=s("originality"), limitation=s("limitation"),
-        novelty=i("novelty"), technical=i("technical"),
-        significance=i("significance"), clarity=i("clarity"), overall=i("overall"),
-        verdict=s("verdict"),
     ).strip() + "\n"
 
 
 def fix_frontmatter(head, data):
-    """Fix the malformed `essence` value + score fields inside the frontmatter."""
+    """Fix the malformed `essence` value inside the frontmatter."""
     essence = (data.get("essence") or "").strip()
     if essence:
-        head = re.sub(r'(?m)^essence:\s*.*$', "essence: " + json.dumps(essence, ensure_ascii=False), head)
-    for key in ("novelty", "technical", "significance", "clarity", "overall"):
-        try:
-            v = int(data.get(key))
-        except (TypeError, ValueError):
-            continue
-        head = re.sub(r'(?m)^(  %s:\s*)\d+\s*$' % key, r'\g<1>%d' % v, head)
-    try:
-        head = re.sub(r'(?m)^(score:\s*)\d+\s*$', r'\g<1>%d' % int(data.get("overall")), head)
-    except (TypeError, ValueError):
-        pass
+        value = "essence: " + json.dumps(essence, ensure_ascii=False)
+        head = re.sub(r'(?m)^essence:[ \t]*.*$', lambda _: value, head)
     return head
 
 
@@ -215,13 +187,18 @@ def salvage(slug_dir, dry_run=False):
         tail = content[content.index("## Related Papers"):]
 
     head = fix_frontmatter(head, data)
-    body = build_body(data, slug_dir) if bd_broken else \
-        content[content.index("## Essence"):(content.index("## Related Papers")
-                                             if tail else len(content))].strip() + "\n"
+    body = content[content.index("## Essence"):len(content) - len(tail)]
+    if bd_broken:
+        # Data Artifacts comes from a separate model call, not the review cache.
+        artifacts = re.search(r"^### Data Artifacts[ \t]*$.*?(?=^##? |\Z)", body, re.M | re.S)
+        body = build_body(data, slug_dir)
+        if artifacts and "### Data Artifacts" not in body:
+            body += "\n" + artifacts.group().strip() + "\n"
 
     new = head.rstrip() + "\n\n" + body.strip() + "\n"
     if tail:
         new += "\n" + tail.strip() + "\n"
+    new = without_evaluation(new)
 
     if dry_run:
         return "WOULD-FIX(%s%s)" % ("body," if bd_broken else "", "fm" if fm_broken else "")
