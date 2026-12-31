@@ -960,10 +960,10 @@
     }
     return article;
   }
-  async function html(m) {
-    const items=localFigures(m);
-    const media=await inlineFigures(items);
-    const doc=document.implementation.createHTMLDocument(reportTitle(m));
+  // Shared with the conversation export. Building a report never invokes a
+  // figure provider or downloads a file until the caller explicitly saves it.
+  async function exportDocument(title) {
+    const doc=document.implementation.createHTMLDocument(title);
     doc.documentElement.lang='ko';
     const meta=doc.createElement('meta');meta.setAttribute('charset','utf-8');doc.head.prepend(meta);
     const policy=doc.createElement('meta');policy.httpEquiv='Content-Security-Policy';
@@ -972,7 +972,7 @@
     const style=document.querySelector('#answerStyles');
     let css;
     try {
-      css=Array.from(style.sheet.cssRules).map(r=>r.cssText).join('\n');
+      css=style ? Array.from(style.sheet.cssRules).map(r=>r.cssText).join('\n') : '';
     } catch {
       // Read only our local stylesheet when the browser denies access to cssRules.
       const response=await fetch(style.href,{mode:'same-origin',redirect:'error',signal:AbortSignal.timeout(8000)});
@@ -980,10 +980,21 @@
         throw new Error('답변 서식을 읽지 못했습니다. 화면을 새로고침한 뒤 다시 저장해 주세요.');
       css=await response.text();
     }
-    doc.head.append(policy,mobile,tag('style','',css));doc.body.append(report(m,media));
+    doc.head.append(policy,mobile,tag('style','',css));
+    return doc;
+  }
+  async function exportReport(m) {
+    const items=localFigures(m);
+    const media=await inlineFigures(items);
+    return {article:report(m,media),requested:items.length,included:media.size};
+  }
+  async function html(m) {
+    const doc=await exportDocument(reportTitle(m));
+    const {article,requested,included}=await exportReport(m);
+    doc.body.append(article);
     download(new Blob(['<!doctype html>\n',doc.documentElement.outerHTML],{type:'text/html;charset=utf-8'}),filename(m)+'.html');
-    return items.length ? 'HTML 저장 · 리뷰 그림 '+media.size+'개 포함'+
-      (items.length>media.size?' · 불러오지 못한 그림 '+(items.length-media.size)+'개':'') : 'HTML 저장 완료';
+    return requested ? 'HTML 저장 · 리뷰 그림 '+included+'개 포함'+
+      (requested>included?' · 불러오지 못한 그림 '+(requested-included)+'개':'') : 'HTML 저장 완료';
   }
   function preview(m) {
     const d=tag('dialog','answer-preview'), bar=tag('div','answer-preview-bar');
@@ -1105,5 +1116,5 @@
     return wrap;
   }
   window.KGAnswers={mount,webSection,insightsBlock,mainText,representativePoints,focusEvidence,paperActions,
-    safeReviewURL,verificationNotice,surveySupplement};
+    safeReviewURL,verificationNotice,surveySupplement,exportDocument,exportReport};
 })();

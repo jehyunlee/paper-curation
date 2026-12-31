@@ -30,6 +30,7 @@
   let preparing = null;
   let sequence = 0;
   const input=$('#chatQuestion'), choices=$('#chatTopics'), web=$('#chatWebSearch');
+  const exportsUI=window.KGChatExports?.init();
   const files=window.KGChatFiles.init({input,changed:()=>controls(),hideTopics});
   files.setContext(activeKey);
   // Changing the graph also changes the conversation key for every topic.
@@ -826,6 +827,7 @@
   function renderMessages(searchOnly=null) {
     const messages=$('#chatMessages');messages.replaceChildren();
     const items=thread().messages;
+    exportsUI?.update(thread());
     window.PaperKG.displayReferences(evidenceNodes(thread().highlight),thread().highlight?.corpus);
     if (!items.length && !searchOnly) {
       messages.append(welcome());
@@ -1104,7 +1106,7 @@
       if (result.status==='completed' && !message.localOnly && typeof result.continuation_id==='string' &&
           /^[A-Za-z0-9_-]{32}$/.test(result.continuation_id)) current.continuationId=result.continuation_id;
       else delete current.continuationId;
-      current.messages.push({role:'assistant',localOnly:message.localOnly,content:result.answer,lead,citations,scope,additional,shared,corpus,
+      current.messages.push({role:'assistant',status:result.status,localOnly:message.localOnly,content:result.answer,lead,citations,scope,additional,shared,corpus,
         standalone:!history.length && !scope.selected_id && !search && !attached.ids.length && !follow,
         route:result.context?.retrieval,timing:result.context?.timings_ms,quality:result.context?.evidence_quality,readingScope:result.context?.answer_scope,original:body.deepen,
         methodRows:Array.isArray(result.context?.method_rows) ? result.context.method_rows : [],
@@ -1181,6 +1183,7 @@
   };
   $('#chatStop').onclick=stopWaiting;
   $('#chatNew').onclick=()=>{
+    exportsUI?.clear(thread());
     clearOptions();
     if(preparing?.key===activeKey || pending?.key===activeKey) stopWaiting();
     files.clear();

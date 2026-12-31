@@ -9,6 +9,7 @@
   <link rel="stylesheet" href="chat.css?v=10">
   <link id="answerStyles" rel="stylesheet" href="answers.css?v=13">
   <link rel="stylesheet" href="workspace.css?v=4">
+  <link rel="stylesheet" href="chat_exports.css?v=1">
 </head>
 <body>
   <header class="top">
@@ -107,6 +108,21 @@
       <section id="chatPanel" class="chat-panel" aria-labelledby="chatTitle">
         <div class="chat-heading"><div><h2 id="chatTitle">KG 대화</h2><p id="chatModel">대화 모델 확인 중…</p></div><button id="chatNew" type="button" title="현재 그래프의 대화 지우기">새 대화</button><button class="hide-panel" data-hide="chat" aria-label="KG 대화 숨기기">×</button></div>
         <div class="chat-context"><div><span class="chat-context-label">대화 기준</span><strong id="chatScope">그래프 확인 중…</strong><button id="chatUseView" type="button" hidden></button></div><div id="chatSelection" hidden><span id="chatSelectedLabel"></span><button id="chatSelectedInfo" type="button">노드 정보 ↗</button></div><p>기본 검색 범위는 전체 지식그래프입니다. #토픽을 지정하면 해당 토픽에서만 찾습니다.</p></div>
+        <div class="chat-exports" id="chatExports" role="group" aria-label="대화 내보내기">
+          <select id="chatExportScope" aria-label="저장할 문답" title="저장할 문답" disabled><option>대화 전체</option></select>
+          <div class="kg-formats">
+            <button type="button" id="chatExportMd" title="Markdown 파일 내려받기" disabled>
+              <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2v10m-4-4 4 4 4-4M3 13v3a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-3"/></svg>.md</button>
+            <button type="button" id="chatExportHtml" title="그림과 인용을 포함한 HTML 파일 내려받기" disabled>
+              <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2v10m-4-4 4 4 4-4M3 13v3a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-3"/></svg>.html</button>
+            <button type="button" id="chatExportObsidian" title="Obsidian의 docs 보관함에 노트 저장" disabled>
+              <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 3h12v14H4zM7 3v14m3-10h3m-3 3h3"/></svg>Obsidian</button>
+            <button type="button" id="chatExportAudio" aria-haspopup="dialog" aria-controls="kgAudioDialog" title="오디오 오버뷰 만들기" disabled>
+              <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 11V9a7 7 0 1 1 14 0v2M3 10h4v7H5a2 2 0 0 1-2-2zm14 0h-4v7h2a2 2 0 0 0 2-2z"/></svg>오디오<span> 오버뷰</span></button>
+          </div>
+          <div class="kg-export-note" id="chatExportNote" role="status" hidden></div>
+          <button type="button" id="chatAudioTask" aria-haspopup="dialog" hidden></button>
+        </div>
         <div id="chatMessages" class="chat-messages" role="log" aria-label="KG 대화 내용" aria-live="polite" aria-relevant="additions"></div>
         <div id="chatPending" class="chat-pending" role="status" hidden><span class="chat-spinner" aria-hidden="true"></span><span>질문과 찾은 근거를 검토해 답변 계획을 세우고 있습니다…</span><button id="chatStop" type="button">대기 중지</button></div>
         <div id="chatError" class="chat-error" role="alert" hidden></div>
@@ -164,6 +180,25 @@
     <div id="noPanels" hidden>모든 패널이 숨겨져 있습니다. <button popovertarget="panelOptions">패널 설정 열기</button></div>
     <div id="loadError" role="alert" hidden><span></span> <button id="reloadData">다시 불러오기</button></div>
   </main>
+  <dialog id="kgAudioDialog" aria-labelledby="kgAudioTitle" aria-describedby="kgAudioInfo">
+    <div class="kg-audio-head">
+      <h2 id="kgAudioTitle">오디오 오버뷰</h2>
+      <button type="button" id="kgAudioClose" aria-label="오디오 창 닫기">×</button>
+    </div>
+    <p id="kgAudioSummary"></p>
+    <form id="kgAudioForm">
+      <fieldset id="kgAudioOptions">
+        <label>언어<select name="language"><option value="ko">한국어</option><option value="en">English</option></select></label>
+        <label>구성<select name="speakers"><option value="2">2인 대화</option><option value="1">1인 해설</option></select></label>
+        <label>목표 길이<select name="minutes"><option value="3">약 3분</option><option value="5" selected>약 5분</option><option value="10">약 10분</option></select></label>
+      </fieldset>
+      <details id="kgAudioSource"><summary>전송할 내용 확인</summary><pre id="kgAudioText"></pre></details>
+      <p id="kgAudioInfo">생성을 누르면 위 문답을 Google Gemini API로 보내 대본과 음성을 만듭니다. 대화 모델의 구독과 별도로 API 요금이 발생할 수 있습니다.</p>
+      <div id="kgAudioStatus" role="status" aria-live="polite"></div>
+      <div id="kgAudioResult" hidden><audio id="kgAudioPlayer" controls preload="metadata"></audio><a id="kgAudioDownload" download>MP3 내려받기 ↓</a></div>
+      <button type="submit" id="kgAudioGenerate">오디오 생성</button>
+    </form>
+  </dialog>
   <dialog id="research" class="research" aria-labelledby="researchTitle">
     <div class="report-head"><div><span class="eyebrow">RESEARCH &amp; REPORTS</span><h2 id="researchTitle">심층 리서치 · 보고서</h2></div><button id="researchClose" type="button" aria-label="보고서 창 닫기">×</button></div>
     <p class="report-intro">AI4S KG와 같은 참고자료와 작성 지침으로 HWPX·Markdown 보고서를 만듭니다. 창을 닫아도 작업은 계속됩니다.</p>
@@ -187,9 +222,11 @@
   <script src="app.js?v=9"></script>
   <script src="peer.js?v=1"></script>
   <script src="reports.js?v=1"></script>
-  <script src="answers.js?v=19"></script>
+  <script src="answers.js?v=20"></script>
+  <script src="conversation_export.js?v=1"></script>
+  <script src="chat_exports.js?v=1"></script>
   <script src="chat_files.js?v=3"></script>
   <script src="feedback.js?v=1"></script>
-  <script src="chat.js?v=35"></script>
+  <script src="chat.js?v=36"></script>
 </body>
 </html>

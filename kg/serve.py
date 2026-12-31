@@ -18,7 +18,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from urllib.request import urlopen
 
 try:  # Module tests and the double-click script both use this entrypoint.
-    from . import answer_service, chat_files, paper_refs, snapshots, feedback, peer_bridge, refresh
+    from . import answer_service, chat_files, paper_refs, snapshots, feedback, peer_bridge, refresh, chat_export
     from .report_bridge import (
         DEFAULT_UPSTREAM, MAX_REQUEST_BYTES, BridgeResponse, ReportBridge, json_error,
         request_origin_error, route_error, trusted_host,
@@ -32,6 +32,7 @@ except ImportError:
     import paper_refs
     import peer_bridge
     import refresh
+    import chat_export
     import snapshots
     from report_bridge import (
         DEFAULT_UPSTREAM, MAX_REQUEST_BYTES, BridgeResponse, ReportBridge, json_error,
@@ -276,19 +277,25 @@ class KnowledgeGraphHandler(SimpleHTTPRequestHandler):
     def do_POST(self):
         is_peer = self.path == peer_bridge.ROUTE
         is_refresh = self.path == refresh.ROUTE
+        is_export = self.path in chat_export.ROUTES
         is_files = self.path.startswith("/api/chat/files")
         is_chat = self.path.startswith("/api/chat")
         is_output = self.path in answer_service.ROUTES
         limit = answer_service.MAX_EXPORT if self.path == "/api/answers/hwpx" else MAX_REQUEST_BYTES
         if self.path == "/api/chat/files/upload":
             limit = chat_files.MAX_UPLOAD_BODY
+        if is_export:
+            limit = chat_export.REQUEST_LIMITS[self.path]
         error = self._origin_error()
         if self.path == "/api/chat/feedback":
             limit = min(limit, 32768)
             if not self.headers.get("Origin") and self.headers.get("Sec-Fetch-Site") != "same-origin":
                 error = json_error(403, "KG 대화창에서만 평가할 수 있습니다.")
         if not error and not is_output:
-            if is_refresh:
+            if is_export:
+                if not self.headers.get("Origin"):
+                    error = json_error(403, "KG 대화창에서 직접 내보내기를 실행해 주세요.")
+            elif is_refresh:
                 limit = 64
                 if not self.headers.get("Origin"):
                     error = json_error(403, "이 컴퓨터의 KG 화면에서 그래프를 갱신해 주세요.")
@@ -332,6 +339,8 @@ class KnowledgeGraphHandler(SimpleHTTPRequestHandler):
         self.close_connection = True
         if error:
             response = error
+        elif is_export:
+            response = self.server.chat_exports.request(self.path, json.loads(body))
         elif is_refresh:
             if json.loads(body):
                 response = json_error(400, "그래프 갱신 요청에는 별도 설정을 보낼 수 없습니다.")
@@ -434,6 +443,8 @@ class KnowledgeGraphHandler(SimpleHTTPRequestHandler):
         if route.startswith("/api/") or route == "/reports":
             if error := self._origin_error():
                 return self._bridge_response(error)
+            if route in chat_export.ROUTES:
+                return self._bridge_response(json_error(405, "대화 내보내기는 KG 대화창의 POST 요청만 허용합니다."))
             if self.path == peer_bridge.ROUTE:
                 return self._bridge_response(self._peer_response())
             if route == "/api/kg/edges":
@@ -519,6 +530,7 @@ def create_server(port: int = 8888, *, kg_root=KG_ROOT, papers_root=PAPERS_ROOT,
     server = KnowledgeGraphServer(("127.0.0.1", port), handler)
     server.peer = peer_bridge.PeerBridge()
     server.refresh = refresh.RefreshService(kg_root, papers_root)
+    server.chat_exports = chat_export.ChatExportService(papers_root)
     server.chat_service = chat_service
     server.outputs = answer_service.AnswerService(papers_root=Path(papers_root).resolve())
     return server
@@ -606,6 +618,7 @@ def main():
 
 if __name__ == "__main__":
     sys.dont_write_bytecode = True
+    sys.path.insert(0, str(KG_ROOT.parent))
     sys.path.insert(0, str(KG_ROOT.parent / "pipeline"))
     from _env_guard import force_py312
 
